@@ -22,6 +22,12 @@ import {
   type PlaneSpec,
 } from '../core/plane';
 import type { CalibrationPoint } from '../core/project';
+import {
+  interpolateAt,
+  smoothSamples,
+  trackKinematics,
+  type Track,
+} from '../core/tracks';
 
 export interface OverlayProps {
   annotations: Annotation[];
@@ -35,6 +41,19 @@ export interface OverlayProps {
   /** Plane -> image homography for grid projection (null if uncalibrated). */
   planeToImage: Homography | null;
   cursor: Point | null;
+  /** Visible tracks drawn as trajectories (phase 4). */
+  tracks: Track[];
+  selectedTrackId: string | null;
+  /** Current playback time: past trail solid, future faint. */
+  time: number;
+  /** Trail length in seconds; 0 = whole track. */
+  trailSeconds: number;
+  /** Color trajectory segments by speed instead of track color. */
+  speedColor: boolean;
+  /** Smoothing window for drawn trajectory. */
+  smoothingWindow: number;
+  /** Image -> plane homography for speed coloring (null = normalized). */
+  homography: Homography | null;
   onPointerDown: (point: Point) => void;
   onPointerMove: (point: Point, buttons: number) => void;
   onPointerUp: (point: Point) => void;
@@ -76,6 +95,8 @@ export function AnnotationOverlay(props: OverlayProps) {
   const {
     annotations, draft, selectedId, calibration, calibrating,
     showGrid, plane, preset, planeToImage, cursor,
+    tracks, selectedTrackId, time, trailSeconds, speedColor,
+    smoothingWindow, homography,
   } = props;
 
   useEffect(() => {
@@ -188,6 +209,68 @@ export function AnnotationOverlay(props: OverlayProps) {
         }
       }
 
+      // Track trajectories: past solid, future faint, sample dots,
+      // interpolated position marker at the current time.
+      for (const track of tracks) {
+        if (!track.visible || track.samples.length === 0) continue;
+        const selected = track.id === selectedTrackId;
+        const samples = smoothSamples(track.samples, smoothingWindow);
+        const kinematics = speedColor
+          ? trackKinematics(track, homography, { smoothingWindow })
+          : null;
+        const maxSpeed = kinematics
+          ? Math.max(1e-9, ...kinematics.map((k) => k.speed))
+          : 1;
+        const speedStroke = (speed: number): string => {
+          const f = Math.min(1, speed / maxSpeed);
+          // Blue (slow) -> green -> amber -> red (fast).
+          return `hsl(${Math.round(220 - 220 * f)} 90% 60%)`;
+        };
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        for (let i = 0; i + 1 < samples.length; i++) {
+          const a = samples[i] as (typeof samples)[number];
+          const b = samples[i + 1] as (typeof samples)[number];
+          if (trailSeconds > 0 && b.time < time - trailSeconds) continue;
+          const future = a.time > time;
+          ctx.globalAlpha = future ? 0.3 : selected ? 1 : 0.8;
+          ctx.strokeStyle = kinematics
+            ? speedStroke(kinematics[i]?.speed ?? 0)
+            : track.color;
+          ctx.lineWidth = (selected ? 3 : 2.2) * dpr;
+          const pa = px(a.point);
+          const pb = px(b.point);
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+        for (const sample of samples) {
+          if (trailSeconds > 0 && sample.time < time - trailSeconds) continue;
+          const p = px(sample.point);
+          ctx.fillStyle = track.color;
+          ctx.globalAlpha = sample.time > time ? 0.35 : 0.95;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, (sample.source === 'auto' ? 2.4 : 3.2) * dpr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        const here = interpolateAt(samples, time);
+        if (here) {
+          const p = px(here);
+          ctx.strokeStyle = track.color;
+          ctx.lineWidth = 2.4 * dpr;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 7 * dpr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 2 * dpr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       // Calibration handles.
       calibration.forEach((point, index) => {
         const p = px(point.image);
@@ -223,7 +306,7 @@ export function AnnotationOverlay(props: OverlayProps) {
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [annotations, draft, selectedId, calibration, calibrating, showGrid, plane, preset, planeToImage, cursor]);
+  }, [annotations, draft, selectedId, calibration, calibrating, showGrid, plane, preset, planeToImage, cursor, tracks, selectedTrackId, time, trailSeconds, speedColor, smoothingWindow, homography]);
 
   return (
     <canvas
@@ -248,10 +331,12 @@ export interface MiniPlaneProps {
   /** Visible annotation points already projected to plane meters. */
   markers: { point: Point; color: string }[];
   cursorPlane: Point | null;
+  /** Track paths already projected to plane meters. */
+  paths?: { points: Point[]; color: string; selected: boolean }[];
 }
 
 /** Top-down rectangle view with preset markings and projected markers. */
-export function MiniPlane({ plane, preset, markers, cursorPlane }: MiniPlaneProps) {
+export function MiniPlane({ plane, preset, markers, cursorPlane, paths = [] }: MiniPlaneProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   useCanvasSize(canvasRef);
 
@@ -294,6 +379,21 @@ export function MiniPlane({ plane, preset, markers, cursorPlane }: MiniPlaneProp
         ctx.lineTo(b.x, b.y);
         ctx.stroke();
       }
+      for (const path of paths) {
+        if (path.points.length < 2) continue;
+        ctx.strokeStyle = path.color;
+        ctx.globalAlpha = path.selected ? 0.95 : 0.6;
+        ctx.lineWidth = (path.selected ? 2.4 : 1.6) * dpr;
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        path.points.forEach((point, index) => {
+          const p = px(point);
+          if (index === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
       for (const marker of markers) {
         const p = px(marker.point);
         ctx.fillStyle = marker.color;
@@ -314,7 +414,81 @@ export function MiniPlane({ plane, preset, markers, cursorPlane }: MiniPlaneProp
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [plane, preset, markers, cursorPlane]);
+  }, [plane, preset, markers, cursorPlane, paths]);
 
   return <canvas ref={canvasRef} className="mini-plane" />;
+}
+
+export interface SpeedChartProps {
+  /** (time, speed) series for the selected track. */
+  series: { time: number; speed: number }[];
+  /** Current playback time, drawn as a playhead line. */
+  time: number;
+  color: string;
+  /** Accessible label (already localized by the caller). */
+  label: string;
+}
+
+/** Small Canvas chart: speed over time with a synced playhead. */
+export function SpeedChart({ series, time, color, label }: SpeedChartProps) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  useCanvasSize(canvasRef);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const draw = () => {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const { width: w, height: h } = canvas;
+      const dpr = window.devicePixelRatio || 1;
+      ctx.clearRect(0, 0, w, h);
+      if (series.length < 2) return;
+      const padX = 6 * dpr;
+      const padTop = 8 * dpr;
+      const padBottom = 6 * dpr;
+      const t0 = (series[0] as (typeof series)[number]).time;
+      const t1 = (series[series.length - 1] as (typeof series)[number]).time;
+      const maxSpeed = Math.max(1e-9, ...series.map((p) => p.speed));
+      const x = (t: number) =>
+        padX + ((t - t0) / Math.max(1e-9, t1 - t0)) * (w - padX * 2);
+      const y = (speed: number) =>
+        h - padBottom - (speed / maxSpeed) * (h - padTop - padBottom);
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = dpr;
+      ctx.beginPath();
+      ctx.moveTo(padX, h - padBottom);
+      ctx.lineTo(w - padX, h - padBottom);
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2 * dpr;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      series.forEach((point, index) => {
+        if (index === 0) ctx.moveTo(x(point.time), y(point.speed));
+        else ctx.lineTo(x(point.time), y(point.speed));
+      });
+      ctx.stroke();
+
+      if (time >= t0 && time <= t1) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(x(time), padTop / 2);
+        ctx.lineTo(x(time), h - padBottom);
+        ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(232,237,242,0.85)';
+      ctx.font = `600 ${11 * dpr}px system-ui, sans-serif`;
+      ctx.fillText(maxSpeed.toFixed(2), padX, padTop + 4 * dpr);
+    };
+    draw();
+    const observer = new ResizeObserver(draw);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [series, time, color]);
+
+  return <canvas ref={canvasRef} className="speed-chart" role="img" aria-label={label} />;
 }

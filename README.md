@@ -85,7 +85,7 @@ the HTML5 player alone.
   processes spawned with argument arrays (never a shell), timeouts on every
   invocation, stable English error codes mapped to Italian UI messages.
 
-### Phase 3 — annotations, plane calibration, i18n (this)
+### Phase 3 — annotations, plane calibration, i18n
 
 - **Annotations** on a Canvas 2D overlay (letterboxed to the video rect,
   devicePixelRatio-aware, works paused, stepping and playing): marker,
@@ -115,6 +115,38 @@ the HTML5 player alone.
   choice persisted. English is the source/fallback; adding a language
   means adding one typed dictionary file.
 
+### Phase 4 — point tracking and trajectories (this)
+
+- **Manual tracking**: create a track, click the point on the frame, the
+  sample is recorded and the video auto-advances (1/2/5 frames). Arrow
+  keys nudge the last point (Shift = fine), Backspace deletes it.
+  Multiple tracks with name, color, visibility; jump to last sample.
+- **Semi-automatic tracking**: seed from the last manual sample, then
+  frame-by-frame normalized-cross-correlation template matching in pure
+  TypeScript on a downscaled grayscale frame (max 640 px wide, CPU only),
+  searching around a velocity-predicted position. Template size and
+  similarity threshold are configurable; when similarity drops below the
+  threshold the target is flagged lost and tracking stops for manual
+  correction. Cancellable, with progress; frames come from the FFmpeg
+  stills on desktop and from the video element on the web.
+- **Trajectories**: polyline with sample dots (past solid, future faint),
+  optional trail length, optional speed-colored segments, interpolated
+  position marker at the playhead, track paths in the top-down plane
+  view, and a speed-over-time chart synced with playback.
+- **Kinematics**: Savitzky-Golay smoothing (window 3-9 or off), velocity
+  and acceleration by central differences — in plane meters when
+  calibrated, normalized image units otherwise. Path length and max
+  speed per track.
+- **Data**: tracks are stored in the project JSON (older files still
+  load) and autosaved; CSV export per sample (time, frame, source,
+  confidence, image x/y, plane x/y in meters, velocity, speed,
+  acceleration).
+
+Honest limits: template matching is fragile — occlusion, scale change,
+rotation, motion blur or a similar-looking background will make it drift
+or lose the target. It is an aid, not autopilot: watch the confidence,
+correct manually, re-seed. Manual tracking remains the reference.
+
 Honest limits: playback still uses the webview HTML5 player (codec support
 varies by platform: WebKitGTK on Linux, WebView2 on Windows, WKWebView on
 macOS; H.264 MP4 is the safe choice — the proxy exists exactly for the
@@ -143,7 +175,8 @@ always safe.
 - `src/core/` — pure TypeScript logic (timecode, frame math, A-B loop,
   CPU-first policy, frame-rate parsing, proxy decision, cache keys,
   homography/DLT, generic plane model with sport presets, annotation
-  model/measurements, project JSON + CSV): no React, DOM or Tauri.
+  model/measurements, track model/kinematics, template matcher,
+  project JSON + CSV): no React, DOM or Tauri.
   Tested with Vitest (`*.test.ts` next to the code).
 - `src/i18n/` — typed translation dictionaries (`en.ts` source, `it.ts`),
   language detection/persistence, translator with interpolation.
@@ -193,9 +226,11 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
 3. **Phase 3 (done)**: annotations (drawings, keyframes, measurements),
    generic plane calibration with homography and sport presets, Canvas 2D
    overlay, project JSON/CSV, English + Italian UI.
-4. **Phase 4**: ONNX detection on CPU (players + ball, small model, stride)
-   and tracking, trajectories on the 2D plane view.
-5. **Phase 5**: sport-specific event tagging (e.g. ball touches for
+4. **Phase 4 (done)**: manual + semi-automatic template-matching point
+   tracking, trajectories, kinematics, speed chart, track CSV export.
+5. **Phase 5**: ONNX detection on CPU (players + ball, small model,
+   stride) feeding the same track model.
+6. **Phase 6**: sport-specific event tagging (e.g. ball touches for
    volleyball, towards OpenVolleyScout), Linux/Windows/macOS packaging
    (including bundled FFmpeg).
 

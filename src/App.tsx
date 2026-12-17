@@ -75,11 +75,24 @@ import {
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 import { LANGUAGES, isLanguage, useI18n, type TranslationKey } from './i18n';
-import { AnnotationOverlay, MiniPlane } from './ui/overlay';
+import { AnnotationOverlay, MiniPlane, SpeedChart } from './ui/overlay';
+import {
+  TRACK_COLORS,
+  emptyTrack,
+  nudgeLastSample,
+  removeLastSample,
+  trackKinematics,
+  trackPathLength,
+  tracksToCsv,
+  upsertSample,
+  type Track,
+} from './core/tracks';
+import { extractTemplate, matchTemplate } from './core/matcher';
+import { captureFrameGray } from './platform/frameCapture';
 
 declare const __APP_VERSION__: string;
 
-type Tool = 'select' | AnnotationType | 'eraser' | 'calibrate';
+type Tool = 'select' | AnnotationType | 'eraser' | 'calibrate' | 'track';
 
 const TOOLS: readonly { id: Tool; labelKey: TranslationKey; hintKey: TranslationKey }[] = [
   { id: 'select', labelKey: 'tools.select', hintKey: 'tools.hintSelect' },
@@ -90,6 +103,7 @@ const TOOLS: readonly { id: Tool; labelKey: TranslationKey; hintKey: Translation
   { id: 'text', labelKey: 'tools.text', hintKey: 'tools.hintText' },
   { id: 'eraser', labelKey: 'tools.eraser', hintKey: 'tools.hintEraser' },
   { id: 'calibrate', labelKey: 'tools.calibrate', hintKey: 'calibration.dragHint' },
+  { id: 'track', labelKey: 'tools.track', hintKey: 'tools.hintTrack' },
 ];
 
 const AUTOSAVE_KEY = 'kinetika-project-autosave-v1';
@@ -97,6 +111,7 @@ const DURATION_OPTIONS = ['1', '3', '5', '10', 'always'] as const;
 
 interface Snapshot {
   annotations: Annotation[];
+  tracks: Track[];
   calibration: CalibrationPoint[];
   presetId: string;
   planeWidth: number;
@@ -153,6 +168,17 @@ export default function App() {
   const [planeHeight, setPlaneHeight] = useState(9);
   const [showGrid, setShowGrid] = useState(true);
   const [cursor, setCursor] = useState<Point | null>(null);
+  // Phase 4 state.
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const [trackStep, setTrackStep] = useState(1);
+  const [smoothingWindow, setSmoothingWindow] = useState(5);
+  const [trailSeconds, setTrailSeconds] = useState(0);
+  const [speedColor, setSpeedColor] = useState(false);
+  const [templateSize, setTemplateSize] = useState(31);
+  const [matchThreshold, setMatchThreshold] = useState(0.6);
+  const [autoTracking, setAutoTracking] = useState(false);
+  const autoCancelRef = useRef(false);
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
   const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
 
@@ -225,12 +251,13 @@ export default function App() {
   const snapshot = useCallback(
     (): Snapshot => ({
       annotations,
+      tracks,
       calibration,
       presetId,
       planeWidth,
       planeHeight,
     }),
-    [annotations, calibration, presetId, planeWidth, planeHeight],
+    [annotations, tracks, calibration, presetId, planeWidth, planeHeight],
   );
 
   const pushHistory = useCallback(() => {
@@ -240,6 +267,7 @@ export default function App() {
 
   const applySnapshot = useCallback((snap: Snapshot) => {
     setAnnotations(snap.annotations);
+    setTracks(snap.tracks ?? []);
     setCalibration(snap.calibration);
     setPresetId(snap.presetId);
     setPlaneWidth(snap.planeWidth);
@@ -416,6 +444,8 @@ export default function App() {
       const project = parseProject(saved);
       if (!project) return;
       setAnnotations(project.annotations);
+      setTracks(project.tracks);
+      setSelectedTrackId(project.tracks[0]?.id ?? null);
       setCalibration(project.calibration);
       setPresetId(project.plane.presetId);
       setPlaneWidth(project.plane.width);
@@ -428,10 +458,11 @@ export default function App() {
   const currentProject = useCallback((): ProjectFile => {
     const project = emptyProject(source?.name ?? '', source?.path ?? null);
     project.annotations = annotations;
+    project.tracks = tracks;
     project.calibration = calibration;
     project.plane = { presetId, width: planeWidth, height: planeHeight };
     return project;
-  }, [source, annotations, calibration, presetId, planeWidth, planeHeight]);
+  }, [source, annotations, tracks, calibration, presetId, planeWidth, planeHeight]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
@@ -548,9 +579,185 @@ export default function App() {
     [pushHistory],
   );
 
+  // --- Phase 4: tracking ----------------------------------------------------
+
+  const selectedTrack = tracks.find((track) => track.id === selectedTrackId) ?? null;
+
+  const createTrack = useCallback(() => {
+    pushHistory();
+    const track = emptyTrack(
+      t('tracks.defaultName', { index: tracks.length + 1 }),
+      TRACK_COLORS[tracks.length % TRACK_COLORS.length] as string,
+    );
+    setTracks((prev) => [...prev, track]);
+    setSelectedTrackId(track.id);
+    setTool('track');
+    return track;
+  }, [pushHistory, t, tracks.length]);
+
+  const updateTrack = useCallback((id: string, update: (track: Track) => Track) => {
+    setTracks((prev) => prev.map((track) => (track.id === id ? update(track) : track)));
+  }, []);
+
+  const recordTrackSample = useCallback(
+    (point: Point) => {
+      let track = selectedTrack;
+      if (!track) {
+        track = emptyTrack(
+          t('tracks.defaultName', { index: tracks.length + 1 }),
+          TRACK_COLORS[tracks.length % TRACK_COLORS.length] as string,
+        );
+        pushHistory();
+        setTracks((prev) => [...prev, upsertSample(track as Track, {
+          time, point, source: 'manual', confidence: 1,
+        })]);
+        setSelectedTrackId(track.id);
+      } else {
+        pushHistory();
+        updateTrack(track.id, (current) =>
+          upsertSample(current, { time, point, source: 'manual', confidence: 1 }),
+        );
+      }
+      if (trackStep > 0) step(trackStep);
+    },
+    [selectedTrack, tracks.length, t, pushHistory, time, updateTrack, trackStep, step],
+  );
+
+  /**
+   * Semi-automatic tracking: seed template from the last sample, then
+   * frame-by-frame NCC matching around a velocity-predicted position.
+   * Chunked with awaits so the UI stays responsive; cancellable; stops
+   * when similarity drops below the threshold (lost target).
+   */
+  const runAutoTrack = useCallback(async () => {
+    const track = selectedTrack;
+    if (!track || !source || autoTracking) return;
+    const seed = track.samples[track.samples.length - 1];
+    if (!seed) {
+      setNotice(t('tracks.needSeed'));
+      return;
+    }
+    const path = proxyPathRef.current ?? source.path ?? null;
+    const seedTime = seed.time;
+    const seedGray = await captureFrameGray(
+      videoRef.current, path, seedTime, perfModeRef.current,
+    ).catch(() => null);
+    if (!seedGray) {
+      setNotice(t('tracks.captureFailed'));
+      return;
+    }
+    const template = extractTemplate(
+      seedGray,
+      seed.point.x * seedGray.width,
+      seed.point.y * seedGray.height,
+      Math.round((templateSize / 640) * seedGray.width),
+    );
+    if (!template) {
+      setNotice(t('tracks.flatSeed'));
+      return;
+    }
+    pushHistory();
+    autoCancelRef.current = false;
+    setAutoTracking(true);
+    playerRef.current?.pause();
+    let reason: 'end' | 'lost' | 'cancelled' = 'end';
+    let current = { ...seed.point };
+    let previous: Point | null =
+      track.samples.length >= 2
+        ? (track.samples[track.samples.length - 2]?.point ?? null)
+        : null;
+    let currentTime = seedTime;
+    const frameStep = Math.max(1, trackStep);
+    try {
+      for (;;) {
+        if (autoCancelRef.current) {
+          reason = 'cancelled';
+          break;
+        }
+        const nextTime = currentTime + frameStep / fps;
+        if (duration > 0 && nextTime > duration) {
+          reason = 'end';
+          break;
+        }
+        // Web path: seek the element and wait for the frame.
+        if (!path || !isTauri()) {
+          const video = videoRef.current;
+          if (!video) break;
+          await new Promise<void>((resolve) => {
+            const done = () => resolve();
+            video.addEventListener('seeked', done, { once: true });
+            video.currentTime = nextTime;
+            window.setTimeout(done, 500);
+          });
+        }
+        const gray = await captureFrameGray(
+          videoRef.current, path, nextTime, perfModeRef.current,
+        ).catch(() => null);
+        if (!gray) {
+          reason = 'lost';
+          break;
+        }
+        const predicted = previous
+          ? {
+              x: current.x + (current.x - previous.x),
+              y: current.y + (current.y - previous.y),
+            }
+          : current;
+        const radius = Math.max(12, Math.round(gray.width * 0.06));
+        const match = matchTemplate(
+          gray, template, predicted.x * gray.width, predicted.y * gray.height, radius,
+        );
+        if (!match || match.score < matchThreshold) {
+          reason = 'lost';
+          break;
+        }
+        previous = current;
+        current = { x: match.x / gray.width, y: match.y / gray.height };
+        currentTime = nextTime;
+        const sample = {
+          time: nextTime,
+          point: current,
+          source: 'auto' as const,
+          confidence: Math.max(0, Math.min(1, match.score)),
+        };
+        updateTrack(track.id, (currentTrack) => upsertSample(currentTrack, sample));
+        seekTo(nextTime);
+        setNotice(
+          t('tracks.autoProgress', {
+            frame: Math.round(nextTime * fps),
+            confidence: match.score.toFixed(2),
+          }),
+        );
+        // Yield so progress paints and cancel clicks land.
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+    } finally {
+      setAutoTracking(false);
+      setNotice(
+        t('tracks.autoDone', {
+          time: formatTimecode(currentTime).slice(3),
+          reason: t(
+            reason === 'end'
+              ? 'tracks.reasonEnd'
+              : reason === 'lost'
+                ? 'tracks.reasonLost'
+                : 'tracks.reasonCancelled',
+          ),
+        }),
+      );
+    }
+  }, [
+    selectedTrack, source, autoTracking, templateSize, trackStep, fps,
+    duration, matchThreshold, pushHistory, updateTrack, seekTo, t,
+  ]);
+
   const onOverlayDown = useCallback(
     (point: Point) => {
       if (!source) return;
+      if (tool === 'track') {
+        recordTrackSample(point);
+        return;
+      }
       if (tool === 'calibrate') {
         const handleIndex = calibration.findIndex(
           (c) => Math.hypot(c.image.x - point.x, (c.image.y - point.y) / aspect) < 0.025,
@@ -600,7 +807,7 @@ export default function App() {
         setDraftPoints(next);
       }
     },
-    [source, tool, calibration, targets, visible, aspect, draftPoints, finishAnnotation, deleteAnnotation, pushHistory],
+    [source, tool, calibration, targets, visible, aspect, draftPoints, finishAnnotation, deleteAnnotation, pushHistory, recordTrackSample],
   );
 
   const onOverlayMove = useCallback(
@@ -694,6 +901,8 @@ export default function App() {
       }
       pushHistory();
       setAnnotations(project.annotations);
+      setTracks(project.tracks);
+      setSelectedTrackId(project.tracks[0]?.id ?? null);
       setCalibration(project.calibration);
       setPresetId(project.plane.presetId);
       setPlaneWidth(project.plane.width);
@@ -723,6 +932,20 @@ export default function App() {
         redo();
         return;
       }
+      if (tool === 'track' && selectedTrackId && e.key.startsWith('Arrow')) {
+        e.preventDefault();
+        const delta = e.shiftKey ? 0.0005 : 0.003;
+        const dx = e.key === 'ArrowRight' ? delta : e.key === 'ArrowLeft' ? -delta : 0;
+        const dy = e.key === 'ArrowDown' ? delta : e.key === 'ArrowUp' ? -delta : 0;
+        updateTrack(selectedTrackId, (track) => nudgeLastSample(track, dx, dy));
+        return;
+      }
+      if (tool === 'track' && selectedTrackId && e.key === 'Backspace') {
+        e.preventDefault();
+        pushHistory();
+        updateTrack(selectedTrackId, removeLastSample);
+        return;
+      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
         deleteAnnotation(selectedId);
         return;
@@ -748,7 +971,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, togglePlay, step, undo, redo, selectedId, deleteAnnotation]);
+  }, [source, togglePlay, step, undo, redo, selectedId, deleteAnnotation, tool, selectedTrackId, updateTrack, pushHistory]);
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -779,6 +1002,28 @@ export default function App() {
       }),
     );
   }, [visible, homography]);
+
+  const miniPaths = useMemo(() => {
+    if (!homography) return [];
+    return tracks
+      .filter((track) => track.visible)
+      .map((track) => ({
+        color: track.color,
+        selected: track.id === selectedTrackId,
+        points: track.samples.flatMap((sample) => {
+          const planePoint = applyHomography(homography, sample.point);
+          return planePoint ? [planePoint] : [];
+        }),
+      }));
+  }, [tracks, homography, selectedTrackId]);
+
+  const selectedKinematics = useMemo(
+    () =>
+      selectedTrack
+        ? trackKinematics(selectedTrack, homography, { smoothingWindow })
+        : [],
+    [selectedTrack, homography, smoothingWindow],
+  );
 
   const measureLabel = useCallback(
     (annotation: Annotation): string => {
@@ -873,7 +1118,7 @@ export default function App() {
               <AnnotationOverlay
                 annotations={visible}
                 draft={
-                  draftPoints.length > 0 && tool !== 'select' && tool !== 'eraser' && tool !== 'calibrate'
+                  draftPoints.length > 0 && tool !== 'select' && tool !== 'eraser' && tool !== 'calibrate' && tool !== 'track'
                     ? { type: tool, points: draftPoints, color }
                     : null
                 }
@@ -885,6 +1130,13 @@ export default function App() {
                 preset={preset}
                 planeToImage={planeToImage}
                 cursor={cursor}
+                tracks={tracks}
+                selectedTrackId={selectedTrackId}
+                time={time}
+                trailSeconds={trailSeconds}
+                speedColor={speedColor}
+                smoothingWindow={smoothingWindow}
+                homography={homography}
                 onPointerDown={onOverlayDown}
                 onPointerMove={onOverlayMove}
                 onPointerUp={onOverlayUp}
@@ -1068,7 +1320,237 @@ export default function App() {
               preset={preset}
               markers={miniMarkers}
               cursorPlane={cursorPlane}
+              paths={miniPaths}
             />
+          </section>
+
+          <section aria-label={t('tracks.title')}>
+            <h2>{t('tracks.title')}</h2>
+            <div className="group">
+              <button type="button" disabled={!source} onClick={createTrack}>
+                {t('tracks.new')}
+              </button>
+              <button
+                type="button"
+                disabled={!selectedTrack || selectedTrack.samples.length === 0}
+                onClick={() => {
+                  if (!selectedTrack) return;
+                  pushHistory();
+                  updateTrack(selectedTrack.id, removeLastSample);
+                }}
+              >
+                {t('tracks.deleteLast')}
+              </button>
+              <button
+                type="button"
+                disabled={!selectedTrack || selectedTrack.samples.length === 0}
+                onClick={() => {
+                  const last = selectedTrack?.samples[selectedTrack.samples.length - 1];
+                  if (last) seekTo(last.time);
+                }}
+              >
+                {t('tracks.jumpLast')}
+              </button>
+            </div>
+            <div className="tool-options">
+              <label className="field">
+                {t('tracks.step')}
+                <select
+                  value={trackStep}
+                  onChange={(e) => setTrackStep(Number(e.target.value))}
+                >
+                  {[1, 2, 5].map((frames) => (
+                    <option key={frames} value={frames}>
+                      {t('tracks.stepFrames', { frames })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                {t('tracks.smoothing')}
+                <select
+                  value={smoothingWindow}
+                  onChange={(e) => setSmoothingWindow(Number(e.target.value))}
+                >
+                  <option value={1}>{t('tracks.smoothingOff')}</option>
+                  {[3, 5, 7, 9].map((window) => (
+                    <option key={window} value={window}>
+                      {window}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                {t('tracks.trail')}
+                <select
+                  value={trailSeconds}
+                  onChange={(e) => setTrailSeconds(Number(e.target.value))}
+                >
+                  <option value={0}>{t('tracks.trailAll')}</option>
+                  {[1, 2, 5].map((seconds) => (
+                    <option key={seconds} value={seconds}>
+                      {t('tracks.trailSeconds', { seconds })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <input
+                  type="checkbox"
+                  checked={speedColor}
+                  onChange={(e) => setSpeedColor(e.target.checked)}
+                />
+                {t('tracks.speedColor')}
+              </label>
+              <label className="field">
+                {t('tracks.templateSize')}
+                <select
+                  value={templateSize}
+                  onChange={(e) => setTemplateSize(Number(e.target.value))}
+                >
+                  {[21, 31, 41, 61].map((size) => (
+                    <option key={size} value={size}>
+                      {size}px
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                {t('tracks.threshold')}
+                <select
+                  value={matchThreshold}
+                  onChange={(e) => setMatchThreshold(Number(e.target.value))}
+                >
+                  {[0.4, 0.5, 0.6, 0.7, 0.8].map((value) => (
+                    <option key={value} value={value}>
+                      {value.toFixed(1)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className={autoTracking ? 'active' : ''}
+                disabled={!source || !selectedTrack}
+                onClick={() => {
+                  if (autoTracking) autoCancelRef.current = true;
+                  else void runAutoTrack();
+                }}
+              >
+                {autoTracking ? t('tracks.autoStop') : t('tracks.auto')}
+              </button>
+              <p className="hint-text">{t('tracks.keysHint')}</p>
+            </div>
+            {tracks.length === 0 ? (
+              <p className="hint-text">{t('tracks.empty')}</p>
+            ) : (
+              <ul className="annotation-list track-list">
+                {tracks.map((track) => {
+                  const kinematics = trackKinematics(track, homography, {
+                    smoothingWindow,
+                  });
+                  const maxSpeed = kinematics.reduce(
+                    (max, point) => Math.max(max, point.speed),
+                    0,
+                  );
+                  const length = trackPathLength(track, homography, smoothingWindow);
+                  return (
+                    <li
+                      key={track.id}
+                      className={track.id === selectedTrackId ? 'selected' : ''}
+                    >
+                      <button
+                        type="button"
+                        className="annotation-jump"
+                        onClick={() => {
+                          setSelectedTrackId(track.id);
+                          setTool('track');
+                        }}
+                      >
+                        <span
+                          className="annotation-dot"
+                          style={{ background: track.color }}
+                        />
+                        <span className="track-meta">
+                          {track.name} - {t('tracks.samples', { count: track.samples.length })}
+                          {track.samples.length >= 2 &&
+                            ` - ${t('tracks.pathLength', {
+                              length: `${length.toFixed(2)} ${t(homography ? 'tracks.unitMeters' : 'tracks.unitNormalized')}`,
+                            })} - ${t('tracks.maxSpeed', {
+                              speed: `${maxSpeed.toFixed(2)} ${t(homography ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
+                            })}`}
+                        </span>
+                      </button>
+                      <input
+                        type="checkbox"
+                        checked={track.visible}
+                        aria-label={t('tracks.visible')}
+                        title={t('tracks.visible')}
+                        onChange={(e) =>
+                          updateTrack(track.id, (current) => ({
+                            ...current,
+                            visible: e.target.checked,
+                          }))
+                        }
+                      />
+                      <input
+                        type="color"
+                        value={track.color}
+                        aria-label={t('tools.color')}
+                        onChange={(e) =>
+                          updateTrack(track.id, (current) => ({
+                            ...current,
+                            color: e.target.value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        aria-label={t('tracks.delete')}
+                        title={t('tracks.delete')}
+                        onClick={() => {
+                          pushHistory();
+                          setTracks((prev) => prev.filter((item) => item.id !== track.id));
+                          setSelectedTrackId((prev) => (prev === track.id ? null : prev));
+                        }}
+                      >
+                        ×
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {selectedTrack && (
+              <div className="tool-options">
+                <input
+                  type="text"
+                  value={selectedTrack.name}
+                  aria-label={t('tracks.rename')}
+                  placeholder={t('tracks.rename')}
+                  onChange={(e) =>
+                    updateTrack(selectedTrack.id, (current) => ({
+                      ...current,
+                      name: e.target.value,
+                    }))
+                  }
+                />
+                <h3>{t('tracks.chartTitle')}</h3>
+                {selectedKinematics.length >= 2 ? (
+                  <SpeedChart
+                    series={selectedKinematics.map((point) => ({
+                      time: point.time,
+                      speed: point.speed,
+                    }))}
+                    time={time}
+                    color={selectedTrack.color}
+                    label={t('tracks.chartTitle')}
+                  />
+                ) : (
+                  <p className="hint-text">{t('tracks.chartEmpty')}</p>
+                )}
+              </div>
+            )}
           </section>
 
           <section aria-label={t('annotations.title')}>
@@ -1127,6 +1609,20 @@ export default function App() {
               </button>
               <button type="button" disabled={annotations.length === 0} onClick={exportCsv}>
                 {t('project.exportCsv')}
+              </button>
+              <button
+                type="button"
+                disabled={tracks.every((track) => track.samples.length === 0)}
+                onClick={() => {
+                  const base = (source?.name ?? 'kinetika').replace(/\.[^.]+$/, '');
+                  downloadText(
+                    `${base}-tracks.csv`,
+                    tracksToCsv(tracks, homography, fps, smoothingWindow),
+                    'text/csv',
+                  );
+                }}
+              >
+                {t('tracks.exportCsv')}
               </button>
               <input
                 ref={projectInputRef}

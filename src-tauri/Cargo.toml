@@ -3,7 +3,7 @@
 
 [package]
 name = "kinetika"
-version = "0.3.0"
+version = "0.4.0"
 description = "Kinetika: analisi video sportiva multipiattaforma"
 authors = ["Maurizio Napolitano"]
 license = "AGPL-3.0-or-later"

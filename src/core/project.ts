@@ -12,6 +12,7 @@ import {
   type Annotation,
   type AnnotationType,
 } from './annotations';
+import type { Track, TrackSample } from './tracks';
 import {
   applyHomography,
   computeHomography,
@@ -37,6 +38,8 @@ export interface ProjectFile {
   calibration: CalibrationPoint[];
   /** Calibrated ground plane: preset id plus editable size in meters. */
   plane: { presetId: string; width: number; height: number };
+  /** Point tracks (phase 4); absent in older project files. */
+  tracks: Track[];
 }
 
 export function emptyProject(videoName = '', videoPath: string | null = null): ProjectFile {
@@ -47,6 +50,7 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     annotations: [],
     calibration: [],
     plane: { presetId: 'volleyball', width: 18, height: 9 },
+    tracks: [],
   };
 }
 
@@ -107,6 +111,42 @@ function parseCalibrationPoint(value: unknown): CalibrationPoint | null {
   };
 }
 
+function parseTrackSample(value: unknown): TrackSample | null {
+  if (!isRecord(value)) return null;
+  const point = parsePoint(value.point);
+  if (!point) return null;
+  if (typeof value.time !== 'number' || !Number.isFinite(value.time) || value.time < 0) {
+    return null;
+  }
+  return {
+    time: value.time,
+    point,
+    source: value.source === 'auto' ? 'auto' : 'manual',
+    confidence:
+      typeof value.confidence === 'number' && Number.isFinite(value.confidence)
+        ? Math.min(1, Math.max(0, value.confidence))
+        : 1,
+  };
+}
+
+function parseTrack(value: unknown): Track | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== 'string' || value.id.length === 0) return null;
+  const samples = Array.isArray(value.samples)
+    ? value.samples
+        .map(parseTrackSample)
+        .filter((s): s is TrackSample => s !== null)
+        .sort((a, b) => a.time - b.time)
+    : [];
+  return {
+    id: value.id,
+    name: typeof value.name === 'string' ? value.name : value.id,
+    color: typeof value.color === 'string' ? value.color : '#f5a623',
+    visible: value.visible !== false,
+    samples,
+  };
+}
+
 /**
  * Parse a project file defensively: unknown fields are ignored, broken
  * entries dropped. Returns null only when the payload is not a Kinetika
@@ -131,6 +171,9 @@ export function parseProject(json: string): ProjectFile | null {
         .map(parseCalibrationPoint)
         .filter((c): c is CalibrationPoint => c !== null)
     : [];
+  const tracks = Array.isArray(data.tracks)
+    ? data.tracks.map(parseTrack).filter((t): t is Track => t !== null)
+    : [];
   const plane = isRecord(data.plane) ? data.plane : {};
   const planeWidth = typeof plane.width === 'number' && plane.width > 0 ? plane.width : 18;
   const planeHeight = typeof plane.height === 'number' && plane.height > 0 ? plane.height : 9;
@@ -148,6 +191,7 @@ export function parseProject(json: string): ProjectFile | null {
     },
     annotations,
     calibration,
+    tracks,
   };
 }
 

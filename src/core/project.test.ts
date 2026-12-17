@@ -53,6 +53,28 @@ describe('project file', () => {
     expect(parsed?.plane.width).toBeGreaterThan(0);
   });
 
+  it('round-trips tracks and loads pre-phase-4 files without them', () => {
+    const project = emptyProject('match.mp4', null);
+    project.tracks = [
+      {
+        id: 'trk-1', name: 'Ball', color: '#40c4ff', visible: true,
+        samples: [
+          { time: 0.1, point: { x: 0.2, y: 0.3 }, source: 'manual', confidence: 1 },
+          { time: 0.2, point: { x: 0.25, y: 0.3 }, source: 'auto', confidence: 0.87 },
+        ],
+      },
+    ];
+    expect(parseProject(serializeProject(project))?.tracks).toEqual(project.tracks);
+    const legacy = parseProject(JSON.stringify({ app: 'kinetika', annotations: [] }));
+    expect(legacy?.tracks).toEqual([]);
+    const broken = parseProject(JSON.stringify({
+      app: 'kinetika',
+      tracks: [{ id: 'x', samples: [{ time: 'soon' }] }, { nope: true }],
+    }));
+    expect(broken?.tracks).toHaveLength(1);
+    expect(broken?.tracks[0]?.samples).toEqual([]);
+  });
+
   it('recomputes the homography from calibration points', () => {
     expect(calibrationHomography(CALIBRATION)).not.toBeNull();
     expect(calibrationHomography(CALIBRATION.slice(0, 3))).toBeNull();

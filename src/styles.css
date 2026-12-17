@@ -164,3 +164,6 @@ select {
   vertical-align: middle;
 }
 .proxy-progress > span { display: block; height: 100%; background: var(--accent); transition: width 0.2s; }
+.track-list li { align-items: center; }
+.track-meta { overflow-wrap: anywhere; }
+.speed-chart { width: 100%; height: 90px; display: block; background: #0b0e11; border-radius: 8px; }
