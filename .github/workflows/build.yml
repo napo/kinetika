@@ -49,7 +49,7 @@ jobs:
       - name: Generate icons
         shell: bash
         run: |
-          base64 -d assets/logo.webp.b64 > /tmp/logo.webp
+          python3 -c "import base64; open('/tmp/logo.webp','wb').write(base64.b64decode(open('assets/logo.webp.b64').read()))"
           npx tauri icon /tmp/logo.webp
 
       - name: Build desktop app
@@ -66,4 +66,3 @@ jobs:
             src-tauri/target/release/bundle/**/*.exe
             src-tauri/target/release/bundle/**/*.dmg
           if-no-files-found: warn
-
