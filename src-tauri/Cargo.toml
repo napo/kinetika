@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "kinetika"
+version = "0.1.0"
+description = "Kinetika: analisi video sportiva multipiattaforma"
+authors = ["Maurizio Napolitano"]
+license = "AGPL-3.0-or-later"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "=2.6.3", features = [] }
+
+[dependencies]
+tauri = { version = "=2.11.6", features = [] }
+serde_json = "1"
+# Native "open video" dialog (exact versions mirror volleymatchup:
+# the newer ones need tauri 2.12)
+tauri-plugin-dialog = "=2.7.0"

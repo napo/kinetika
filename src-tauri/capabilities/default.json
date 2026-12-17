@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Opening the video file chosen by the user","identifier":"default","permissions":["core:default","dialog:allow-open"],"windows":["main"]}
