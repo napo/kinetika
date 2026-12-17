@@ -49,8 +49,8 @@ jobs:
       - name: Generate icons
         shell: bash
         run: |
-          python3 -c "import base64; open('/tmp/logo.webp','wb').write(base64.b64decode(open('assets/logo.webp.b64').read()))"
-          npx tauri icon /tmp/logo.webp
+          python3 -c "import base64; open('logo.webp','wb').write(base64.b64decode(open('assets/logo.webp.b64').read()))"
+          npx tauri icon logo.webp
 
       - name: Build desktop app
         run: npm run desktop:build
