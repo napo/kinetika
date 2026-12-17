@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Pure project file model: JSON serialization, defensive parsing and CSV
+ * export. The homography itself is not stored: calibration points are,
+ * and the matrix is recomputed on load (single source of truth).
+ */
+
+import {
+  measureAnnotation,
+  type Annotation,
+  type AnnotationType,
+} from './annotations';
+import {
+  applyHomography,
+  computeHomography,
+  type Correspondence,
+  type Homography,
+  type Point,
+} from './homography';
+
+export interface CalibrationPoint {
+  /** Calibration target id (see calibrationTargets). */
+  targetId: string;
+  /** Clicked position, normalized image coordinates. */
+  image: Point;
+  /** Known plane position in meters. */
+  plane: Point;
+}
+
+export interface ProjectFile {
+  app: 'kinetika';
+  formatVersion: 1;
+  video: { name: string; path: string | null };
+  annotations: Annotation[];
+  calibration: CalibrationPoint[];
+  /** Calibrated ground plane: preset id plus editable size in meters. */
+  plane: { presetId: string; width: number; height: number };
+}
+
+export function emptyProject(videoName = '', videoPath: string | null = null): ProjectFile {
+  return {
+    app: 'kinetika',
+    formatVersion: 1,
+    video: { name: videoName, path: videoPath },
+    annotations: [],
+    calibration: [],
+    plane: { presetId: 'volleyball', width: 18, height: 9 },
+  };
+}
+
+export function serializeProject(project: ProjectFile): string {
+  return JSON.stringify(project, null, 2);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function parsePoint(value: unknown): Point | null {
+  if (!isRecord(value)) return null;
+  const { x, y } = value;
+  if (typeof x !== 'number' || typeof y !== 'number') return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+const ANNOTATION_TYPES: readonly AnnotationType[] = [
+  'marker', 'line', 'angle', 'freehand', 'text',
+];
+
+function parseAnnotation(value: unknown): Annotation | null {
+  if (!isRecord(value)) return null;
+  const { id, type, points, time, endTime, color, text } = value;
+  if (typeof id !== 'string' || id.length === 0) return null;
+  if (typeof type !== 'string' || !ANNOTATION_TYPES.includes(type as AnnotationType)) {
+    return null;
+  }
+  if (!Array.isArray(points)) return null;
+  const parsedPoints = points.map(parsePoint);
+  if (parsedPoints.some((p) => p === null) || parsedPoints.length === 0) return null;
+  if (typeof time !== 'number' || !Number.isFinite(time) || time < 0) return null;
+  if (endTime !== null && (typeof endTime !== 'number' || !Number.isFinite(endTime))) {
+    return null;
+  }
+  return {
+    id,
+    type: type as AnnotationType,
+    points: parsedPoints as Point[],
+    time,
+    endTime: endTime as number | null,
+    color: typeof color === 'string' ? color : '#f5a623',
+    ...(typeof text === 'string' ? { text } : {}),
+  };
+}
+
+function parseCalibrationPoint(value: unknown): CalibrationPoint | null {
+  if (!isRecord(value)) return null;
+  const image = parsePoint(value.image);
+  const plane = parsePoint(value.plane ?? value.court);
+  if (!image || !plane) return null;
+  return {
+    targetId: typeof value.targetId === 'string' ? value.targetId : 'custom',
+    image,
+    plane,
+  };
+}
+
+/**
+ * Parse a project file defensively: unknown fields are ignored, broken
+ * entries dropped. Returns null only when the payload is not a Kinetika
+ * project at all.
+ */
+export function parseProject(json: string): ProjectFile | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  if (!isRecord(data) || data.app !== 'kinetika') return null;
+  const video = isRecord(data.video) ? data.video : {};
+  const annotations = Array.isArray(data.annotations)
+    ? data.annotations
+        .map(parseAnnotation)
+        .filter((a): a is Annotation => a !== null)
+    : [];
+  const calibration = Array.isArray(data.calibration)
+    ? data.calibration
+        .map(parseCalibrationPoint)
+        .filter((c): c is CalibrationPoint => c !== null)
+    : [];
+  const plane = isRecord(data.plane) ? data.plane : {};
+  const planeWidth = typeof plane.width === 'number' && plane.width > 0 ? plane.width : 18;
+  const planeHeight = typeof plane.height === 'number' && plane.height > 0 ? plane.height : 9;
+  return {
+    app: 'kinetika',
+    formatVersion: 1,
+    plane: {
+      presetId: typeof plane.presetId === 'string' ? plane.presetId : 'custom',
+      width: planeWidth,
+      height: planeHeight,
+    },
+    video: {
+      name: typeof video.name === 'string' ? video.name : '',
+      path: typeof video.path === 'string' ? video.path : null,
+    },
+    annotations,
+    calibration,
+  };
+}
+
+/** Image -> plane homography from calibration points (null if < 4/degenerate). */
+export function calibrationHomography(
+  calibration: CalibrationPoint[],
+): Homography | null {
+  const pairs: Correspondence[] = calibration.map((c) => ({
+    from: c.image,
+    to: c.plane,
+  }));
+  return computeHomography(pairs);
+}
+
+function csvCell(value: string | number): string {
+  const text = String(value);
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function fmt(value: number, digits = 4): string {
+  return Number.isFinite(value) ? value.toFixed(digits) : '';
+}
+
+/**
+ * CSV export: one row per annotation point, with image coordinates,
+ * plane meters (when calibrated) and the annotation measurement.
+ */
+export function annotationsToCsv(
+  annotations: Annotation[],
+  homography: Homography | null,
+  imageWidth: number,
+  imageHeight: number,
+): string {
+  const header = [
+    'time_s', 'end_time_s', 'type', 'id', 'label', 'point_index',
+    'image_x', 'image_y', 'plane_x_m', 'plane_y_m', 'measure', 'unit',
+  ];
+  const lines = [header.join(',')];
+  const sorted = [...annotations].sort((a, b) => a.time - b.time);
+  for (const annotation of sorted) {
+    const measurement = measureAnnotation(annotation, homography, imageWidth, imageHeight);
+    annotation.points.forEach((point, index) => {
+      const plane = homography ? applyHomography(homography, point) : null;
+      lines.push(
+        [
+          fmt(annotation.time, 3),
+          annotation.endTime === null ? '' : fmt(annotation.endTime, 3),
+          annotation.type,
+          csvCell(annotation.id),
+          csvCell(annotation.text ?? ''),
+          index,
+          fmt(point.x),
+          fmt(point.y),
+          plane ? fmt(plane.x, 3) : '',
+          plane ? fmt(plane.y, 3) : '',
+          index === 0 && measurement ? fmt(measurement.value, 3) : '',
+          index === 0 && measurement ? measurement.unit : '',
+        ].join(','),
+      );
+    });
+  }
+  return lines.join('\n') + '\n';
+}

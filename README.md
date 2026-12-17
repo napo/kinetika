@@ -5,12 +5,15 @@ SPDX-License-Identifier: CC-BY-4.0
 
 # Kinetika
 
-Multiplatform (Linux, Windows, macOS), local-first sports video analysis:
-no account, no uploads. Inspired by Kinovea, which runs only on Windows
+Multiplatform (Linux, Windows, macOS), local-first sports motion analysis
+for **any sport** — volleyball, basketball, soccer, tennis, athletics,
+rehab, technique work: if it moves on video, Kinetika measures it. No
+account, no uploads. Inspired by Kinovea, which runs only on Windows
 (WinForms / .NET Framework 4.8, roughly 189,000 lines of C#): this code is
-new, written from scratch with Tauri 2 + React 19 + TypeScript + Vite, the
-same stack as MatchUp. End goal: extract players and ball touches from a
-volleyball match video, with court calibration.
+new, written from scratch with Tauri 2 + React 19 + TypeScript + Vite.
+Long-term goal: automatic player/ball detection and event extraction on
+top of the manual analysis tools (volleyball is the maintainer's first
+use case, not a limitation).
 
 The name comes from the Greek κινητική, the science of movement.
 
@@ -52,10 +55,10 @@ requirement: it is an optional bonus.
   slow motion 0.1x / 0.25x / 0.5x / 1x / 2x.
 - Timeline with scrubbing, `HH:MM:SS.mmm` timecode, current/total frame.
 - A-B loop: points via buttons or I/O keys, region highlighted on timeline.
-- Synthetic test video in `fixtures/test-pallavolo.mp4` (1280x720, 30 fps,
+- Synthetic test video in `fixtures/test-pallavolo.mp4` (volleyball example) (1280x720, 30 fps,
   5 s, moving ball on a stylized court).
 
-### Phase 2 — FFmpeg/Rust engine (this)
+### Phase 2 — FFmpeg/Rust engine
 
 Desktop builds use the system `ffmpeg`/`ffprobe` through Rust Tauri
 commands (`src-tauri/src/engine.rs`); the web build keeps working through
@@ -81,6 +84,36 @@ the HTML5 player alone.
 - **Safety**: paths validated (existing file, known video extension),
   processes spawned with argument arrays (never a shell), timeouts on every
   invocation, stable English error codes mapped to Italian UI messages.
+
+### Phase 3 — annotations, plane calibration, i18n (this)
+
+- **Annotations** on a Canvas 2D overlay (letterboxed to the video rect,
+  devicePixelRatio-aware, works paused, stepping and playing): marker,
+  measured line, angle, freehand, text label; color choice, visibility
+  window per annotation (keyframe time + duration, or persistent),
+  select/move (whole annotation or single points), eraser, undo/redo
+  (Ctrl+Z / Ctrl+Shift+Z), annotation list with jump-to-time.
+- **Generic plane calibration**: pick a surface preset (volleyball
+  18x9, basketball 28x15, futsal 40x20, tennis doubles 23.77x10.97,
+  soccer 105x68) or enter custom length/depth in meters. Click the 4
+  corners in guided order, optionally add edge points; a DLT homography
+  (least squares beyond 4 points) maps image <-> plane meters, with
+  reprojection error shown. Draggable handles fine-tune positions.
+- **Measurements in meters** when calibrated (line/freehand length,
+  angle in degrees on the plane), pixels otherwise. Projected plane
+  grid overlay (1 m on small surfaces, coarser on big fields), live
+  cursor readout in plane meters, top-down mini plane view with
+  projected markers.
+- **Project file** (JSON: video name/path, annotations, calibration,
+  plane) save/load, autosave to localStorage, CSV export of markers and
+  measurements (time, type, image x/y, plane x/y in meters). Save/load
+  uses browser download + file picker on both web and desktop for now
+  (no extra Tauri fs plugin yet).
+- **Multilingual UI**: English and Italian dictionaries covering every
+  UI string, language switcher in the top bar, default from the system
+  language (Italian systems get Italian, everything else English),
+  choice persisted. English is the source/fallback; adding a language
+  means adding one typed dictionary file.
 
 Honest limits: playback still uses the webview HTML5 player (codec support
 varies by platform: WebKitGTK on Linux, WebView2 on Windows, WKWebView on
@@ -108,15 +141,21 @@ always safe.
 ## Architecture
 
 - `src/core/` — pure TypeScript logic (timecode, frame math, A-B loop,
-  CPU-first policy, frame-rate parsing, proxy decision, cache keys): no
-  React, DOM or Tauri. Tested with Vitest (`*.test.ts` next to the code).
+  CPU-first policy, frame-rate parsing, proxy decision, cache keys,
+  homography/DLT, generic plane model with sport presets, annotation
+  model/measurements, project JSON + CSV): no React, DOM or Tauri.
+  Tested with Vitest (`*.test.ts` next to the code).
+- `src/i18n/` — typed translation dictionaries (`en.ts` source, `it.ts`),
+  language detection/persistence, translator with interpolation.
+- `src/ui/` — Canvas 2D overlays (annotations, calibration, mini plane).
 - `src/player/` — `VideoPlayer` interface and the HTML5 adapter used for
   playback.
 - `src/platform/` — file opening (web File/blob vs Tauri native dialog) and
   the typed FFmpeg engine client (`ffmpegEngine.ts`), which resolves to
   `null` on the web so the HTML5 path always works.
-- `src/App.tsx` — Italian UI, dark video-tool theme. (UI strings are
-  Italian for now; code, comments and docs are English — see `AGENTS.md`.)
+- `src/App.tsx` — UI composition, dark video-tool theme. All UI strings
+  go through `src/i18n/` (English + Italian); code, comments and docs
+  are English — see `AGENTS.md`.
 - `src-tauri/` — Tauri 2 desktop shell (versions aligned with
   volleymatchup) plus the FFmpeg engine commands.
 
@@ -151,12 +190,14 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
 2. **Phase 2 (done)**: FFmpeg/Rust engine — real metadata, frame-accurate
    stills with bounded cache, 720p proxy with progress, CPU-first with
    optional hardware decode.
-3. **Phase 3**: annotations (drawings, keyframes, measurements) and court
-   calibration with homography (real 18x9 m coordinates), Canvas 2D overlay.
+3. **Phase 3 (done)**: annotations (drawings, keyframes, measurements),
+   generic plane calibration with homography and sport presets, Canvas 2D
+   overlay, project JSON/CSV, English + Italian UI.
 4. **Phase 4**: ONNX detection on CPU (players + ball, small model, stride)
-   and tracking, trajectories on a 2D court plan.
-5. **Phase 5**: ball-touch events, CSV/JSON export (towards OpenVolleyScout),
-   Linux/Windows/macOS packaging (including bundled FFmpeg).
+   and tracking, trajectories on the 2D plane view.
+5. **Phase 5**: sport-specific event tagging (e.g. ball touches for
+   volleyball, towards OpenVolleyScout), Linux/Windows/macOS packaging
+   (including bundled FFmpeg).
 
 ## License
 

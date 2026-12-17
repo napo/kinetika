@@ -7,10 +7,15 @@ SPDX-License-Identifier: CC-BY-4.0
 
 - **Language**: code, comments, identifiers, test descriptions, commit
   messages and documentation are written in **English** (open source
-  audience). UI strings are Italian for now, until i18n is structured;
-  conversation with the maintainer is Italian, the repository is English.
+  audience). The UI is multilingual via `src/i18n/` (English source +
+  Italian; no hardcoded UI strings — every string is a dictionary key).
+  Conversation with the maintainer is Italian, the repository is English.
+- **Scope**: Kinetika is a general sports motion-analysis app for any
+  sport (like Kinovea), never volleyball-only. Calibration is a generic
+  ground plane with editable size and sport presets; core naming stays
+  sport-agnostic (plane/field, not court).
 - **Errors from the Rust core** are stable English codes (e.g.
-  `ffmpeg_not_found`), mapped to Italian UI text in
+  `ffmpeg_not_found`), mapped to i18n keys in
   `src/platform/ffmpegEngine.ts`.
 - **CPU-first**: hardware acceleration/GPU is never a requirement. Every
   feature must work with software decode and CPU compute; "Auto" mode may

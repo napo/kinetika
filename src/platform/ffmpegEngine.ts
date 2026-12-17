@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { PerformanceMode } from '../core/performance';
+import type { TranslationKey } from '../i18n/en';
 import { isTauri } from './openVideo';
 
 /**
@@ -9,7 +10,7 @@ import { isTauri } from './openVideo';
  * On the web (or if the desktop shell is absent) every call resolves to null
  * and the app keeps working through the HTML5 player: the engine is an
  * enhancement, never a requirement. Rust errors carry stable English codes;
- * `engineErrorMessage` maps them to Italian UI text.
+ * `engineErrorKey` maps them to i18n keys for the UI.
  */
 
 export interface EngineStatus {
@@ -105,36 +106,32 @@ export async function onProxyProgress(
   return listen<ProxyProgress>('proxy-progress', (event) => handler(event.payload));
 }
 
-/** Map stable Rust error codes to Italian UI messages. */
-export function engineErrorMessage(error: unknown): string {
+/** Map a stable Rust error code to an i18n translation key. */
+export function engineErrorKey(error: unknown): { key: TranslationKey; raw: string } {
   const raw = error instanceof Error ? error.message : String(error);
   const code = raw.split(':')[0]?.trim() ?? '';
   switch (code) {
     case 'ffmpeg_not_found':
     case 'ffprobe_not_found':
-      return (
-        'FFmpeg non trovato: installalo e riavvia Kinetika ' +
-        '(Linux: sudo apt install ffmpeg; macOS: brew install ffmpeg; ' +
-        'Windows: winget install Gyan.FFmpeg). Il player continua a funzionare.'
-      );
+      return { key: 'engine.ffmpegNotFound', raw };
     case 'file_not_found':
     case 'not_a_file':
-      return 'File video non trovato sul disco.';
+      return { key: 'engine.fileNotFound', raw };
     case 'unsupported_extension':
-      return 'Formato file non riconosciuto come video.';
+      return { key: 'engine.unsupportedExtension', raw };
     case 'no_video_stream':
-      return 'Nessuna traccia video in questo file.';
+      return { key: 'engine.noVideoStream', raw };
     case 'probe_failed':
-      return 'Impossibile leggere i metadati del video con ffprobe.';
+      return { key: 'engine.probeFailed', raw };
     case 'frame_extract_failed':
-      return 'Estrazione del fotogramma non riuscita.';
+      return { key: 'engine.frameFailed', raw };
     case 'proxy_failed':
-      return 'Creazione del proxy non riuscita.';
+      return { key: 'engine.proxyFailed', raw };
     case 'timeout':
-      return 'Operazione FFmpeg troppo lunga, interrotta.';
+      return { key: 'engine.timeout', raw };
     case 'cache_unavailable':
-      return 'Cartella cache non disponibile.';
+      return { key: 'engine.cacheUnavailable', raw };
     default:
-      return `Motore FFmpeg: ${raw}`;
+      return { key: 'engine.generic', raw };
   }
 }

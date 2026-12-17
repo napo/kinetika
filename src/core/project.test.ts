@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { describe, expect, it } from 'vitest';
+import type { Annotation } from './annotations';
+import {
+  annotationsToCsv,
+  calibrationHomography,
+  emptyProject,
+  parseProject,
+  serializeProject,
+  type CalibrationPoint,
+} from './project';
+
+const CALIBRATION: CalibrationPoint[] = [
+  { targetId: 'corner-0-0', image: { x: 0, y: 0 }, plane: { x: 0, y: 0 } },
+  { targetId: 'corner-w-0', image: { x: 1, y: 0 }, plane: { x: 18, y: 0 } },
+  { targetId: 'corner-w-h', image: { x: 1, y: 1 }, plane: { x: 18, y: 9 } },
+  { targetId: 'corner-0-h', image: { x: 0, y: 1 }, plane: { x: 0, y: 9 } },
+];
+
+const MARKER: Annotation = {
+  id: 'm1',
+  type: 'marker',
+  points: [{ x: 0.5, y: 0.5 }],
+  time: 1.25,
+  endTime: null,
+  color: '#f5a623',
+  text: 'touch, "one"',
+};
+
+describe('project file', () => {
+  it('round-trips through JSON', () => {
+    const project = emptyProject('match.mp4', '/videos/match.mp4');
+    project.annotations = [MARKER];
+    project.calibration = CALIBRATION;
+    project.plane = { presetId: 'basketball', width: 28, height: 15 };
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed).toEqual(project);
+  });
+
+  it('rejects non-Kinetika payloads and drops broken entries', () => {
+    expect(parseProject('not json')).toBeNull();
+    expect(parseProject('{"app":"other"}')).toBeNull();
+    const parsed = parseProject(
+      JSON.stringify({
+        app: 'kinetika',
+        annotations: [MARKER, { id: 3 }, { ...MARKER, id: 'bad', points: [{ x: 'a', y: 1 }] }],
+        calibration: [...CALIBRATION, { nope: true }],
+      }),
+    );
+    expect(parsed?.annotations).toHaveLength(1);
+    expect(parsed?.calibration).toHaveLength(4);
+    expect(parsed?.plane.width).toBeGreaterThan(0);
+  });
+
+  it('recomputes the homography from calibration points', () => {
+    expect(calibrationHomography(CALIBRATION)).not.toBeNull();
+    expect(calibrationHomography(CALIBRATION.slice(0, 3))).toBeNull();
+  });
+});
+
+describe('CSV export', () => {
+  it('exports image and plane coordinates with quoting', () => {
+    const h = calibrationHomography(CALIBRATION);
+    const csv = annotationsToCsv([MARKER], h, 1920, 1080);
+    const [header, row] = csv.trim().split('\n');
+    expect(header).toContain('plane_x_m');
+    expect(row).toContain('1.250');
+    expect(row).toContain('"touch, ""one"""');
+    expect(row).toContain('9.000'); // plane x = center of 18 m
+    expect(row).toContain('4.500'); // plane y = center of 9 m
+  });
+
+  it('leaves plane columns empty without calibration', () => {
+    const csv = annotationsToCsv([MARKER], null, 1920, 1080);
+    const row = csv.trim().split('\n')[1];
+    expect(row?.endsWith(',,')).toBe(true);
+  });
+});

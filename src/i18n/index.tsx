@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Minimal typed i18n layer. English is the source/fallback dictionary;
+ * Italian must cover the same keys (compile-time checked). Default
+ * language comes from the system/browser (it -> Italian, else English);
+ * the user's choice persists in localStorage.
+ */
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import { en, type TranslationKey } from './en';
+import { it } from './it';
+
+export type Language = 'en' | 'it';
+export type { TranslationKey };
+
+export const LANGUAGES: readonly { id: Language; label: string }[] = [
+  { id: 'en', label: 'English' },
+  { id: 'it', label: 'Italiano' },
+];
+
+const STORAGE_KEY = 'kinetika-lang';
+const DICTIONARIES: Record<Language, Record<TranslationKey, string>> = { en, it };
+
+export function isLanguage(value: unknown): value is Language {
+  return value === 'en' || value === 'it';
+}
+
+/** Pure default-language rule, unit-tested. */
+export function detectLanguage(
+  stored: string | null,
+  systemLanguage: string | null | undefined,
+): Language {
+  if (isLanguage(stored)) return stored;
+  return systemLanguage?.toLowerCase().startsWith('it') ? 'it' : 'en';
+}
+
+/** Pure translator with {placeholder} interpolation and English fallback. */
+export function translate(
+  language: Language,
+  key: TranslationKey,
+  vars?: Record<string, string | number>,
+): string {
+  let text = DICTIONARIES[language][key] ?? en[key] ?? key;
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      text = text.replaceAll(`{${name}}`, String(value));
+    }
+  }
+  return text;
+}
+
+interface I18nContextValue {
+  language: Language;
+  setLanguage: (language: Language) => void;
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
+}
+
+const I18nContext = createContext<I18nContextValue>({
+  language: 'en',
+  setLanguage: () => undefined,
+  t: (key, vars) => translate('en', key, vars),
+});
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [language, setLanguageState] = useState<Language>(() =>
+    detectLanguage(
+      typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null,
+      typeof navigator !== 'undefined' ? navigator.language : null,
+    ),
+  );
+
+  const setLanguage = useCallback((next: Language) => {
+    setLanguageState(next);
+    try {
+      localStorage.setItem(STORAGE_KEY, next);
+    } catch {
+      // Storage unavailable (private mode): language still applies now.
+    }
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
+  const value = useMemo<I18nContextValue>(
+    () => ({
+      language,
+      setLanguage,
+      t: (key, vars) => translate(language, key, vars),
+    }),
+    [language, setLanguage],
+  );
+
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nContextValue {
+  return useContext(I18nContext);
+}
