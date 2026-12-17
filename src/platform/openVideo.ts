@@ -6,7 +6,7 @@ import type { VideoSource } from '../player/types';
  * Opening a video, abstracted over web and Tauri desktop.
  * Web: <input type=file> / drag-drop File objects -> blob: URL.
  * Tauri: native dialog -> absolute path + asset: URL (convertFileSrc).
- * The path is what the future FFmpeg/Rust engine will consume directly.
+ * The path is what the FFmpeg/Rust engine consumes directly.
  */
 
 export function isTauri(): boolean {
@@ -39,4 +39,14 @@ export async function pickVideoNative(): Promise<VideoSource | null> {
   if (!selected || typeof selected !== 'string') return null;
   const name = selected.split(/[\\/]/).pop() ?? selected;
   return { name, url: convertFileSrc(selected), path: selected };
+}
+
+/** Build a playable source from an absolute path (original or proxy file). */
+export async function sourceFromPath(path: string, name?: string): Promise<VideoSource> {
+  const { convertFileSrc } = await import('@tauri-apps/api/core');
+  return {
+    name: name ?? path.split(/[\\/]/).pop() ?? path,
+    url: convertFileSrc(path),
+    path,
+  };
 }

@@ -9,13 +9,11 @@ import {
   formatDuration,
   formatRate,
   formatTimecode,
-  isFps,
   loopJumpTarget,
   loopRange,
   stepFrameTime,
   timeToFrame,
   totalFrames,
-  type Fps,
   type LoopSegment,
 } from './core/playback';
 import {
@@ -25,7 +23,22 @@ import {
   recommendProxy,
   type PerformanceMode,
 } from './core/performance';
-import { isTauri, looksLikeVideo, pickVideoNative, sourceFromFile } from './platform/openVideo';
+import { formatFileSize, formatFps, proxyDecision } from './core/engine';
+import {
+  engineErrorMessage,
+  extractFrame,
+  makeProxy,
+  onProxyProgress,
+  probeVideo,
+  type VideoProbe,
+} from './platform/ffmpegEngine';
+import {
+  isTauri,
+  looksLikeVideo,
+  pickVideoNative,
+  sourceFromFile,
+  sourceFromPath,
+} from './platform/openVideo';
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 
@@ -41,27 +54,107 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [rate, setRate] = useState<number>(1);
-  const [fps, setFps] = useState<Fps>(DEFAULT_FPS);
+  const [fps, setFps] = useState<number>(DEFAULT_FPS);
   const [loop, setLoop] = useState<LoopSegment>(EMPTY_LOOP);
   const [loopOn, setLoopOn] = useState(false);
   const [perfMode, setPerfMode] = useState<PerformanceMode>(DEFAULT_PERFORMANCE_MODE);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [probe, setProbe] = useState<VideoProbe | null>(null);
+  const [proxyPath, setProxyPath] = useState<string | null>(null);
+  const [proxyBusy, setProxyBusy] = useState(false);
+  const [proxyPercent, setProxyPercent] = useState(0);
+  const [frameOverlay, setFrameOverlay] = useState<string | null>(null);
+
+  const loadTokenRef = useRef(0);
+  const overlayTokenRef = useRef(0);
+  const overlayTimerRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const probeRef = useRef<VideoProbe | null>(null);
+  const sourceRef = useRef<VideoSource | null>(null);
+  const proxyPathRef = useRef<string | null>(null);
+  const perfModeRef = useRef<PerformanceMode>(DEFAULT_PERFORMANCE_MODE);
+  sourceRef.current = source;
+  proxyPathRef.current = proxyPath;
+  perfModeRef.current = perfMode;
 
   const duration = Number.isFinite(meta.duration) ? meta.duration : 0;
   const range = loopRange(loop);
+  const proxy = probe
+    ? proxyDecision({
+        width: probe.width,
+        height: probe.height,
+        durationSec: probe.durationSec,
+        fileSizeBytes: probe.fileSizeBytes,
+        codec: probe.codec,
+      })
+    : { needed: recommendProxy(meta.width, meta.height, duration), reasons: [] };
 
-  const loadSource = useCallback((next: VideoSource) => {
-    setError(null);
-    setLoop(EMPTY_LOOP);
-    setLoopOn(false);
-    setTime(0);
-    setPlaying(false);
-    setMeta({ duration: Number.NaN, width: 0, height: 0 });
-    setSource(next);
-    playerRef.current?.load(next);
-    playerRef.current?.setRate(rate);
-  }, [rate]);
+  // Frame-accurate still from the FFmpeg engine, shown while paused/stepping
+  // so stepping does not depend on webview seek precision.
+  const showEngineFrame = useCallback((t: number) => {
+    const path = proxyPathRef.current ?? sourceRef.current?.path;
+    if (!path || !isTauri()) return;
+    const token = ++overlayTokenRef.current;
+    extractFrame(path, t * 1000, 1280, perfModeRef.current)
+      .then((frame) => {
+        if (frame && token === overlayTokenRef.current) {
+          setFrameOverlay(`data:${frame.mimeType};base64,${frame.jpegBase64}`);
+        }
+      })
+      .catch((e: unknown) => {
+        if (token === overlayTokenRef.current) setNotice(engineErrorMessage(e));
+      });
+  }, []);
+
+  const showEngineFrameDebounced = useCallback(
+    (t: number) => {
+      if (overlayTimerRef.current !== null) window.clearTimeout(overlayTimerRef.current);
+      overlayTimerRef.current = window.setTimeout(() => showEngineFrame(t), 120);
+    },
+    [showEngineFrame],
+  );
+
+  const loadSource = useCallback(
+    (next: VideoSource) => {
+      const token = ++loadTokenRef.current;
+      setError(null);
+      setNotice(null);
+      setProbe(null);
+      probeRef.current = null;
+      setProxyPath(null);
+      setProxyBusy(false);
+      setFrameOverlay(null);
+      setLoop(EMPTY_LOOP);
+      setLoopOn(false);
+      setTime(0);
+      setPlaying(false);
+      setMeta({ duration: Number.NaN, width: 0, height: 0 });
+      setSource(next);
+      playerRef.current?.load(next);
+      playerRef.current?.setRate(rate);
+      // Desktop: read real metadata (fps, codec, size) through ffprobe.
+      if (next.path && isTauri()) {
+        probeVideo(next.path)
+          .then((result) => {
+            if (!result || token !== loadTokenRef.current) return;
+            setProbe(result);
+            probeRef.current = result;
+            setMeta({
+              duration: result.durationSec,
+              width: result.width,
+              height: result.height,
+            });
+            if (result.fps > 0) setFps(Math.round(result.fps * 1000) / 1000);
+          })
+          .catch((e: unknown) => {
+            if (token === loadTokenRef.current) setNotice(engineErrorMessage(e));
+          });
+      }
+    },
+    [rate],
+  );
 
   // Create the phase-1 HTML5 player once the <video> element exists.
   useEffect(() => {
@@ -69,14 +162,25 @@ export default function App() {
     const player = new Html5Player(videoRef.current);
     playerRef.current = player;
     const offs = [
-      player.on('metadata', () => setMeta(player.getMetadata())),
-      player.on('play', () => setPlaying(true)),
+      player.on('metadata', () => {
+        // Probed metadata (original file) wins over the playing element,
+        // which may be showing the downscaled proxy.
+        if (!probeRef.current) setMeta(player.getMetadata());
+        if (pendingSeekRef.current !== null) {
+          player.seek(pendingSeekRef.current);
+          pendingSeekRef.current = null;
+        }
+      }),
+      player.on('play', () => {
+        setPlaying(true);
+        setFrameOverlay(null);
+      }),
       player.on('pause', () => setPlaying(false)),
       player.on('ended', () => setPlaying(false)),
       player.on('error', () =>
         setError(
           'Impossibile riprodurre questo file nella webview (codec non supportato?). ' +
-            'Nella fase FFmpeg il file verra letto direttamente dal motore nativo.',
+            'Crea il proxy 720p con il motore FFmpeg per riprodurlo comunque.',
         ),
       ),
     ];
@@ -114,11 +218,13 @@ export default function App() {
     if (!player || !source) return;
     if (player.getState().playing) {
       player.pause();
-      setTime(player.getState().time);
+      const t = player.getState().time;
+      setTime(t);
+      showEngineFrame(t);
     } else {
       void player.play().catch(() => setError('Riproduzione non avviata.'));
     }
-  }, [source]);
+  }, [source, showEngineFrame]);
 
   const step = useCallback(
     (deltaFrames: number) => {
@@ -128,14 +234,53 @@ export default function App() {
       const target = stepFrameTime(player.getState().time, deltaFrames, fps, duration);
       player.seek(target);
       setTime(target);
+      showEngineFrame(target);
     },
-    [source, fps, duration],
+    [source, fps, duration, showEngineFrame],
   );
 
-  const seekTo = useCallback((t: number) => {
-    playerRef.current?.seek(t);
-    setTime(t);
-  }, []);
+  const seekTo = useCallback(
+    (t: number) => {
+      playerRef.current?.seek(t);
+      setTime(t);
+      if (!playerRef.current?.getState().playing) showEngineFrameDebounced(t);
+    },
+    [showEngineFrameDebounced],
+  );
+
+  // Create (or reuse from cache) a 720p proxy and play it, keeping the
+  // original path for analysis/export. Encoding is CPU x264; hardware is
+  // only an optional decode bonus in Auto mode.
+  const createProxy = useCallback(async () => {
+    const original = sourceRef.current;
+    if (!original?.path || proxyBusy) return;
+    setProxyBusy(true);
+    setProxyPercent(0);
+    setNotice(null);
+    const off = await onProxyProgress((progress) => {
+      if (progress.path === original.path) setProxyPercent(Math.max(0, progress.percent));
+    });
+    try {
+      const result = await makeProxy(original.path, 720, perfModeRef.current);
+      if (!result) return;
+      const proxySource = await sourceFromPath(result.proxyPath, original.name);
+      pendingSeekRef.current = playerRef.current?.getState().time ?? 0;
+      setProxyPath(result.proxyPath);
+      playerRef.current?.load(proxySource);
+      playerRef.current?.setRate(rate);
+      setFrameOverlay(null);
+      setNotice(
+        result.cached
+          ? 'Proxy 720p riusato dalla cache.'
+          : 'Proxy 720p pronto: riproduzione sul proxy, originale conservato.',
+      );
+    } catch (e) {
+      setNotice(engineErrorMessage(e));
+    } finally {
+      off();
+      setProxyBusy(false);
+    }
+  }, [proxyBusy, rate]);
 
   const changeRate = useCallback((next: number) => {
     setRate(next);
@@ -238,6 +383,9 @@ export default function App() {
 
       <main className="stage">
         <video ref={videoRef} className={source ? 'video' : 'video hidden'} />
+        {frameOverlay && source && (
+          <img className="frame-overlay" src={frameOverlay} alt="" aria-hidden="true" />
+        )}
         {!source && (
           <div className="empty">
             <h2>Trascina qui un video di partita</h2>
@@ -246,7 +394,7 @@ export default function App() {
               nessun caricamento online.
             </p>
             <p className="hint">
-              Fase 1: riproduzione, slow-motion, avanzamento frame per frame, loop A-B.
+              Riproduzione, slow-motion, fotogramma preciso via FFmpeg, proxy 720p per i file pesanti, loop A-B.
               Poi: annotazioni, calibrazione del campo, rilevamento giocatrici e palla.
             </p>
           </div>
@@ -257,6 +405,12 @@ export default function App() {
       {error && (
         <div className="error" role="alert">
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="notice" role="status">
+          {notice}
         </div>
       )}
 
@@ -271,11 +425,35 @@ export default function App() {
                 {meta.width > 0 ? `${meta.width}x${meta.height}` : 'risoluzione ?'}
                 {' - '}
                 {duration > 0 ? formatDuration(duration) : 'durata ?'}
-                {duration > 0 && ` - ${totalFrames(duration, fps)} frame a ${fps} fps`}
+                {duration > 0 && ` - ${totalFrames(duration, fps)} frame a ${formatFps(fps)} fps`}
+                {probe &&
+                  ` - ${probe.codec} - ${formatFileSize(probe.fileSizeBytes)}` +
+                    (probe.rotationDeg !== 0 ? ` - rotazione ${probe.rotationDeg} gradi` : '')}
               </span>
-              {recommendProxy(meta.width, meta.height, duration) && (
-                <span className="badge" title="File pesante per la CPU: nella fase FFmpeg verra creato un proxy leggero per l'analisi">
-                  proxy consigliato
+              {proxyPath ? (
+                <span className="badge" title="Riproduzione sul proxy leggero; analisi ed export restano sull'originale">
+                  proxy 720p attivo
+                </span>
+              ) : (
+                proxy.needed && (
+                  <span className="badge" title="File pesante per la CPU o codec non supportato dalla webview">
+                    proxy consigliato
+                  </span>
+                )
+              )}
+              {source.path && !proxyPath && (
+                <button
+                  type="button"
+                  disabled={proxyBusy}
+                  onClick={() => void createProxy()}
+                  title="Crea una copia leggera 720p (CPU) per analisi fluida"
+                >
+                  {proxyBusy ? `Proxy ${Math.round(proxyPercent)}%` : 'Crea proxy 720p'}
+                </button>
+              )}
+              {proxyBusy && (
+                <span className="proxy-progress" aria-label="Avanzamento proxy">
+                  <span style={{ width: `${Math.min(100, proxyPercent)}%` }} />
                 </span>
               )}
             </>
@@ -352,12 +530,12 @@ export default function App() {
             fps
             <select
               value={fps}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (isFps(v)) setFps(v);
-              }}
-              title="Frame rate usato per l'avanzamento frame per frame"
+              onChange={(e) => setFps(Number(e.target.value))}
+              title="Frame rate per l'avanzamento frame per frame (dal file, modificabile)"
             >
+              {!(FPS_OPTIONS as readonly number[]).includes(fps) && (
+                <option value={fps}>{formatFps(fps)} (dal file)</option>
+              )}
               {FPS_OPTIONS.map((v) => (
                 <option key={v} value={v}>
                   {v}

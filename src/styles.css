@@ -103,3 +103,19 @@ select {
 .controls { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; margin-top: 8px; }
 .group { display: flex; gap: 6px; align-items: center; }
 .keys { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+
+.frame-overlay {
+  position: absolute; max-width: calc(100% - 36px); max-height: calc(100vh - 330px);
+  border-radius: 6px; pointer-events: none;
+}
+.notice {
+  margin: 0; padding: 9px 20px; color: var(--accent);
+  background: rgba(245, 166, 35, 0.08); border-top: 1px solid rgba(245, 166, 35, 0.3);
+  font-size: 13.5px;
+}
+.proxy-progress {
+  display: inline-block; width: 140px; height: 8px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); overflow: hidden;
+  vertical-align: middle;
+}
+.proxy-progress > span { display: block; height: 100%; background: var(--accent); transition: width 0.2s; }
