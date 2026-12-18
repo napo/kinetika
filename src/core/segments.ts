@@ -26,10 +26,12 @@ import {
   type Point,
 } from './homography';
 import {
+  classifyPlanePoint,
   interpolateAt,
   smoothSamples,
   type Track,
 } from './tracks';
+import type { PlaneSpec } from './plane';
 
 export interface TrackedSegment {
   id: string;
@@ -87,6 +89,8 @@ export interface SegmentSample {
    * Plane: direction angle in plane coordinates, atan2(dy, dx).
    */
   angleDeg: number;
+  /** 'invalid' when an endpoint is airborne/off-plane: image values. */
+  planeValidity: 'valid' | 'invalid' | null;
 }
 
 export interface SegmentOptions {
@@ -95,6 +99,8 @@ export interface SegmentOptions {
   imageHeight?: number;
   /** Line-calibration scale; ignored when a homography is given. */
   lineMetersPerPixel?: number | null;
+  /** Calibrated plane size for airborne-point validity. */
+  planeSize?: PlaneSpec | null;
 }
 
 function findTrack(tracks: readonly Track[], id: string): Track | null {
@@ -116,12 +122,28 @@ function mappedPoints(
   to: Point,
   homography: Homography | null,
   options: SegmentOptions,
-): { a: Point; b: Point; unit: 'm' | 'px'; calibration: SegmentCalibration } | null {
+): {
+  a: Point; b: Point; unit: 'm' | 'px'; calibration: SegmentCalibration;
+  planeValidity: 'valid' | 'invalid' | null;
+} | null {
   if (homography) {
     const a = applyHomography(homography, from);
     const b = applyHomography(homography, to);
-    if (!a || !b) return null;
-    return { a, b, unit: 'm', calibration: 'plane' };
+    const valid =
+      classifyPlanePoint(homography, from, a, options.planeSize) === 'valid' &&
+      classifyPlanePoint(homography, to, b, options.planeSize) === 'valid';
+    if (valid && a && b) {
+      return { a, b, unit: 'm', calibration: 'plane', planeValidity: 'valid' };
+    }
+    // Airborne/off-plane endpoint: fall through to image pixels,
+    // labeled invalid instead of extrapolated plane metres.
+    const width = options.imageWidth && options.imageWidth > 0 ? options.imageWidth : 1920;
+    const height = options.imageHeight && options.imageHeight > 0 ? options.imageHeight : 1080;
+    return {
+      a: { x: from.x * width, y: from.y * height },
+      b: { x: to.x * width, y: to.y * height },
+      unit: 'px', calibration: 'none', planeValidity: 'invalid',
+    };
   }
   const width = options.imageWidth && options.imageWidth > 0 ? options.imageWidth : 1920;
   const height =
@@ -133,6 +155,7 @@ function mappedPoints(
     b: { x: to.x * width * factor, y: to.y * height * factor },
     unit: scale && scale > 0 ? 'm' : 'px',
     calibration: scale && scale > 0 ? 'line' : 'none',
+    planeValidity: null,
   };
 }
 
@@ -166,6 +189,7 @@ export function segmentAtTime(
     unit: mapped.unit,
     calibration: mapped.calibration,
     angleDeg,
+    planeValidity: mapped.planeValidity,
   };
 }
 
@@ -244,7 +268,14 @@ export function centerOfMassAtTime(
   const image = { x: weightedX / totalMass, y: weightedY / totalMass };
   return {
     image,
-    plane: homography ? applyHomography(homography, image) : null,
+    plane: homography
+      ? (() => {
+          const mapped = applyHomography(homography, image);
+          return classifyPlanePoint(homography, image, mapped, options.planeSize) === 'valid'
+            ? mapped
+            : null;
+        })()
+      : null,
     totalMassFraction: totalMass,
     segmentCount: count,
   };
@@ -343,7 +374,7 @@ export function segmentsToCsv(
   const header = [
     'segment_id', 'segment_name', 'time_s', 'frame',
     'length', 'unit', 'calibration', 'angle_deg',
-    'from_track_id', 'to_track_id', 'mass_fraction', 'com_fraction',
+    'from_track_id', 'to_track_id', 'mass_fraction', 'com_fraction', 'plane_validity',
   ];
   const lines = [header.join(',')];
   for (const segment of segments) {
@@ -362,6 +393,7 @@ export function segmentsToCsv(
           csvCell(segment.toTrackId),
           segment.massFraction !== undefined ? fmt(segment.massFraction, 4) : '',
           segment.comFraction !== undefined ? fmt(segment.comFraction, 4) : '',
+          sample.planeValidity ?? '',
         ].join(','),
       );
     }

@@ -92,11 +92,11 @@ export function LanguageMenu({ language, onLanguage, t }: LanguageMenuProps) {
     <div className="menu-root" ref={rootRef}>
       <button
         type="button"
-        className="menu-button"
+        className="menu-button icon-only"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={t('app.language')}
-        title={t('app.language')}
+        aria-label={`${t('app.language')}: ${current?.label ?? ''}`}
+        title={`${t('app.language')}: ${current?.label ?? ''}`}
         onClick={() => setOpen((value) => !value)}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -106,7 +106,6 @@ export function LanguageMenu({ language, onLanguage, t }: LanguageMenuProps) {
         }}
       >
         {current && <LanguageFlag flag={current.flag} />}
-        <span>{current?.label}</span>
         <span aria-hidden="true">▾</span>
       </button>
       {open && (
@@ -248,7 +247,7 @@ export function AccessibilityMenu({
     <div className="menu-root" ref={rootRef}>
       <button
         type="button"
-        className="menu-button"
+        className="menu-button icon-only"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t('a11y.open')}
@@ -256,7 +255,6 @@ export function AccessibilityMenu({
         onClick={() => setOpen((value) => !value)}
       >
         <A11yIcon />
-        <span>{t('a11y.open')}</span>
       </button>
       {open && (
         <div

@@ -82,7 +82,10 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 }
 .brand h1 { margin: 0; font-size: 17px; letter-spacing: 0.02em; }
 .brand p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
-.topbar-actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; }
+.topbar-center { margin-inline: auto; }
+.topbar-right .menu-panel { left: auto; right: 0; }
+.menu-button.icon-only { padding: 7px 9px; }
 
 button {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
@@ -238,6 +241,7 @@ select {
 .swatch { width: 22px; height: 22px; border-radius: 50%; padding: 0; border: 2px solid transparent; }
 .swatch.active { border-color: #fff; }
 .hint-text { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin: 8px 0 0; }
+.plane-invalid-warning { color: var(--gold, #e3b341); }
 .plane-size { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
 .plane-size .field { flex: 1 1 118px; }
 .plane-size input[type='number'] { width: 64px; }
@@ -273,7 +277,8 @@ select {
   vertical-align: middle;
 }
 .proxy-progress > span { display: block; height: 100%; background: var(--accent); transition: width 0.2s; }
-.track-list li { align-items: center; }
+.track-list li { align-items: center; flex-wrap: wrap; }
+.track-list .plane-invalid-warning { flex-basis: 100%; margin: 2px 0 6px; }
 .track-meta { overflow-wrap: anywhere; }
 .multi-chart { width: 100%; height: 170px; display: block; background: var(--chart-bg); border-radius: 8px; cursor: crosshair; touch-action: none; }
 .chart-picker { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; margin-bottom: 8px; }
@@ -355,8 +360,10 @@ select {
 }
 @media (max-width: 1250px) {
   .brand p { display: none; }
-  .topbar-actions { gap: 8px; }
+  .topbar { gap: 10px; padding-inline: 10px; }
+  .topbar-actions { gap: 7px; }
   .topbar-actions button { padding: 6px 9px; font-size: 13px; }
+  .performance-label { display: none; }
   .rail-button { padding: 6px 2px; }
 }
 

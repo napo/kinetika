@@ -505,13 +505,14 @@ export function drawOverlayScene(
     const kinematics = speedColor
       ? trackKinematics(track, homography, {
           smoothingWindow,
+          planeSize: plane,
           lineScale: lineMetersPerPixel
             ? { metersPerPixel: lineMetersPerPixel, imageWidth: w, imageHeight: h }
             : null,
         })
       : null;
     const maxSpeed = kinematics
-      ? Math.max(1e-9, ...kinematics.map((k) => k.speed))
+      ? Math.max(1e-9, ...kinematics.map((k) => k.speed).filter(Number.isFinite))
       : 1;
     const speedStroke = (speed: number): string => {
       const f = Math.min(1, speed / maxSpeed);
@@ -526,9 +527,18 @@ export function drawOverlayScene(
       if (trailSeconds > 0 && b.time < time - trailSeconds) continue;
       const future = a.time > time;
       ctx.globalAlpha = future ? 0.3 : selected ? 1 : 0.8;
-      ctx.strokeStyle = kinematics
-        ? speedStroke(kinematics[i]?.speed ?? 0)
-        : track.color;
+      const segmentSpeed = kinematics?.[i]?.speed;
+      // Off-plane (airborne) segments keep the track color, dashed:
+      // no plane speed exists to color them by.
+      ctx.setLineDash(
+        kinematics && !Number.isFinite(segmentSpeed ?? Number.NaN)
+          ? [5 * scale, 4 * scale]
+          : [],
+      );
+      ctx.strokeStyle =
+        kinematics && Number.isFinite(segmentSpeed ?? Number.NaN)
+          ? speedStroke(segmentSpeed as number)
+          : track.color;
       ctx.lineWidth = (selected ? 3 : 2.2) * scale;
       const pa = px(a.point);
       const pb = px(b.point);
@@ -536,6 +546,7 @@ export function drawOverlayScene(
       ctx.moveTo(pa.x, pa.y);
       ctx.lineTo(pb.x, pb.y);
       ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.globalAlpha = 1;
     for (const sample of samples) {

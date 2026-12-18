@@ -29,6 +29,7 @@ import {
   type Track,
 } from './tracks';
 import type { CellValue, XlsxSheet } from './xlsx';
+import type { PlaneSpec } from './plane';
 
 export { visibleAnnotations };
 
@@ -216,6 +217,9 @@ export function estimateTextWidth(text: string, fontSize: number, bold = false):
 
 const round = (value: number, digits = 3): number =>
   Number.isFinite(value) ? Math.round(value * 10 ** digits) / 10 ** digits : 0;
+/** Round, or empty cell for non-finite (invalid plane kinematics). */
+const roundOrNull = (value: number, digits = 3): number | null =>
+  Number.isFinite(value) ? round(value, digits) : null;
 
 export interface ExportDataInput {
   annotations: readonly Annotation[];
@@ -230,6 +234,8 @@ export interface ExportDataInput {
   homography: Homography | null;
   /** Line-calibration scale, used only without a homography. */
   lineScale?: LineScaleOptions | null;
+  /** Calibrated plane size for airborne-point validity. */
+  planeSize?: PlaneSpec | null;
   imageWidth: number;
   imageHeight: number;
   fps: number;
@@ -297,7 +303,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
     [
       'track_id', 'track_name', 'time_s', 'frame', 'source', 'confidence',
       'image_x', 'image_y', 'plane_x_m', 'plane_y_m',
-      'velocity_x', 'velocity_y', 'speed', 'acceleration', 'calibration',
+      'velocity_x', 'velocity_y', 'speed', 'acceleration', 'calibration', 'plane_validity', 'image_speed',
     ],
   ];
   const trackCalibration = input.homography
@@ -309,6 +315,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
     for (const point of trackKinematics(track, input.homography, {
       smoothingWindow: input.smoothingWindow,
       lineScale: input.lineScale,
+      planeSize: input.planeSize,
     })) {
       trackRows.push([
         track.id,
@@ -321,11 +328,13 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
         round(point.image.y, 4),
         point.plane ? round(point.plane.x) : null,
         point.plane ? round(point.plane.y) : null,
-        round(point.velocity.x),
-        round(point.velocity.y),
-        round(point.speed),
-        round(point.acceleration),
+        roundOrNull(point.velocity.x),
+        roundOrNull(point.velocity.y),
+        roundOrNull(point.speed),
+        roundOrNull(point.acceleration),
         trackCalibration,
+        point.planeValidity ?? '',
+        round(point.imageSpeed, 4),
       ]);
     }
   }
@@ -335,7 +344,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
       'angle_id', 'angle_name', 'time_s', 'frame', 'angle_deg',
       'angular_velocity_deg_s', 'angular_acceleration_deg_s2',
       'reflex', 'calibrated',
-      'vertex_track_id', 'arm_a_track_id', 'arm_b_track_id',
+      'vertex_track_id', 'arm_a_track_id', 'arm_b_track_id', 'plane_validity',
     ],
   ];
   for (const angle of input.angles ?? []) {
@@ -343,6 +352,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
       smoothingWindow: input.smoothingWindow,
       imageWidth: input.imageWidth,
       imageHeight: input.imageHeight,
+      planeSize: input.planeSize,
     });
     for (const sample of samples) {
       angleRows.push([
@@ -358,6 +368,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
         angle.vertexTrackId,
         angle.armATrackId,
         angle.armBTrackId,
+        sample.planeValidity ?? '',
       ]);
     }
   }
@@ -366,7 +377,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
     [
       'segment_id', 'segment_name', 'time_s', 'frame',
       'length', 'unit', 'calibration', 'angle_deg',
-      'from_track_id', 'to_track_id', 'mass_fraction', 'com_fraction',
+      'from_track_id', 'to_track_id', 'mass_fraction', 'com_fraction', 'plane_validity',
     ],
   ];
   for (const segment of input.segments ?? []) {
@@ -375,6 +386,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
       imageWidth: input.imageWidth,
       imageHeight: input.imageHeight,
       lineMetersPerPixel: input.lineScale?.metersPerPixel ?? null,
+      planeSize: input.planeSize,
     });
     for (const sample of samples) {
       segmentRows.push([
@@ -390,6 +402,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
         segment.toTrackId,
         segment.massFraction !== undefined ? round(segment.massFraction, 4) : null,
         segment.comFraction !== undefined ? round(segment.comFraction, 4) : null,
+        sample.planeValidity ?? '',
       ]);
     }
   }
@@ -439,6 +452,8 @@ export interface TrackSummary {
   /** 'm' / 'm/s' calibrated, 'img' / 'img/s' otherwise. */
   lengthUnit: string;
   speedUnit: string;
+  /** Samples excluded from plane kinematics as airborne/off-plane. */
+  invalidSamples: number;
 }
 
 /** Per-track summary numbers for the PDF report. */
@@ -447,19 +462,20 @@ export function summarizeTracks(
   homography: Homography | null,
   smoothingWindow: number,
   lineScale?: LineScaleOptions | null,
+  planeSize?: PlaneSpec | null,
 ): TrackSummary[] {
   return tracks
     .filter((track) => track.samples.length > 0)
     .map((track) => {
-      const kinematics = trackKinematics(track, homography, { smoothingWindow, lineScale });
-      const speeds = kinematics.map((k) => k.speed);
+      const kinematics = trackKinematics(track, homography, { smoothingWindow, lineScale, planeSize });
+      const speeds = kinematics.map((k) => k.speed).filter(Number.isFinite);
       const first = track.samples[0] as (typeof track.samples)[number];
       const last = track.samples[track.samples.length - 1] as typeof first;
       return {
         name: track.name,
         samples: track.samples.length,
         durationSec: Math.max(0, last.time - first.time),
-        pathLength: trackPathLength(track, homography, smoothingWindow, lineScale),
+        pathLength: trackPathLength(track, homography, smoothingWindow, lineScale, planeSize),
         maxSpeed: speeds.length > 0 ? Math.max(...speeds) : 0,
         meanSpeed:
           speeds.length > 0
@@ -467,6 +483,7 @@ export function summarizeTracks(
             : 0,
         lengthUnit: homography || lineScale ? 'm' : 'img',
         speedUnit: homography || lineScale ? 'm/s' : 'img/s',
+        invalidSamples: kinematics.filter((k) => k.planeValidity === 'invalid').length,
       };
     });
 }

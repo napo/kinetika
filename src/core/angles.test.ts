@@ -160,6 +160,7 @@ describe('angleAnglePoints', () => {
         armA: { x: 1, y: 0 },
         armB: { x: 0, y: 1 },
         calibrated: false,
+        planeValidity: null,
       }));
     const points = angleAnglePoints(mk(20), mk(100));
     expect(points).toHaveLength(4);

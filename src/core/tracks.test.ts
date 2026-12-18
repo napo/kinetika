@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import type { Homography } from './homography';
+import { computeHomography, type Homography } from './homography';
 import {
   emptyTrack,
   interpolateAt,
@@ -124,5 +124,96 @@ describe('track kinematics', () => {
     expect(lines[1]).toContain('"Ball, red"');
     expect(lines[2]).toContain(',3,manual,'); // frame 3 at 0.1 s / 30 fps
     expect(lines[1]).toContain('9.000'); // plane x = 0.5 * 18
+  });
+});
+
+describe('plane kinematics validity (airborne points)', () => {
+  // Maintainer's real project (bimon_montevarchi.kinetika.json):
+  // volleyball 18x9 plane, ball tracked in flight above the horizon.
+  const realHomography = computeHomography([
+        { from: { x: 0.7332097894695913, y: 0.5258620689655172 }, to: { x: 0, y: 0 } },
+        { from: { x: 1.0833404181847022, y: 0.9441529235382309 }, to: { x: 18, y: 0 } },
+        { from: { x: -0.06311618919654549, y: 0.959895052473763 }, to: { x: 18, y: 9 } },
+        { from: { x: 0.2514824314989169, y: 0.5295132494868163 }, to: { x: 0, y: 9 } },
+      ]);
+  const realTrack: Track = {
+    ...emptyTrack('Traccia 1', '#613583'),
+    samples: [
+        sample(291.5, 0.540716538961261, 0.3373123493597394),
+        sample(291.53333333333336, 0.5244500298408328, 0.3168657086620469),
+        sample(291.654325, 0.5187123971102056, 0.3110958762330601),
+        sample(291.6666666666667, 0.49725863994351227, 0.2977808783200138),
+        sample(291.7, 0.4805446663369024, 0.29334254568233176),
+        sample(291.73333333333335, 0.4658263910713803, 0.2849097136707357),
+        sample(291.76666666666665, 0.4546005879027617, 0.28535354693450393),
+        sample(291.8, 0.4428758601488712, 0.2866850467258086),
+        sample(291.8666666666667, 0.4328973684434325, 0.29378637894609994),
+        sample(291.9, 0.4216715652748139, 0.30399454401276876),
+        sample(291.93333333333334, 0.4109164338109348, 0.3146653413384317),
+        sample(291.96666666666664, 0.39966553158770957, 0.32847027381887417),
+        sample(292, 0.38880259151011276, 0.33744347993116175),
+        sample(292.03333333333336, 0.38337112147131436, 0.344345946171383),
+    ],
+  };
+  const planeSize = { width: 18, height: 9 };
+
+  it('classifies the airborne ball invalid and emits no absurd speed', () => {
+    expect(realHomography).not.toBeNull();
+    const points = trackKinematics(realTrack, realHomography, {
+      smoothingWindow: 1,
+      planeSize,
+    });
+    const invalid = points.filter((p) => p.planeValidity === 'invalid');
+    expect(invalid.length).toBeGreaterThan(0);
+    for (const point of points) {
+      // Never an extrapolated hundreds-of-m/s value as fact.
+      expect(Number.isNaN(point.speed) || point.speed < 60).toBe(true);
+      expect(Number.isFinite(point.imageSpeed)).toBe(true);
+    }
+    for (const point of invalid) {
+      expect(point.plane).toBeNull();
+      expect(Number.isNaN(point.speed)).toBe(true);
+    }
+  });
+
+  it('CSV marks invalid rows and leaves plane values empty', () => {
+    const csv = tracksToCsv([realTrack], realHomography, 30, 1, null, planeSize);
+    expect(csv.split('\n')[0]).toContain('plane_validity');
+    expect(csv).toContain(',invalid,');
+    for (const line of csv.trim().split('\n').slice(1)) {
+      const speed = line.split(',')[12];
+      expect(speed === '' || Math.abs(Number(speed)) < 60).toBe(true);
+    }
+  });
+
+  it('valid ground track still computes metric speed', () => {
+    const track: Track = {
+      ...emptyTrack('Runner', '#fff'),
+      samples: Array.from({ length: 11 }, (_, i) =>
+        sample(i * 0.1, 0.1 + (2 / 18) * i * 0.1, 0.5),
+      ),
+    };
+    const points = trackKinematics(track, PLANE_H, { planeSize });
+    expect(points.every((p) => p.planeValidity === 'valid')).toBe(true);
+    expect(points[5]?.speed).toBeCloseTo(2, 5);
+  });
+
+  it('near-plane margin stays valid, far outside does not', () => {
+    const near: Track = {
+      ...emptyTrack('Near', '#fff'),
+      samples: [sample(0, 1.2, 0.5), sample(1, 1.25, 0.5)],
+    };
+    const far: Track = {
+      ...emptyTrack('Far', '#fff'),
+      samples: [sample(0, 0.5, -2), sample(1, 0.5, -1.9)],
+    };
+    expect(
+      trackKinematics(near, PLANE_H, { smoothingWindow: 1, planeSize })[0]
+        ?.planeValidity,
+    ).toBe('valid');
+    expect(
+      trackKinematics(far, PLANE_H, { smoothingWindow: 1, planeSize })[0]
+        ?.planeValidity,
+    ).toBe('invalid');
   });
 });

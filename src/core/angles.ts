@@ -20,10 +20,12 @@ import {
   type Point,
 } from './homography';
 import {
+  classifyPlanePoint,
   interpolateAt,
   smoothSamples,
   type Track,
 } from './tracks';
+import type { PlaneSpec } from './plane';
 
 export interface TrackedAngle {
   id: string;
@@ -100,6 +102,8 @@ export interface AngleSample {
   armB: Point;
   /** True when computed on the calibrated plane, false for image px. */
   calibrated: boolean;
+  /** 'invalid' when a point is airborne/off-plane: image angle shown. */
+  planeValidity: 'valid' | 'invalid' | null;
 }
 
 export interface AngleOptions {
@@ -108,6 +112,8 @@ export interface AngleOptions {
   /** Image size for aspect-correct image-plane angles. */
   imageWidth?: number;
   imageHeight?: number;
+  /** Calibrated plane size for airborne-point validity. */
+  planeSize?: PlaneSpec | null;
 }
 
 function findTrack(tracks: readonly Track[], id: string): Track | null {
@@ -151,13 +157,26 @@ export function angleAtTime(
     points.push(point);
   }
   const [vertex, armA, armB] = points as [Point, Point, Point];
-  const map = (p: Point): Point | null =>
-    homography
-      ? applyHomography(homography, p)
+  const planePoints = homography
+    ? points.map((p) => applyHomography(homography, p))
+    : null;
+  const planeValidity = homography
+    ? points.every(
+        (p, i) =>
+          classifyPlanePoint(homography, p, planePoints?.[i] ?? null, options.planeSize) ===
+          'valid',
+      )
+      ? ('valid' as const)
+      : ('invalid' as const)
+    : null;
+  const usePlane = homography !== null && planeValidity === 'valid';
+  const map = (p: Point, i: number): Point | null =>
+    usePlane
+      ? (planePoints?.[i] ?? null)
       : { x: p.x * imageWidth, y: p.y * imageHeight };
-  const mappedVertex = map(vertex);
-  const mappedA = map(armA);
-  const mappedB = map(armB);
+  const mappedVertex = map(vertex, 0);
+  const mappedA = map(armA, 1);
+  const mappedB = map(armB, 2);
   if (!mappedVertex || !mappedA || !mappedB) return null;
   const degrees = angleDegrees(mappedVertex, mappedA, mappedB, angle.reflex);
   if (degrees === null) return null;
@@ -169,7 +188,8 @@ export function angleAtTime(
     vertex,
     armA,
     armB,
-    calibrated: homography !== null,
+    calibrated: usePlane,
+    planeValidity,
   };
 }
 
@@ -322,7 +342,7 @@ export function anglesToCsv(
     'angle_id', 'angle_name', 'time_s', 'frame', 'angle_deg',
     'angular_velocity_deg_s', 'angular_acceleration_deg_s2',
     'reflex', 'calibrated',
-    'vertex_track_id', 'arm_a_track_id', 'arm_b_track_id',
+    'vertex_track_id', 'arm_a_track_id', 'arm_b_track_id', 'plane_validity',
   ];
   const lines = [header.join(',')];
   for (const angle of angles) {
@@ -341,6 +361,7 @@ export function anglesToCsv(
           csvCell(angle.vertexTrackId),
           csvCell(angle.armATrackId),
           csvCell(angle.armBTrackId),
+          sample.planeValidity ?? '',
         ].join(','),
       );
     }

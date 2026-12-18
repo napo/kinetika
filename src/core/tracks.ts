@@ -11,9 +11,11 @@
 
 import {
   applyHomography,
+  invertHomography,
   type Homography,
   type Point,
 } from './homography';
+import type { PlaneSpec } from './plane';
 
 export type SampleSource = 'manual' | 'auto' | 'interpolated';
 
@@ -216,6 +218,18 @@ export interface KinematicsPoint {
   acceleration: number;
   source: SampleSource;
   confidence: number;
+  /**
+   * Plane-kinematics validity: 'invalid' when the sample maps beyond
+   * the plane horizon or far outside the calibrated rectangle (an
+   * airborne ball, typically) — velocity/speed/acceleration are NaN
+   * then, never absurd extrapolated numbers. Null without plane
+   * calibration (image/line kinematics are always defined).
+   */
+  planeValidity: 'valid' | 'invalid' | null;
+  /** Image-plane velocity, normalized units/s; always available. */
+  imageVelocity: Point;
+  /** Image-plane speed magnitude, normalized units/s. */
+  imageSpeed: number;
 }
 
 export interface LineScaleOptions {
@@ -235,6 +249,61 @@ export interface KinematicsOptions {
    * to the image plane at the reference depth.
    */
   lineScale?: LineScaleOptions | null;
+  /**
+   * Calibrated plane size (oriented frame), enabling validity
+   * classification of plane-mapped samples. Callers with a homography
+   * should always pass it.
+   */
+  planeSize?: PlaneSpec | null;
+}
+
+/**
+ * Margin beyond the calibrated rectangle still treated as on-plane:
+ * samples may sit up to half the plane extent past each edge (run-off
+ * areas, a player just outside the lines) before plane kinematics is
+ * declared invalid. Beyond that — or across the horizon, where the
+ * homography denominator flips sign — the point is not on the ground
+ * plane (typically airborne) and extrapolated metres are meaningless.
+ */
+export const PLANE_VALIDITY_MARGIN = 0.5;
+
+export function classifyPlanePoint(
+  homography: Homography,
+  imagePoint: Point,
+  planePoint: Point | null,
+  planeSize: PlaneSpec | null | undefined,
+): 'valid' | 'invalid' {
+  if (!planePoint || !Number.isFinite(planePoint.x) || !Number.isFinite(planePoint.y)) {
+    return 'invalid';
+  }
+  if (!planeSize || planeSize.width <= 0 || planeSize.height <= 0) {
+    // No declared extent: only reject wild extrapolation.
+    return Math.abs(planePoint.x) > 500 || Math.abs(planePoint.y) > 500
+      ? 'invalid'
+      : 'valid';
+  }
+  const mx = planeSize.width * PLANE_VALIDITY_MARGIN;
+  const my = planeSize.height * PLANE_VALIDITY_MARGIN;
+  if (
+    planePoint.x < -mx || planePoint.x > planeSize.width + mx ||
+    planePoint.y < -my || planePoint.y > planeSize.height + my
+  ) {
+    return 'invalid';
+  }
+  // Horizon check: denominator sign must match its sign at the image
+  // point that maps to the plane centre; a flip means the point is
+  // beyond the horizon even if mirrored coordinates land in bounds.
+  const inverse = invertHomography(homography);
+  const centreImage = inverse
+    ? applyHomography(inverse, { x: planeSize.width / 2, y: planeSize.height / 2 })
+    : null;
+  if (centreImage) {
+    const w = homography[6] * imagePoint.x + homography[7] * imagePoint.y + homography[8];
+    const wCentre =
+      homography[6] * centreImage.x + homography[7] * centreImage.y + homography[8];
+    if (w === 0 || Math.sign(w) !== Math.sign(wCentre)) return 'invalid';
+  }
+  return 'valid';
 }
 
 function measuredPosition(
@@ -268,57 +337,86 @@ export function trackKinematics(
   const positions: (Point | null)[] = samples.map((s) =>
     measuredPosition(s.point, homography, options.lineScale),
   );
-  const velocities: Point[] = samples.map((sample, i) => {
-    const prev = samples[i - 1];
-    const next = samples[i + 1];
-    const pPrev = positions[i - 1];
-    const pNext = positions[i + 1];
-    const pHere = positions[i];
-    if (!pHere) return { x: 0, y: 0 };
-    if (prev && next && pPrev && pNext && next.time > prev.time) {
-      const dt = next.time - prev.time;
-      return { x: (pNext.x - pPrev.x) / dt, y: (pNext.y - pPrev.y) / dt };
-    }
-    if (next && pNext && next.time > sample.time) {
-      const dt = next.time - sample.time;
-      return { x: (pNext.x - pHere.x) / dt, y: (pNext.y - pHere.y) / dt };
-    }
-    if (prev && pPrev && sample.time > prev.time) {
-      const dt = sample.time - prev.time;
-      return { x: (pHere.x - pPrev.x) / dt, y: (pHere.y - pPrev.y) / dt };
-    }
-    return { x: 0, y: 0 };
-  });
+  const validity: ('valid' | 'invalid' | null)[] = samples.map((s, i) =>
+    homography
+      ? classifyPlanePoint(homography, s.point, positions[i] ?? null, options.planeSize)
+      : null,
+  );
+  const difference = (
+    values: readonly (Point | null)[],
+    valid: readonly boolean[],
+  ): Point[] =>
+    samples.map((sample, i) => {
+      const prev = samples[i - 1];
+      const next = samples[i + 1];
+      const pPrev = values[i - 1];
+      const pNext = values[i + 1];
+      const pHere = values[i];
+      const invalid = { x: Number.NaN, y: Number.NaN };
+      if (!pHere || !valid[i]) return invalid;
+      if (prev && next && pPrev && pNext && next.time > prev.time) {
+        if (!valid[i - 1] || !valid[i + 1]) return invalid;
+        const dt = next.time - prev.time;
+        return { x: (pNext.x - pPrev.x) / dt, y: (pNext.y - pPrev.y) / dt };
+      }
+      if (next && pNext && next.time > sample.time) {
+        if (!valid[i + 1]) return invalid;
+        const dt = next.time - sample.time;
+        return { x: (pNext.x - pHere.x) / dt, y: (pNext.y - pHere.y) / dt };
+      }
+      if (prev && pPrev && sample.time > prev.time) {
+        if (!valid[i - 1]) return invalid;
+        const dt = sample.time - prev.time;
+        return { x: (pHere.x - pPrev.x) / dt, y: (pHere.y - pPrev.y) / dt };
+      }
+      return { x: 0, y: 0 };
+    });
+  const velocities = difference(
+    positions,
+    validity.map((v) => v !== 'invalid'),
+  );
+  const imageVelocities = difference(
+    samples.map((s) => s.point),
+    samples.map(() => true),
+  );
   return samples.map((sample, i) => {
     const velocity = velocities[i] as Point;
     const prev = samples[i - 1];
     const next = samples[i + 1];
     let acceleration = 0;
+    const accelFrom = (a: Point, b: Point, dt: number): number =>
+      Number.isFinite(a.x) && Number.isFinite(b.x)
+        ? Math.hypot(b.x - a.x, b.y - a.y) / dt
+        : Number.NaN;
     if (prev && next && next.time > prev.time) {
-      const vPrev = velocities[i - 1] as Point;
-      const vNext = velocities[i + 1] as Point;
-      const dt = next.time - prev.time;
-      acceleration = Math.hypot(vNext.x - vPrev.x, vNext.y - vPrev.y) / dt;
+      acceleration = accelFrom(
+        velocities[i - 1] as Point,
+        velocities[i + 1] as Point,
+        next.time - prev.time,
+      );
     } else if (next && next.time > sample.time) {
-      const vNext = velocities[i + 1] as Point;
-      acceleration =
-        Math.hypot(vNext.x - velocity.x, vNext.y - velocity.y) /
-        (next.time - sample.time);
+      acceleration = accelFrom(velocity, velocities[i + 1] as Point, next.time - sample.time);
     } else if (prev && sample.time > prev.time) {
-      const vPrev = velocities[i - 1] as Point;
-      acceleration =
-        Math.hypot(velocity.x - vPrev.x, velocity.y - vPrev.y) /
-        (sample.time - prev.time);
+      acceleration = accelFrom(velocities[i - 1] as Point, velocity, sample.time - prev.time);
     }
+    const imageVelocity = imageVelocities[i] as Point;
     return {
       time: sample.time,
       image: sample.point,
-      plane: homography || options.lineScale ? positions[i] ?? null : null,
+      plane:
+        homography || options.lineScale
+          ? validity[i] === 'invalid'
+            ? null
+            : positions[i] ?? null
+          : null,
       velocity,
       speed: Math.hypot(velocity.x, velocity.y),
       acceleration,
       source: sample.source,
       confidence: sample.confidence,
+      planeValidity: validity[i] ?? null,
+      imageVelocity,
+      imageSpeed: Math.hypot(imageVelocity.x, imageVelocity.y),
     };
   });
 }
@@ -329,14 +427,24 @@ export function trackPathLength(
   homography: Homography | null,
   smoothingWindow = 5,
   lineScale?: LineScaleOptions | null,
+  planeSize?: PlaneSpec | null,
 ): number {
   const samples = smoothSamples(track.samples, smoothingWindow);
   let total = 0;
   let previous: Point | null = null;
   for (const sample of samples) {
     const p = measuredPosition(sample.point, homography, lineScale);
-    if (p && previous) total += Math.hypot(p.x - previous.x, p.y - previous.y);
-    if (p) previous = p;
+    const valid =
+      !homography ||
+      classifyPlanePoint(homography, sample.point, p, planeSize) === 'valid';
+    if (!p || !valid) {
+      // Invalid (airborne) samples break the path: never add the
+      // extrapolated jump across them.
+      previous = null;
+      continue;
+    }
+    if (previous) total += Math.hypot(p.x - previous.x, p.y - previous.y);
+    previous = p;
   }
   return total;
 }
@@ -362,6 +470,7 @@ export function tracksToCsv(
   fps: number,
   smoothingWindow = 5,
   lineScale?: LineScaleOptions | null,
+  planeSize?: PlaneSpec | null,
 ): string {
   const header = [
     'track_id', 'track_name', 'time_s', 'frame', 'source', 'confidence',
@@ -369,11 +478,14 @@ export function tracksToCsv(
     'velocity_x', 'velocity_y', 'speed', 'acceleration',
     // Appended in phase 8b so existing column positions stay stable.
     'calibration',
+    // Plane validity + always-defined image-plane speed (airborne fix):
+    // invalid rows leave plane/velocity/speed/acceleration empty.
+    'plane_validity', 'image_speed',
   ];
   const calibration = homography ? 'plane' : lineScale ? 'line' : 'none';
   const lines = [header.join(',')];
   for (const track of tracks) {
-    for (const point of trackKinematics(track, homography, { smoothingWindow, lineScale })) {
+    for (const point of trackKinematics(track, homography, { smoothingWindow, lineScale, planeSize })) {
       lines.push(
         [
           csvCell(track.id),
@@ -391,6 +503,8 @@ export function tracksToCsv(
           fmt(point.speed, 3),
           fmt(point.acceleration, 3),
           calibration,
+          point.planeValidity ?? '',
+          fmt(point.imageSpeed, 4),
         ].join(','),
       );
     }

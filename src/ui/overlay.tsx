@@ -109,7 +109,8 @@ export interface MiniPlaneProps {
   markers: { point: Point; color: string }[];
   cursorPlane: Point | null;
   /** Track paths already projected to plane meters. */
-  paths?: { points: Point[]; color: string; selected: boolean }[];
+  /** Null points break the path (off-plane/airborne samples). */
+  paths?: { points: (Point | null)[]; invalidPoints?: Point[]; color: string; selected: boolean }[];
   /**
    * Calibration points at their known plane positions (phase 8b),
    * numbered like the stage handles; color encodes residual size.
@@ -192,12 +193,31 @@ export function MiniPlane({ plane, planeOrientation = 0, preset, showMarkings = 
         ctx.lineWidth = (path.selected ? 2.4 : 1.6) * dpr;
         ctx.lineJoin = 'round';
         ctx.beginPath();
-        path.points.forEach((point, index) => {
+        let penDown = false;
+        for (const point of path.points) {
+          if (!point) {
+            penDown = false;
+            continue;
+          }
           const p = px(point);
-          if (index === 0) ctx.moveTo(p.x, p.y);
+          if (!penDown) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
-        });
+          penDown = true;
+        }
         ctx.stroke();
+        // Off-plane samples: hollow marker clamped to the plane edge,
+        // honest about not being on the ground plane.
+        for (const point of path.invalidPoints ?? []) {
+          const clamped = px({
+            x: Math.min(plane.width, Math.max(0, point.x)),
+            y: Math.min(plane.height, Math.max(0, point.y)),
+          });
+          ctx.strokeStyle = path.color;
+          ctx.lineWidth = 1.6 * dpr;
+          ctx.beginPath();
+          ctx.arc(clamped.x, clamped.y, 4 * dpr, 0, Math.PI * 2);
+          ctx.stroke();
+        }
         ctx.globalAlpha = 1;
       }
       calibrationPoints.forEach((calibrationPoint, index) => {

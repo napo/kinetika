@@ -243,6 +243,7 @@ import {
   type ChartMetric,
 } from './core/charts';
 import {
+  classifyPlanePoint,
   emptyTrack,
   nudgeLastSample,
   removeLastSample,
@@ -2595,6 +2596,7 @@ export default function App() {
           smoothingWindow,
           imageWidth: paneMeta.width || 1920,
           imageHeight: paneMeta.height || 1080,
+          planeSize: planeOf(bundle),
         });
         if (!sample) return [];
         return [{
@@ -2713,6 +2715,7 @@ export default function App() {
           imageWidth: paneMeta.width || 1920,
           imageHeight: paneMeta.height || 1080,
           lineMetersPerPixel: paneLineScale?.metersPerPixel ?? null,
+          planeSize: planeOf(bundle),
         });
         if (!sample) return [];
         return [{
@@ -3818,10 +3821,11 @@ export default function App() {
         activePane === 'A' ? fps : fpsB,
         smoothingWindow,
         activeLineScaleOptions,
+        plane,
       ),
       'text/csv',
     );
-  }, [source, sourceB, activeBundle.tracks, homography, fps, fpsB, smoothingWindow, activePane, activeLineScaleOptions]);
+  }, [source, sourceB, activeBundle.tracks, homography, fps, fpsB, smoothingWindow, activePane, activeLineScaleOptions, plane]);
 
 
   const exportAnglesCsv = useCallback(() => {
@@ -3837,10 +3841,11 @@ export default function App() {
           smoothingWindow,
           imageWidth: activeMeta.width || 1920,
           imageHeight: activeMeta.height || 1080,
+          planeSize: plane,
         }),
       'text/csv',
     );
-  }, [source, sourceB, activeBundle.angles, activeBundle.tracks, homography, meta, metaB, fps, fpsB, smoothingWindow, activePane]);
+  }, [source, sourceB, activeBundle.angles, activeBundle.tracks, homography, meta, metaB, fps, fpsB, smoothingWindow, activePane, plane]);
 
   const exportSegmentsCsv = useCallback(() => {
     const base = ((activePane === 'A' ? source : sourceB)?.name ?? 'kinetika').replace(
@@ -3856,10 +3861,11 @@ export default function App() {
           imageWidth: activeMeta.width || 1920,
           imageHeight: activeMeta.height || 1080,
           lineMetersPerPixel: activeLineScale?.metersPerPixel ?? null,
+          planeSize: plane,
         }),
       'text/csv',
     );
-  }, [source, sourceB, activeBundle.segments, activeBundle.tracks, homography, meta, metaB, fps, fpsB, smoothingWindow, activePane, activeLineScale]);
+  }, [source, sourceB, activeBundle.segments, activeBundle.tracks, homography, meta, metaB, fps, fpsB, smoothingWindow, activePane, activeLineScale, plane]);
 
   // --- Phase 7a: image / document / spreadsheet export ---------------------
   // Frame and sequence act on the active pane; keyframes, contact sheet
@@ -4222,7 +4228,7 @@ export default function App() {
                 imageWidth: meta.width || 1920,
                 imageHeight: meta.height || 1080,
               }
-            : null),
+            : null, planeA),
         labels: {
           title: t('export.reportTitle'),
           video: t('export.reportVideo'),
@@ -4320,6 +4326,7 @@ export default function App() {
       customTools: activeBundle.customTools,
       homography,
       lineScale: activeLineScaleOptions,
+      planeSize: plane,
       imageWidth: activeMeta.width || 1920,
       imageHeight: activeMeta.height || 1080,
       fps: activePane === 'A' ? fps : fpsB,
@@ -4807,10 +4814,13 @@ export default function App() {
     return visible.flatMap((annotation) =>
       annotation.points.flatMap((point) => {
         const planePoint = applyHomography(homography, point);
-        return planePoint ? [{ point: planePoint, color: annotation.color }] : [];
+        return planePoint &&
+          classifyPlanePoint(homography, point, planePoint, plane) === 'valid'
+          ? [{ point: planePoint, color: annotation.color }]
+          : [];
       }),
     );
-  }, [visible, homography]);
+  }, [visible, homography, plane]);
 
   const miniPaths = useMemo(() => {
     if (!homography) return [];
@@ -4819,12 +4829,22 @@ export default function App() {
       .map((track) => ({
         color: track.color,
         selected: track.id === activeBundle.selectedTrackId,
-        points: track.samples.flatMap((sample) => {
+        points: track.samples.map((sample) => {
           const planePoint = applyHomography(homography, sample.point);
-          return planePoint ? [planePoint] : [];
+          return planePoint &&
+            classifyPlanePoint(homography, sample.point, planePoint, plane) === 'valid'
+            ? planePoint
+            : null;
+        }),
+        invalidPoints: track.samples.flatMap((sample) => {
+          const planePoint = applyHomography(homography, sample.point);
+          return planePoint &&
+            classifyPlanePoint(homography, sample.point, planePoint, plane) === 'invalid'
+            ? [planePoint]
+            : [];
         }),
       }));
-  }, [activeBundle.tracks, homography, activeBundle.selectedTrackId]);
+  }, [activeBundle.tracks, homography, activeBundle.selectedTrackId, plane]);
 
   // Phase 8a chart data for the active pane.
   const activeMeta = activePane === 'A' ? meta : metaB;
@@ -4836,6 +4856,7 @@ export default function App() {
         imageHeight: activeMeta.height || 1080,
         segments: activeBundle.segments,
         lineScale: activeLineScaleOptions,
+        planeSize: plane,
       }),
     [activeBundle.tracks, activeBundle.angles, activeBundle.segments, homography, activeLineScaleOptions, smoothingWindow, activeMeta],
   );
@@ -4876,6 +4897,7 @@ export default function App() {
           smoothingWindow,
           imageWidth: activeMeta.width || 1920,
           imageHeight: activeMeta.height || 1080,
+          planeSize: plane,
         }),
       );
     }
@@ -5442,32 +5464,12 @@ export default function App() {
             <p>{t('app.tagline', { version: __APP_VERSION__ })}</p>
           </div>
         </div>
-        <div className="topbar-actions">
-          <LanguageMenu language={language} onLanguage={setLanguage} t={t} />
-          <AccessibilityMenu
-            settings={a11y}
-            onChange={patchA11y}
-            openSignal={a11yOpenSignal}
-            t={t}
-          />
-          <label className="field">
-            {t('performance.label')}
-            <select
-              value={perfMode}
-              onChange={(e) => {
-                if (isPerformanceMode(e.target.value)) setPerfMode(e.target.value);
-              }}
-              title={t('performance.title')}
-            >
-              {PERFORMANCE_MODES.map((mode) => (
-                <option key={mode} value={mode}>
-                  {mode === 'auto' ? t('performance.auto') : t('performance.cpu')}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button type="button" onClick={() => setAboutOpen(true)}>
-            {t('about.open')}
+        {/* Order of use, left to right (maintainer, 2026-12-18):
+            open, library, performance; Info/FAQ centre; accessibility
+            and language icons right. Palette/focus live in the rail. */}
+        <div className="topbar-actions topbar-left">
+          <button type="button" className="primary" onClick={() => void openPicker()}>
+            {t('openVideo')}
           </button>
           <button
             type="button"
@@ -5477,25 +5479,38 @@ export default function App() {
           >
             {t('library.open')}
           </button>
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            title={t('shell.paletteTitle')}
-          >
-            {t('shell.palette')} ⌘K
+          <label className="field topbar-performance">
+            <span className="performance-label">{t('performance.label')}</span>
+            <select
+              value={perfMode}
+              onChange={(e) => {
+                if (isPerformanceMode(e.target.value)) setPerfMode(e.target.value);
+              }}
+              title={t('performance.title')}
+              aria-label={t('performance.label')}
+            >
+              {PERFORMANCE_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {mode === 'auto' ? t('performance.auto') : t('performance.cpu')}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="topbar-actions topbar-center">
+          <button type="button" onClick={() => setAboutOpen(true)}>
+            {t('about.open')}
           </button>
-          <button
-            type="button"
-            className={focusMode ? 'active' : ''}
-            onClick={() => setFocusMode((focus) => !focus)}
-            title={t('shell.focusTitle')}
-            aria-pressed={focusMode}
-          >
-            {t('shell.focus')}
-          </button>
-          <button type="button" className="primary" onClick={() => void openPicker()}>
-            {t('openVideo')}
-          </button>
+        </div>
+        <div className="topbar-actions topbar-right">
+          <AccessibilityMenu
+            settings={a11y}
+            onChange={patchA11y}
+            openSignal={a11yOpenSignal}
+            t={t}
+          />
+          <LanguageMenu language={language} onLanguage={setLanguage} t={t} />
+        </div>
           <input
             ref={fileInputRef}
             type="file"
@@ -5551,7 +5566,6 @@ export default function App() {
               e.target.value = '';
             }}
           />
-        </div>
       </header>
 
       <div className="workspace">
@@ -7033,12 +7047,18 @@ export default function App() {
                   const kinematics = trackKinematics(track, homography, {
                     smoothingWindow,
                     lineScale: activeLineScaleOptions,
+                    planeSize: plane,
                   });
-                  const maxSpeed = kinematics.reduce(
-                    (max, point) => Math.max(max, point.speed),
-                    0,
+                  const finiteSpeeds = kinematics
+                    .map((point) => point.speed)
+                    .filter(Number.isFinite);
+                  const maxSpeed = finiteSpeeds.length > 0 ? Math.max(...finiteSpeeds) : null;
+                  const invalidCount = kinematics.filter(
+                    (point) => point.planeValidity === 'invalid',
+                  ).length;
+                  const length = trackPathLength(
+                    track, homography, smoothingWindow, activeLineScaleOptions, plane,
                   );
-                  const length = trackPathLength(track, homography, smoothingWindow, activeLineScaleOptions);
                   return (
                     <li
                       key={track.id}
@@ -7064,9 +7084,13 @@ export default function App() {
                           {track.samples.length >= 2 &&
                             ` - ${t('tracks.pathLength', {
                               length: `${length.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitMeters' : 'tracks.unitNormalized')}`,
-                            })} - ${t('tracks.maxSpeed', {
-                              speed: `${maxSpeed.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
-                            })}`}
+                            })} - ${
+                              maxSpeed === null
+                                ? t('tracks.maxSpeedInvalid')
+                                : t('tracks.maxSpeed', {
+                                    speed: `${maxSpeed.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
+                                  })
+                            }`}
                         </span>
                       </button>
                       <input
@@ -7121,6 +7145,11 @@ export default function App() {
                       >
                         ×
                       </button>
+                      {invalidCount > 0 && (
+                        <p className="hint-text plane-invalid-warning" role="note">
+                          {t('tracks.planeInvalid', { count: invalidCount })}
+                        </p>
+                      )}
                     </li>
                   );
                 })}
@@ -7202,6 +7231,7 @@ export default function App() {
                       smoothingWindow,
                       imageWidth: activeMeta.width || 1920,
                       imageHeight: activeMeta.height || 1080,
+                      planeSize: plane,
                     },
                   );
                   return (
@@ -7373,6 +7403,7 @@ export default function App() {
                       imageWidth: activeMeta.width || 1920,
                       imageHeight: activeMeta.height || 1080,
                       lineMetersPerPixel: activeLineScale?.metersPerPixel ?? null,
+                      planeSize: plane,
                     },
                   );
                   return (
@@ -7537,6 +7568,7 @@ export default function App() {
                   smoothingWindow,
                   imageWidth: activeMeta.width || 1920,
                   imageHeight: activeMeta.height || 1080,
+                  planeSize: plane,
                 },
               );
               return (
@@ -7626,6 +7658,16 @@ export default function App() {
                   label={t('charts.title')}
                   normalizedLabel={t('charts.normalized')}
                 />
+                {Math.max(0, ...selectedChartSeries.map((s) => s.invalidCount ?? 0)) > 0 && (
+                  <p className="hint-text plane-invalid-warning" role="note">
+                    {t('charts.planeInvalidNote', {
+                      count: Math.max(
+                        0,
+                        ...selectedChartSeries.map((s) => s.invalidCount ?? 0),
+                      ),
+                    })}
+                  </p>
+                )}
                 {a11y.dataTables ? (
                   <table className="chart-data-table">
                     <tbody>

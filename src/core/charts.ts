@@ -17,6 +17,7 @@ import {
   type LineScaleOptions,
   type Track,
 } from './tracks';
+import type { PlaneSpec } from './plane';
 
 export type ChartMetric =
   | 'speed'
@@ -43,6 +44,8 @@ export interface ChartSeries {
   /** Unit string: m/s, deg, img, ... (caller may localize img). */
   unit: string;
   points: ChartPoint[];
+  /** Samples excluded as airborne/off-plane (plane series only). */
+  invalidCount?: number;
 }
 
 export interface ChartDataOptions {
@@ -53,6 +56,8 @@ export interface ChartDataOptions {
   segments?: readonly TrackedSegment[];
   /** Line-calibration scale, used only without a homography. */
   lineScale?: LineScaleOptions | null;
+  /** Calibrated plane size for airborne-point validity. */
+  planeSize?: PlaneSpec | null;
 }
 
 /** All plottable series for the given tracks and tracked angles. */
@@ -70,7 +75,7 @@ export function buildChartSeries(
   const accelUnit = metric ? 'm/s²' : 'img/s²';
   for (const track of tracks) {
     if (track.samples.length < 2) continue;
-    const kinematics = trackKinematics(track, homography, { smoothingWindow, lineScale: options.lineScale });
+    const kinematics = trackKinematics(track, homography, { smoothingWindow, lineScale: options.lineScale, planeSize: options.planeSize });
     const pick = (
       metric: ChartMetric,
       unit: string,
@@ -82,7 +87,12 @@ export function buildChartSeries(
         metric,
         color: track.color,
         unit,
-        points: kinematics.map((point) => ({ time: point.time, value: value(point) })),
+        // Invalid (airborne) samples are excluded, breaking the
+        // series instead of plotting extrapolated absurd values.
+        points: kinematics
+          .filter((point) => point.planeValidity !== 'invalid' && Number.isFinite(value(point)))
+          .map((point) => ({ time: point.time, value: value(point) })),
+        invalidCount: kinematics.filter((point) => point.planeValidity === 'invalid').length,
       });
     };
     pick('speed', speedUnit, (p) => p.speed);
@@ -95,6 +105,7 @@ export function buildChartSeries(
       smoothingWindow,
       imageWidth: options.imageWidth,
       imageHeight: options.imageHeight,
+      planeSize: options.planeSize,
     });
     if (samples.length < 2) continue;
     series.push({
@@ -120,6 +131,7 @@ export function buildChartSeries(
       imageWidth: options.imageWidth,
       imageHeight: options.imageHeight,
       lineMetersPerPixel: options.lineScale?.metersPerPixel ?? null,
+      planeSize: options.planeSize,
     });
     if (samples.length < 2) continue;
     const unit = (samples[0] as (typeof samples)[number]).unit;
