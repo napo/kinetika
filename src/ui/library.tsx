@@ -51,6 +51,10 @@ export interface LibraryProps {
   onOpenFolderEntry: (entry: FolderVideoEntry) => void;
   onReopenSession: () => void;
   onStartFresh: () => void;
+  /** Recent-video keys whose file was not found on the last open attempt. */
+  missingVideoKeys?: ReadonlySet<string>;
+  /** Pick a replacement file when a recent video is missing/unreadable. */
+  onPickAgain?: () => void;
 }
 
 function formatDuration(sec: number | null): string | null {
@@ -119,12 +123,10 @@ export function LibraryView(props: LibraryProps) {
         <>
           <div className="library-grid">
             {entries.map((entry) => (
-              <button
+              <div
                 key={entry.path ?? entry.relativePath}
-                type="button"
                 className="library-card"
                 title={entry.relativePath}
-                onClick={() => props.onOpenFolderEntry(entry)}
               >
                 {props.folderThumbnails[entry.path ?? entry.relativePath] ? (
                   <img
@@ -142,7 +144,17 @@ export function LibraryView(props: LibraryProps) {
                     .filter(Boolean)
                     .join(' · ')}
                 </span>
-              </button>
+                <span className="library-card-actions">
+                  <button
+                    type="button"
+                    className="primary library-open"
+                    aria-label={`${t('library.openItem')}: ${entry.name}`}
+                    onClick={() => props.onOpenFolderEntry(entry)}
+                  >
+                    {t('library.openItem')}
+                  </button>
+                </span>
+              </div>
             ))}
           </div>
           {truncated && <p className="hint-text">{t('library.folderTruncated')}</p>}
@@ -221,6 +233,10 @@ export function LibraryView(props: LibraryProps) {
         )}
       </div>
 
+      {(props.recentVideos.length > 0 || props.recentProjects.length > 0) && (
+        <p className="hint-text library-open-hint">{t('library.openHint')}</p>
+      )}
+
       <h3 className="library-section">{t('library.recentVideos')}</h3>
       {videos.length === 0 ? (
         <p className="hint-text">
@@ -228,13 +244,13 @@ export function LibraryView(props: LibraryProps) {
         </p>
       ) : (
         <div className="library-grid">
-          {videos.map((video) => (
+          {videos.map((video) => {
+            const missing = props.missingVideoKeys?.has(video.key) ?? false;
+            return (
             <div className="library-card-wrap" key={video.key}>
-              <button
-                type="button"
-                className="library-card"
+              <div
+                className={missing ? 'library-card library-card-missing' : 'library-card'}
                 title={video.path ?? video.name}
-                onClick={() => props.onOpenRecentVideo(video)}
               >
                 {video.thumbnail ? (
                   <img className="library-thumb" src={video.thumbnail} alt="" />
@@ -256,21 +272,47 @@ export function LibraryView(props: LibraryProps) {
                     date: dateFormat.format(video.lastOpenedAt),
                   })}
                 </span>
-                {!props.desktop && (
+                {!props.desktop && !missing && (
                   <span className="library-meta">{t('library.repick')}</span>
                 )}
-              </button>
-              <button
-                type="button"
-                className="library-remove"
-                title={t('library.remove')}
-                aria-label={`${t('library.remove')}: ${video.name}`}
-                onClick={() => props.onRemoveRecentVideo(video.key)}
-              >
-                ×
-              </button>
+                {missing && (
+                  <span className="library-meta library-missing-note" role="status">
+                    {t('library.missingOnCard')}
+                  </span>
+                )}
+                <span className="library-card-actions">
+                  {missing ? (
+                    <button
+                      type="button"
+                      className="primary library-open"
+                      aria-label={`${t('library.pickAgain')}: ${video.name}`}
+                      onClick={() => props.onPickAgain?.()}
+                    >
+                      {t('library.pickAgain')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="primary library-open"
+                      aria-label={`${t('library.openItem')}: ${video.name}`}
+                      onClick={() => props.onOpenRecentVideo(video)}
+                    >
+                      {t('library.openItem')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="library-remove-text"
+                    aria-label={`${t('library.remove')}: ${video.name}`}
+                    onClick={() => props.onRemoveRecentVideo(video.key)}
+                  >
+                    {t('library.removeShort')}
+                  </button>
+                </span>
+              </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
       {!props.desktop && props.recentVideos.length > 0 && (
@@ -286,11 +328,7 @@ export function LibraryView(props: LibraryProps) {
         <div className="library-grid">
           {projects.map((project) => (
             <div className="library-card-wrap" key={project.key}>
-              <button
-                type="button"
-                className="library-card"
-                onClick={() => props.onOpenRecentProject(project)}
-              >
+              <div className="library-card">
                 {project.thumbnail ? (
                   <img className="library-thumb" src={project.thumbnail} alt="" />
                 ) : (
@@ -309,17 +347,25 @@ export function LibraryView(props: LibraryProps) {
                     .filter(Boolean)
                     .join(' · ')}
                 </span>
-                <span className="library-meta">{t('library.openProject')}</span>
-              </button>
-              <button
-                type="button"
-                className="library-remove"
-                title={t('library.remove')}
-                aria-label={`${t('library.remove')}: ${project.name}`}
-                onClick={() => props.onRemoveRecentProject(project.key)}
-              >
-                ×
-              </button>
+                <span className="library-card-actions">
+                  <button
+                    type="button"
+                    className="primary library-open"
+                    aria-label={`${t('library.openProject')}: ${project.name}`}
+                    onClick={() => props.onOpenRecentProject(project)}
+                  >
+                    {t('library.openItem')}
+                  </button>
+                  <button
+                    type="button"
+                    className="library-remove-text"
+                    aria-label={`${t('library.remove')}: ${project.name}`}
+                    onClick={() => props.onRemoveRecentProject(project.key)}
+                  >
+                    {t('library.removeShort')}
+                  </button>
+                </span>
+              </div>
             </div>
           ))}
         </div>

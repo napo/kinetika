@@ -176,6 +176,18 @@ import {
   saveWorkspace,
 } from './platform/libraryStore';
 import { LibraryView } from './ui/library';
+import { MeasureSection } from './ui/measureSection';
+import {
+  calibrationSummary,
+  chartsSummary,
+  defaultMeasureSections,
+  measureSummary,
+  parseMeasureSections,
+  toggleMeasureSection,
+  trackSummary,
+  type MeasureSectionId,
+  type MeasureSectionState,
+} from './core/measureSections';
 import { UpdateBanner } from './ui/updateBanner';
 import { checkForUpdate, type AvailableUpdate } from './platform/updater';
 import { applyPwaUpdate, registerPwa } from './platform/pwa';
@@ -695,6 +707,23 @@ export default function App() {
   // Phase 9a library/workspace state. The library is the home view:
   // shown on launch and reachable anytime from rail/topbar/palette.
   const [libraryOpen, setLibraryOpen] = useState(true);
+  /** Recent videos whose file was not found on the last open attempt. */
+  const [missingVideoKeys, setMissingVideoKeys] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  /**
+   * Measure workflow sections: the user's explicit open/closed choice
+   * persists; until they choose, contextual defaults apply.
+   */
+  const [measureSectionChoice, setMeasureSectionChoice] =
+    useState<MeasureSectionState | null>(() => {
+      try {
+        const raw = storageGet('kinetika-measure-sections-v1');
+        return raw ? parseMeasureSections(JSON.parse(raw)) : null;
+      } catch {
+        return null;
+      }
+    });
   const [recentVideos, setRecentVideos] = useState<RecentVideo[]>(() => loadRecentVideos());
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>(() =>
     loadRecentProjects(),
@@ -837,6 +866,28 @@ export default function App() {
     [],
   );
   const activeBundle = activePane === 'A' ? bundleA : paneB;
+  const measureSections =
+    measureSectionChoice ??
+    defaultMeasureSections({
+      calibrated:
+        activeBundle.calibrationMode === 'plane'
+          ? activeBundle.calibration.length >= 4
+          : activeBundle.calibrationMode === 'line' &&
+            Boolean(activeBundle.lineCalibration),
+      trackCount: activeBundle.tracks.length,
+      angleCount: activeBundle.angles.length,
+      segmentCount: activeBundle.segments.length,
+      customToolCount: activeBundle.customTools.length,
+    });
+  const toggleMeasureStep = (id: MeasureSectionId) => {
+    const next = toggleMeasureSection(measureSections, id);
+    setMeasureSectionChoice(next);
+    try {
+      storageSet('kinetika-measure-sections-v1', JSON.stringify(next));
+    } catch {
+      // Storage unavailable: the choice simply does not persist.
+    }
+  };
   const durationB = Number.isFinite(metaB.duration) ? metaB.duration : 0;
   const aspectA = meta.width > 0 && meta.height > 0 ? meta.width / meta.height : 16 / 9;
   const aspectB = metaB.width > 0 && metaB.height > 0 ? metaB.width / metaB.height : 16 / 9;
@@ -1389,13 +1440,29 @@ export default function App() {
   const openRecentVideo = useCallback(
     (video: RecentVideo) => {
       if (video.path && isTauri()) {
-        void openPathChecked(video.path, video.name);
+        void openPathChecked(video.path, video.name).then((ok) => {
+          setMissingVideoKeys((prev) => {
+            const next = new Set(prev);
+            if (ok) next.delete(video.key);
+            else next.add(video.key);
+            return next;
+          });
+        });
       } else {
         // Web: reopen via the remembered File System Access handle
         // when available; otherwise the file must be re-picked.
         void reopenHandle(video.name).then((file) => {
-          if (file) loadSource(sourceFromFile(file));
-          else {
+          if (file) {
+            setMissingVideoKeys((prev) => {
+              const next = new Set(prev);
+              next.delete(video.key);
+              return next;
+            });
+            loadSource(sourceFromFile(file));
+          } else {
+            // No handle / permission denied: mark the card so it
+            // explains itself, then let the user pick the file again.
+            setMissingVideoKeys((prev) => new Set(prev).add(video.key));
             setNotice(t('library.reopenWeb'));
             fileInputRef.current?.click();
           }
@@ -5180,6 +5247,8 @@ export default function App() {
               onOpenFolderEntry={openFolderEntry}
               onReopenSession={() => void reopenSession()}
               onStartFresh={startFresh}
+              missingVideoKeys={missingVideoKeys}
+              onPickAgain={() => fileInputRef.current?.click()}
             />
           )}
           <div
@@ -6025,8 +6094,25 @@ export default function App() {
             </span>
           </section>
 
-          <section aria-label={t('calibration.title')}>
-            <h2>{t('calibration.title')}</h2>
+          <MeasureSection
+            title={t('measure.stepCalibrate')}
+            subtitle={t('measure.stepCalibrateSub')}
+            summary={(() => {
+              const summary = calibrationSummary({
+                mode: activeBundle.calibrationMode,
+                presetName: t(
+                  `calibration.preset.${activeBundle.presetId}` as TranslationKey,
+                ).replace(/\s[\d.,x×]+$/, ''),
+                width: activeBundle.planeWidth,
+                height: activeBundle.planeHeight,
+                pointCount: activeBundle.calibration.length,
+                lineMeters: activeBundle.lineCalibration?.meters ?? null,
+              });
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.calibrate}
+            onToggle={() => toggleMeasureStep('calibrate')}
+          >
             <div className="group" role="group" aria-label={t('calibration.title')}>
               {(
                 [
@@ -6363,10 +6449,22 @@ export default function App() {
             />
               </>
             )}
-          </section>
-
-          <section aria-label={t('tracks.title')}>
-            <h2>{t('tracks.title')}</h2>
+          </MeasureSection>
+          <MeasureSection
+            title={t('measure.stepTrack')}
+            subtitle={t('measure.stepTrackSub')}
+            summary={(() => {
+              const summary = trackSummary(
+                activeBundle.tracks.length,
+                activeBundle.tracks.reduce(
+                  (total, track) => total + track.samples.length, 0,
+                ),
+              );
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.track}
+            onToggle={() => toggleMeasureStep('track')}
+          >
             <div className="group">
               <button type="button" disabled={!activeSource} onClick={createTrack}>
                 {t('tracks.new')}
@@ -6483,7 +6581,12 @@ export default function App() {
               <p className="hint-text">{t('tracks.keysHint')}</p>
             </div>
             {activeBundle.tracks.length === 0 ? (
-              <p className="hint-text">{t('tracks.empty')}</p>
+              <div className="measure-empty">
+                <p className="hint-text">{t('measure.emptyTrackNext')}</p>
+                <button type="button" className="primary" disabled={!activeSource} onClick={createTrack}>
+                  {t('tracks.new')}
+                </button>
+              </div>
             ) : (
               <ul className="annotation-list track-list">
                 {activeBundle.tracks.map((track) => {
@@ -6599,10 +6702,23 @@ export default function App() {
                 />
               </div>
             )}
-          </section>
-
+          </MeasureSection>
+          <MeasureSection
+            title={t('measure.stepMeasure')}
+            subtitle={t('measure.stepMeasureSub')}
+            summary={(() => {
+              const summary = measureSummary(
+                activeBundle.angles.length,
+                activeBundle.segments.length,
+                activeBundle.customTools.length,
+              );
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.measure}
+            onToggle={() => toggleMeasureStep('measure')}
+          >
           <section aria-label={t('angles.title')}>
-            <h2>{t('angles.title')}</h2>
+            <h3 className="measure-subhead">{t('angles.title')}</h3>
             <div className="group">
               <button
                 type="button"
@@ -6623,7 +6739,7 @@ export default function App() {
               </button>
             </div>
             {activeBundle.angles.length === 0 ? (
-              <p className="hint-text">{t('angles.empty')}</p>
+              <p className="hint-text">{t('measure.emptyAnglesNext')}</p>
             ) : (
               <ul className="annotation-list track-list">
                 {activeBundle.angles.map((angle) => {
@@ -6778,7 +6894,7 @@ export default function App() {
           </section>
 
           <section aria-label={t('segments.title')}>
-            <h2>{t('segments.title')}</h2>
+            <h3 className="measure-subhead">{t('segments.title')}</h3>
             <div className="group">
               <button
                 type="button"
@@ -6806,7 +6922,7 @@ export default function App() {
               </button>
             </div>
             {activeBundle.segments.length === 0 ? (
-              <p className="hint-text">{t('segments.empty')}</p>
+              <p className="hint-text">{t('measure.emptySegmentsNext')}</p>
             ) : (
               <ul className="annotation-list track-list">
                 {activeBundle.segments.map((segment) => {
@@ -6996,10 +7112,26 @@ export default function App() {
             <p className="hint-text">{t('segments.hint')}</p>
           </section>
 
-          <section aria-label={t('charts.title')}>
-            <h2>{t('charts.title')}</h2>
+            <div className="group-box">
+              <p className="hint-text">{t('measure.customToolsNote')}</p>
+              <button type="button" onClick={() => switchMode('annotate')}>
+                {t('measure.openCustomTools')}
+              </button>
+            </div>
+          </MeasureSection>
+
+          <MeasureSection
+            title={t('measure.stepCharts')}
+            subtitle={t('measure.stepChartsSub')}
+            summary={(() => {
+              const summary = chartsSummary(chartSeries.length);
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.charts}
+            onToggle={() => toggleMeasureStep('charts')}
+          >
             {chartSeries.length === 0 ? (
-              <p className="hint-text">{t('charts.empty')}</p>
+              <p className="hint-text">{t('measure.emptyChartsNext')}</p>
             ) : (
               <>
                 <div className="chart-picker">
@@ -7164,7 +7296,7 @@ export default function App() {
                 )}
               </>
             )}
-          </section>
+          </MeasureSection>
           </>
           )}
 

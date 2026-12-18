@@ -643,3 +643,35 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .chart-data-table th, .chart-data-table td {
   border: 1px solid var(--border); padding: 4px 8px; text-align: left;
 }
+
+/* UX simplification: explicit library actions + Measure workflow steps. */
+.library-open-hint { margin: 14px 0 0; font-size: 13.5px; }
+.library-card-actions {
+  display: flex; gap: 8px; align-items: center; margin-top: auto; padding-top: 8px;
+}
+.library-open { flex: 1; font-weight: 600; padding: 8px 10px; }
+.library-remove-text { color: var(--muted); }
+.library-remove-text:hover, .library-remove-text:focus-visible { color: var(--text); }
+.library-card:hover, .library-card:focus-within { border-color: var(--accent); }
+.library-card-missing { border-color: var(--danger, #e5534b); }
+.library-missing-note { color: var(--danger, #e5534b); }
+.measure-step {
+  flex: none;
+  border: 1px solid var(--border); border-radius: 10px;
+  margin: 10px 0; background: var(--panel); overflow: hidden;
+}
+.measure-step-head {
+  display: flex; width: 100%; align-items: flex-start; gap: 8px;
+  text-align: left; padding: 10px 12px; background: transparent;
+  border: 0; border-radius: 0; cursor: pointer; height: auto; min-height: 0;
+}
+.measure-step-head:hover, .measure-step-head:focus-visible { background: var(--panel-2); }
+.measure-step-text { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+.measure-step-title { display: block; font-weight: 700; font-size: 14.5px; }
+.measure-step-sub { display: block; color: var(--muted); font-size: 12px; }
+.measure-step-summary { display: block; color: var(--accent); font-size: 12.5px; font-weight: 600; }
+.measure-step-chevron { font-size: 15px; line-height: 1.4; color: var(--muted); }
+.measure-step-body { padding: 2px 12px 12px; }
+.measure-step-body > section { margin: 0; }
+.measure-subhead { margin: 14px 0 6px; font-size: 13.5px; }
+.measure-empty { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
