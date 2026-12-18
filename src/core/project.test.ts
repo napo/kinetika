@@ -99,3 +99,45 @@ describe('CSV export', () => {
     expect(row?.endsWith(',,')).toBe(true);
   });
 });
+
+describe('compare project (phase 5)', () => {
+  it('round-trips second video, sync and layout', () => {
+    const project = emptyProject('a.mp4', '/a.mp4');
+    project.compare = {
+      layout: 'overlay',
+      sync: { anchorA: 10, anchorB: 4, rateRatio: 8 },
+      overlayOpacity: 0.4,
+      blend: true,
+      second: {
+        video: { name: 'b.mp4', path: '/b.mp4' },
+        annotations: [],
+        calibration: [],
+        plane: { presetId: 'basketball', width: 28, height: 15 },
+        tracks: [],
+      },
+    };
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed?.compare?.layout).toBe('overlay');
+    expect(parsed?.compare?.sync).toEqual({ anchorA: 10, anchorB: 4, rateRatio: 8 });
+    expect(parsed?.compare?.second?.video.name).toBe('b.mp4');
+    expect(parsed?.compare?.second?.plane.width).toBe(28);
+  });
+
+  it('loads pre-phase-5 projects with compare null and sanitizes bad sync', () => {
+    const legacy = JSON.stringify({
+      app: 'kinetika', formatVersion: 1,
+      video: { name: 'a.mp4', path: null },
+      annotations: [], calibration: [],
+      plane: { presetId: 'volleyball', width: 18, height: 9 }, tracks: [],
+    });
+    expect(parseProject(legacy)?.compare).toBeNull();
+    const broken = JSON.stringify({
+      app: 'kinetika',
+      compare: { layout: 'nope', sync: { anchorA: -3, rateRatio: 0 }, second: 42 },
+    });
+    const parsed = parseProject(broken);
+    expect(parsed?.compare?.layout).toBe('side');
+    expect(parsed?.compare?.sync).toEqual({ anchorA: 0, anchorB: 0, rateRatio: 1 });
+    expect(parsed?.compare?.second).toBeNull();
+  });
+});

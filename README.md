@@ -115,7 +115,7 @@ the HTML5 player alone.
   choice persisted. English is the source/fallback; adding a language
   means adding one typed dictionary file.
 
-### Phase 4 — point tracking and trajectories (this)
+### Phase 4 — point tracking and trajectories
 
 - **Manual tracking**: create a track, click the point on the frame, the
   sample is recorded and the video auto-advances (1/2/5 frames). Arrow
@@ -146,6 +146,38 @@ Honest limits: template matching is fragile — occlusion, scale change,
 rotation, motion blur or a similar-looking background will make it drift
 or lose the target. It is an aid, not autopilot: watch the confidence,
 correct manually, re-seed. Manual tracking remains the reference.
+
+### Phase 5 — two-video comparison and synchronization (this)
+
+- **Second video slot**: open video B (button or drop onto its pane),
+  with its own metadata, fps, proxy and frame-accurate stills through
+  the same FFmpeg engine. Layouts: side by side, stacked, or overlay
+  with opacity slider and optional difference blend. Swap A/B, or
+  close B and return to single mode with A's state untouched.
+- **Synchronization**: pause both videos on the same event and press
+  "Sync here" to anchor them; fine offset adjust by single B frames;
+  a rate ratio (B-seconds per A-second) covers slow-motion captures
+  (e.g. a 240 fps clip stored 8x slower). The pure sync model maps
+  times and frames between the two timelines without drift: stepping
+  always recomputes B from A's absolute frame.
+- **Linked transport**: master play/pause/step/slow-motion drives both
+  videos (B plays at rate x ratio, with drift correction beyond ~1.5
+  B frames); A-B loop in common time; the timeline shows the anchor
+  marker and B's playhead. Unlink to scrub B independently, re-link
+  to snap back.
+- **Per-pane analysis**: annotations, tracks and plane calibration are
+  separate sets for A and B; tools act on the active pane (click a
+  pane to activate it). In overlay layout both annotation sets stay
+  visible, optionally tinted by pane.
+- **Data**: project JSON extended with the second video reference,
+  sync anchors/rate, layout and per-pane data; phase 4 projects still
+  load. Autosave covers the comparison too.
+
+Honest limits: synchronization precision is bounded by each video's
+frame rate and by player seek accuracy — the anchor is only as exact
+as the frames you picked. Overlay alignment is manual (opacity and
+blend help the eye); there is no automatic registration between the
+two views yet.
 
 Honest limits: playback still uses the webview HTML5 player (codec support
 varies by platform: WebKitGTK on Linux, WebView2 on Windows, WKWebView on
@@ -228,9 +260,11 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
    overlay, project JSON/CSV, English + Italian UI.
 4. **Phase 4 (done)**: manual + semi-automatic template-matching point
    tracking, trajectories, kinematics, speed chart, track CSV export.
-5. **Phase 5**: ONNX detection on CPU (players + ball, small model,
+5. **Phase 5 (done)**: two-video comparison and synchronization
+   (anchor sync, rate ratio, layouts, per-pane analysis).
+6. **Phase 6**: ONNX detection on CPU (players + ball, small model,
    stride) feeding the same track model.
-6. **Phase 6**: sport-specific event tagging (e.g. ball touches for
+7. **Phase 7**: sport-specific event tagging (e.g. ball touches for
    volleyball, towards OpenVolleyScout), Linux/Windows/macOS packaging
    (including bundled FFmpeg).
 

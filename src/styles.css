@@ -61,7 +61,24 @@ select {
   background: radial-gradient(ellipse at center, #161c22 0%, #0b0e11 75%);
   position: relative; min-height: 320px; padding: 18px; overflow: hidden;
 }
-.stage-inner { position: relative; flex: none; }
+.panes { display: flex; align-items: center; justify-content: center; gap: 12px; position: relative; }
+.panes.layout-stacked { flex-direction: column; }
+.panes.layout-overlay { display: block; }
+.pane { position: relative; flex: none; }
+.pane-hidden { display: none; }
+.pane-active { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.pane-overlay { position: absolute; inset: 0; }
+.pane-label {
+  position: absolute; top: 8px; left: 8px; z-index: 3; max-width: 80%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  background: rgba(16, 20, 24, 0.85); font-size: 12px; padding: 4px 9px;
+}
+.timeline-marker {
+  position: absolute; top: 2px; bottom: 2px; width: 2px; pointer-events: none;
+  transform: translateX(-1px);
+}
+.anchor-marker { background: #37c8d9; }
+.b-marker { background: var(--accent); opacity: 0.75; }
 .video { width: 100%; height: 100%; display: block; background: #000; border-radius: 6px; }
 .video.hidden { display: none; }
 .empty { text-align: center; max-width: 560px; color: var(--muted); }

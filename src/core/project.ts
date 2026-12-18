@@ -14,6 +14,12 @@ import {
 } from './annotations';
 import type { Track, TrackSample } from './tracks';
 import {
+  isCompareLayout,
+  normalizeSync,
+  type CompareLayout,
+  type SyncModel,
+} from './sync';
+import {
   applyHomography,
   computeHomography,
   type Correspondence,
@@ -30,6 +36,33 @@ export interface CalibrationPoint {
   plane: Point;
 }
 
+export interface PlaneSettings {
+  presetId: string;
+  width: number;
+  height: number;
+}
+
+/** Per-video analysis data (phase 5: one set per compare pane). */
+export interface PaneProject {
+  video: { name: string; path: string | null };
+  annotations: Annotation[];
+  calibration: CalibrationPoint[];
+  plane: PlaneSettings;
+  tracks: Track[];
+}
+
+/** Two-video comparison state (phase 5); absent in older project files. */
+export interface CompareProject {
+  layout: CompareLayout;
+  sync: SyncModel;
+  /** Overlay layout: opacity of video B over A, 0..1. */
+  overlayOpacity: number;
+  /** Overlay layout: difference blend instead of plain alpha. */
+  blend: boolean;
+  /** Second video (pane B) with its own analysis data. */
+  second: PaneProject | null;
+}
+
 export interface ProjectFile {
   app: 'kinetika';
   formatVersion: 1;
@@ -37,9 +70,24 @@ export interface ProjectFile {
   annotations: Annotation[];
   calibration: CalibrationPoint[];
   /** Calibrated ground plane: preset id plus editable size in meters. */
-  plane: { presetId: string; width: number; height: number };
+  plane: PlaneSettings;
   /** Point tracks (phase 4); absent in older project files. */
   tracks: Track[];
+  /** Comparison state (phase 5); null in single-video projects. */
+  compare: CompareProject | null;
+}
+
+export function emptyPaneProject(
+  videoName = '',
+  videoPath: string | null = null,
+): PaneProject {
+  return {
+    video: { name: videoName, path: videoPath },
+    annotations: [],
+    calibration: [],
+    plane: { presetId: 'volleyball', width: 18, height: 9 },
+    tracks: [],
+  };
 }
 
 export function emptyProject(videoName = '', videoPath: string | null = null): ProjectFile {
@@ -51,6 +99,7 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     calibration: [],
     plane: { presetId: 'volleyball', width: 18, height: 9 },
     tracks: [],
+    compare: null,
   };
 }
 
@@ -152,6 +201,55 @@ function parseTrack(value: unknown): Track | null {
  * entries dropped. Returns null only when the payload is not a Kinetika
  * project at all.
  */
+function parsePlane(value: unknown): PlaneSettings {
+  const plane = isRecord(value) ? value : {};
+  return {
+    presetId: typeof plane.presetId === 'string' ? plane.presetId : 'custom',
+    width: typeof plane.width === 'number' && plane.width > 0 ? plane.width : 18,
+    height: typeof plane.height === 'number' && plane.height > 0 ? plane.height : 9,
+  };
+}
+
+function parsePane(value: unknown): PaneProject | null {
+  if (!isRecord(value)) return null;
+  const video = isRecord(value.video) ? value.video : {};
+  return {
+    video: {
+      name: typeof video.name === 'string' ? video.name : '',
+      path: typeof video.path === 'string' ? video.path : null,
+    },
+    annotations: Array.isArray(value.annotations)
+      ? value.annotations
+          .map(parseAnnotation)
+          .filter((a): a is Annotation => a !== null)
+      : [],
+    calibration: Array.isArray(value.calibration)
+      ? value.calibration
+          .map(parseCalibrationPoint)
+          .filter((c): c is CalibrationPoint => c !== null)
+      : [],
+    plane: parsePlane(value.plane),
+    tracks: Array.isArray(value.tracks)
+      ? value.tracks.map(parseTrack).filter((t): t is Track => t !== null)
+      : [],
+  };
+}
+
+function parseCompare(value: unknown): CompareProject | null {
+  if (!isRecord(value)) return null;
+  const opacity = value.overlayOpacity;
+  return {
+    layout: isCompareLayout(value.layout) ? value.layout : 'side',
+    sync: normalizeSync(isRecord(value.sync) ? value.sync : null),
+    overlayOpacity:
+      typeof opacity === 'number' && Number.isFinite(opacity)
+        ? Math.min(1, Math.max(0, opacity))
+        : 0.5,
+    blend: value.blend === true,
+    second: parsePane(value.second),
+  };
+}
+
 export function parseProject(json: string): ProjectFile | null {
   let data: unknown;
   try {
@@ -174,17 +272,10 @@ export function parseProject(json: string): ProjectFile | null {
   const tracks = Array.isArray(data.tracks)
     ? data.tracks.map(parseTrack).filter((t): t is Track => t !== null)
     : [];
-  const plane = isRecord(data.plane) ? data.plane : {};
-  const planeWidth = typeof plane.width === 'number' && plane.width > 0 ? plane.width : 18;
-  const planeHeight = typeof plane.height === 'number' && plane.height > 0 ? plane.height : 9;
   return {
     app: 'kinetika',
     formatVersion: 1,
-    plane: {
-      presetId: typeof plane.presetId === 'string' ? plane.presetId : 'custom',
-      width: planeWidth,
-      height: planeHeight,
-    },
+    plane: parsePlane(data.plane),
     video: {
       name: typeof video.name === 'string' ? video.name : '',
       path: typeof video.path === 'string' ? video.path : null,
@@ -192,6 +283,7 @@ export function parseProject(json: string): ProjectFile | null {
     annotations,
     calibration,
     tracks,
+    compare: parseCompare(data.compare),
   };
 }
 
