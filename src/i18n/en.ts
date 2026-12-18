@@ -806,6 +806,25 @@ export const en = {
   'guidance.measureTrack': 'Ball trajectory: create a track, then click the ball frame by frame (or use auto-track); the trajectory and speed chart appear as samples accumulate.',
   'guidance.annotate': 'Pick a drawing tool, then click on the video to place it; drag handles to adjust.',
   'guidance.calibrate': 'Click the court corners or known anchors; if the court runs vertically in the image, rotate it first; if a corner is outside the shot, drag beyond the frame edge until the internal lines align.',
+
+  'a11y.open': 'Accessibility',
+  'a11y.title': 'Accessibility',
+  'a11y.colorblind': 'Colorblind-safe colors (blue/orange)',
+  'a11y.textSize': 'Text size',
+  'a11y.textNormal': 'Normal',
+  'a11y.textLarge': 'Large',
+  'a11y.textExtraLarge': 'Extra large',
+  'a11y.highContrast': 'High contrast',
+  'a11y.reducedMotion': 'Reduced motion',
+  'a11y.legibleFont': 'Legible typeface',
+  'a11y.dyslexicFont': 'Dyslexia-friendly typeface and spacing',
+  'a11y.explanations': 'Explanations always visible',
+  'a11y.dataTables': 'Chart data as table',
+  'a11y.fontNote': 'Typefaces use fonts already on your device; nothing is downloaded.',
+  'command.accessibility': 'Accessibility options',
+  'command.colorblind': 'Toggle colorblind-safe colors',
+  'command.highContrast': 'Toggle high contrast',
+  'command.largerText': 'Larger text',
 } as const;
 
 export type TranslationKey = keyof typeof en;

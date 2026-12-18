@@ -23,9 +23,18 @@ import { it } from './it';
 export type Language = 'en' | 'it';
 export type { TranslationKey };
 
-export const LANGUAGES: readonly { id: Language; label: string }[] = [
-  { id: 'en', label: 'English' },
-  { id: 'it', label: 'Italiano' },
+/**
+ * Language menu data (volleyreportxls flag-dropdown pattern): adding a
+ * language later is data-only here plus a dictionary and a drawn flag.
+ * Labels are endonyms, shown as-is in every UI language.
+ */
+export const LANGUAGES: readonly {
+  id: Language;
+  label: string;
+  flag: 'gb' | 'it';
+}[] = [
+  { id: 'it', label: 'Italiano', flag: 'it' },
+  { id: 'en', label: 'English', flag: 'gb' },
 ];
 
 const STORAGE_KEY = 'kinetika-lang';

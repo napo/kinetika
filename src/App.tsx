@@ -59,7 +59,6 @@ import {
 } from './core/customTools';
 import { parseKva, type KvaImport } from './core/kva';
 import {
-  ANNOTATION_COLORS,
   DEFAULT_LINE_WIDTH,
   DEFAULT_OPACITY,
   TOOL_POINT_COUNT,
@@ -190,7 +189,16 @@ import {
 } from './platform/fileAccess';
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
-import { LANGUAGES, isLanguage, useI18n, type TranslationKey } from './i18n';
+import { useI18n, type TranslationKey } from './i18n';
+import { AccessibilityMenu, LanguageMenu } from './ui/a11y';
+import {
+  A11Y_STORAGE_KEY,
+  LEGACY_THEME_KEY,
+  a11yAttributes,
+  paletteFor,
+  parseA11y,
+  type A11ySettings,
+} from './core/a11y';
 import { AnnotationOverlay, MiniPlane } from './ui/overlay';
 import { TOOL_DEFS, TOOL_SHORTCUTS, Toolbar } from './ui/toolbar';
 import { AboutView } from './ui/about';
@@ -210,7 +218,6 @@ import {
   type ChartMetric,
 } from './core/charts';
 import {
-  TRACK_COLORS,
   emptyTrack,
   nudgeLastSample,
   removeLastSample,
@@ -445,23 +452,44 @@ export default function App() {
   // Packaging step: signed desktop update + web PWA update prompt.
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdate | null>(null);
   const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
-  const [theme, setTheme] = useState<'kinetika' | 'system'>(() => {
+  // Accessibility preferences (volleyreportxls pattern): persisted
+  // choices applied as data attributes; system media queries are the
+  // defaults, the legacy theme key migrates into the same settings.
+  const [a11y, setA11y] = useState<A11ySettings>(() => {
+    const media = {
+      prefersContrast:
+        typeof matchMedia !== 'undefined' &&
+        matchMedia('(prefers-contrast: more)').matches,
+      prefersReducedMotion:
+        typeof matchMedia !== 'undefined' &&
+        matchMedia('(prefers-reduced-motion: reduce)').matches,
+    };
     try {
-      return localStorage.getItem('kinetika-theme') === 'system'
-        ? 'system'
-        : 'kinetika';
+      return parseA11y(
+        localStorage.getItem(A11Y_STORAGE_KEY),
+        media,
+        localStorage.getItem(LEGACY_THEME_KEY),
+      );
     } catch {
-      return 'kinetika';
+      return parseA11y(null, media);
     }
   });
+  const [a11yOpenSignal, setA11yOpenSignal] = useState(0);
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    for (const [name, value] of Object.entries(a11yAttributes(a11y))) {
+      document.documentElement.setAttribute(name, value);
+    }
     try {
-      localStorage.setItem('kinetika-theme', theme);
+      localStorage.setItem(A11Y_STORAGE_KEY, JSON.stringify(a11y));
     } catch {
       // Best-effort.
     }
-  }, [theme]);
+  }, [a11y]);
+  const patchA11y = useCallback((patch: Partial<A11ySettings>) => {
+    setA11y((current) => ({ ...current, ...patch }));
+  }, []);
+  // Colorblind-safe defaults for new annotations/tracks/angles.
+  const activePalette = paletteFor(a11y.colorblind);
   const [guidanceDismissed, setGuidanceDismissed] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('kinetika-guidance-dismissed');
@@ -547,7 +575,7 @@ export default function App() {
 
   // Phase 3 state.
   const [tool, setTool] = useState<Tool>('select');
-  const [color, setColor] = useState<string>(ANNOTATION_COLORS[0]);
+  const [color, setColor] = useState<string>('#f5a623');
   // Phase 6b: style defaults for new annotations, key images (pane A).
   const [lineWidth, setLineWidth] = useState<number>(DEFAULT_LINE_WIDTH);
   const [opacity, setOpacity] = useState<number>(DEFAULT_OPACITY);
@@ -2237,7 +2265,7 @@ export default function App() {
     const count = activeBundle.tracks.length;
     const track = emptyTrack(
       t('tracks.defaultName', { index: count + 1 }),
-      TRACK_COLORS[count % TRACK_COLORS.length] as string,
+      activePalette[count % activePalette.length] as string,
     );
     updateBundle(activePane, (bundle) => ({
       ...bundle,
@@ -2276,7 +2304,7 @@ export default function App() {
     const count = activeBundle.angles.length;
     const angle = emptyTrackedAngle(
       t('angles.defaultName', { index: count + 1 }),
-      TRACK_COLORS[(count + 3) % TRACK_COLORS.length] as string,
+      activePalette[(count + 3) % activePalette.length] as string,
       (usable[0] as Track).id,
       (usable[1] as Track).id,
       (usable[2] as Track).id,
@@ -2360,7 +2388,7 @@ export default function App() {
     const count = activeBundle.segments.length;
     const segment = emptyTrackedSegment(
       t('segments.defaultName', { index: count + 1 }),
-      TRACK_COLORS[(count + 5) % TRACK_COLORS.length] as string,
+      activePalette[(count + 5) % activePalette.length] as string,
       (usable[0] as Track).id,
       (usable[1] as Track).id,
     );
@@ -2376,7 +2404,7 @@ export default function App() {
     const created = buildHumanSideViewSegments(
       activeBundle.tracks,
       activeBundle.segments,
-      (index) => TRACK_COLORS[(index + 5) % TRACK_COLORS.length] as string,
+      (index) => activePalette[(index + 5) % activePalette.length] as string,
     );
     if (created.length === 0) {
       setNotice(t('segments.presetNone'));
@@ -2487,7 +2515,7 @@ export default function App() {
       if (!track) {
         track = emptyTrack(
           t('tracks.defaultName', { index: bundle.tracks.length + 1 }),
-          TRACK_COLORS[bundle.tracks.length % TRACK_COLORS.length] as string,
+          activePalette[bundle.tracks.length % activePalette.length] as string,
         );
         const created = upsertSample(track, {
           time: paneTime, point, source: 'manual', confidence: 1,
@@ -4564,12 +4592,35 @@ export default function App() {
     {
       id: 'theme-kinetika',
       label: t('command.themeKinetika'),
-      run: () => setTheme('kinetika'),
+      run: () => patchA11y({ theme: 'kinetika' }),
     },
     {
       id: 'theme-system',
       label: t('command.themeSystem'),
-      run: () => setTheme('system'),
+      run: () => patchA11y({ theme: 'system' }),
+    },
+    {
+      id: 'accessibility',
+      label: t('command.accessibility'),
+      run: () => setA11yOpenSignal((n) => n + 1),
+    },
+    {
+      id: 'a11y-colorblind',
+      label: t('command.colorblind'),
+      run: () => patchA11y({ colorblind: !a11y.colorblind }),
+    },
+    {
+      id: 'a11y-high-contrast',
+      label: t('command.highContrast'),
+      run: () => patchA11y({ highContrast: !a11y.highContrast }),
+    },
+    {
+      id: 'a11y-larger-text',
+      label: t('command.largerText'),
+      run: () =>
+        patchA11y({
+          textSize: a11y.textSize === 2 ? 0 : ((a11y.textSize + 1) as 0 | 1 | 2),
+        }),
     },
     {
       id: 'about',
@@ -4976,33 +5027,13 @@ export default function App() {
           </div>
         </div>
         <div className="topbar-actions">
-          <label className="field">
-            {t('app.language')}
-            <select
-              value={language}
-              onChange={(e) => {
-                if (isLanguage(e.target.value)) setLanguage(e.target.value);
-              }}
-            >
-              {LANGUAGES.map((lang) => (
-                <option key={lang.id} value={lang.id}>
-                  {lang.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            {t('theme.label')}
-            <select
-              value={theme}
-              onChange={(e) =>
-                setTheme(e.target.value === 'system' ? 'system' : 'kinetika')
-              }
-            >
-              <option value="kinetika">{t('theme.kinetika')}</option>
-              <option value="system">{t('theme.system')}</option>
-            </select>
-          </label>
+          <LanguageMenu language={language} onLanguage={setLanguage} t={t} />
+          <AccessibilityMenu
+            settings={a11y}
+            onChange={patchA11y}
+            openSignal={a11yOpenSignal}
+            t={t}
+          />
           <label className="field">
             {t('performance.label')}
             <select
@@ -5672,7 +5703,7 @@ export default function App() {
               <span className="field">
                 {t('tools.color')}
                 <span className="swatches">
-                  {ANNOTATION_COLORS.map((swatch) => (
+                  {activePalette.map((swatch) => (
                     <button
                       key={swatch}
                       type="button"
@@ -7023,22 +7054,46 @@ export default function App() {
                   label={t('charts.title')}
                   normalizedLabel={t('charts.normalized')}
                 />
-                <ul className="chart-legend">
-                  {selectedChartSeries.map((series) => {
-                    const at = chartHoverTime ?? (activePane === 'A' ? time : timeB);
-                    const value = seriesValueAt(series.points, at);
-                    return (
-                      <li key={series.key}>
-                        <span
-                          className="annotation-dot"
-                          style={{ background: series.color }}
-                        />
-                        {series.sourceName} · {metricLabel(series.metric)}:{' '}
-                        {value === null ? '—' : `${value.toFixed(2)} ${series.unit}`}
-                      </li>
-                    );
-                  })}
-                </ul>
+                {a11y.dataTables ? (
+                  <table className="chart-data-table">
+                    <tbody>
+                      {selectedChartSeries.map((series) => {
+                        const at =
+                          chartHoverTime ?? (activePane === 'A' ? time : timeB);
+                        const value = seriesValueAt(series.points, at);
+                        return (
+                          <tr key={series.key}>
+                            <th scope="row">
+                              {series.sourceName} · {metricLabel(series.metric)}
+                            </th>
+                            <td>
+                              {value === null
+                                ? '—'
+                                : `${value.toFixed(2)} ${series.unit}`}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                ) : (
+                  <ul className="chart-legend">
+                    {selectedChartSeries.map((series) => {
+                      const at = chartHoverTime ?? (activePane === 'A' ? time : timeB);
+                      const value = seriesValueAt(series.points, at);
+                      return (
+                        <li key={series.key}>
+                          <span
+                            className="annotation-dot"
+                            style={{ background: series.color }}
+                          />
+                          {series.sourceName} · {metricLabel(series.metric)}:{' '}
+                          {value === null ? '—' : `${value.toFixed(2)} ${series.unit}`}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
                 {chartHoverTime !== null && (
                   <p className="hint-text">
                     {t('charts.hoverAt', { time: chartHoverTime.toFixed(2) })}
@@ -7578,13 +7633,16 @@ export default function App() {
               : calibrating && activeBundle.calibration.length === 0
                 ? { id: 'calibrate', text: t('guidance.calibrate') }
                 : null;
-        if (!guidance || guidanceDismissed.includes(guidance.id)) return null;
+        if (!guidance || (!a11y.explanations && guidanceDismissed.includes(guidance.id)))
+          return null;
         return (
           <div className="guidance" role="status">
             <span>{guidance.text}</span>
-            <button type="button" onClick={() => dismissGuidance(guidance.id)}>
-              {t('guidance.dismiss')}
-            </button>
+            {!a11y.explanations && (
+              <button type="button" onClick={() => dismissGuidance(guidance.id)}>
+                {t('guidance.dismiss')}
+              </button>
+            )}
           </div>
         );
       })()}

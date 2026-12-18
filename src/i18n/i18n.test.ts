@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { en } from './en';
 import { it as italian } from './it';
-import { detectLanguage, translate } from './index';
+import { LANGUAGES, detectLanguage, translate } from './index';
 
 describe('i18n dictionaries', () => {
   it('Italian covers exactly the English keys', () => {
@@ -68,5 +68,15 @@ describe('hardcoded UI strings audit', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('language menu data', () => {
+  it('every language has an endonym label and a drawn flag', () => {
+    expect(LANGUAGES.map((lang) => lang.id).sort()).toEqual(['en', 'it']);
+    for (const lang of LANGUAGES) {
+      expect(lang.label.length).toBeGreaterThan(0);
+      expect(['gb', 'it']).toContain(lang.flag);
+    }
   });
 });
