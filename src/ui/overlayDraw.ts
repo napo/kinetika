@@ -25,8 +25,10 @@ import {
 } from '../core/homography';
 import { courtMarkings } from '../core/courts';
 import {
+  orientedPlaneSpec,
   planeGridLines,
   planeLines,
+  type PlaneOrientation,
   type PlanePreset,
   type PlaneSpec,
 } from '../core/plane';
@@ -97,7 +99,10 @@ export interface OverlayScene {
   showMarkings?: boolean;
   /** Marking opacity 0..1 (default 0.9). */
   markingOpacity?: number;
+  /** Plane size in the oriented frame (see planeOrientation). */
   plane: PlaneSpec;
+  /** Court rotation in the image; absent = 0 (horizontal). */
+  planeOrientation?: PlaneOrientation;
   preset: PlanePreset;
   /** Plane -> image homography for grid projection (null if uncalibrated). */
   planeToImage: Homography | null;
@@ -199,6 +204,9 @@ export function drawOverlayScene(
       if (closed) ctx.closePath();
       ctx.stroke();
     };
+    const planeOrientation = scene.planeOrientation ?? 0;
+    // Markings are built in the canonical frame, then rotated.
+    const canonicalPlane = orientedPlaneSpec(plane, planeOrientation);
     const drawPlaneLines = (alphaScale: number) => {
       if (showGrid) {
         for (const seg of planeGridLines(plane)) {
@@ -209,12 +217,12 @@ export function drawOverlayScene(
       if (showMarkings) {
         const alpha = Math.max(0, Math.min(1, markingOpacity)) * alphaScale;
         // Dark underlay keeps white court lines readable on bright video.
-        for (const marking of courtMarkings(preset.id, plane)) {
+        for (const marking of courtMarkings(preset.id, canonicalPlane, planeOrientation)) {
           if (marking.spot) continue;
           strokePolyline(marking.points, `rgba(0,0,0,${0.45 * alpha})`,
             3.4 * scale, marking.closed);
         }
-        for (const marking of courtMarkings(preset.id, plane)) {
+        for (const marking of courtMarkings(preset.id, canonicalPlane, planeOrientation)) {
           if (marking.spot) {
             const projected = project(marking.points);
             const at = projected?.[0];

@@ -215,7 +215,24 @@ select {
 .sidepanel select { min-width: 0; max-width: 100%; }
 .sidepanel h2 { font-size: 14px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .sidepanel h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); }
-.tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+.toolbar { display: flex; flex-direction: column; gap: 2px; }
+.tool-group-header {
+  width: 100%; display: flex; justify-content: space-between; align-items: center;
+  background: transparent; border: none; padding: 5px 2px 3px; cursor: pointer;
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--muted);
+}
+.tool-group-header:hover { color: var(--text); }
+.tool-button {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 7px 2px 5px; border-radius: 9px; min-height: 52px;
+}
+.tool-button-label { font-size: 10.5px; line-height: 1.15; text-align: center; }
+.tool-button.active {
+  background: var(--accent); color: var(--accent-text, #0a2148);
+  border-color: var(--accent); font-weight: 700;
+}
 .tool-options { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .swatches { display: inline-flex; gap: 5px; align-items: center; }
 .swatch { width: 22px; height: 22px; border-radius: 50%; padding: 0; border: 2px solid transparent; }
@@ -483,3 +500,40 @@ select {
   padding: 9px 20px; font-size: 13.5px; color: var(--text);
   background: var(--panel-2); border-top: 1px solid var(--border);
 }
+
+/* About / FAQ dialog and donation button (volleyreportxls pattern). */
+.about-backdrop {
+  position: fixed; inset: 0; z-index: 60; display: flex;
+  align-items: center; justify-content: center; padding: 20px;
+  background: rgba(0, 0, 0, 0.55);
+}
+.about-dialog {
+  max-width: 680px; width: 100%; max-height: 88dvh; overflow-y: auto;
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 14px; padding: 20px 24px;
+}
+.about-header { display: flex; justify-content: space-between; align-items: center; }
+.about-header h2 { margin: 0; }
+.about-author { font-weight: 600; }
+.link-button {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--accent); text-decoration: underline; font: inherit;
+}
+.faq-list { display: flex; flex-direction: column; }
+.faq-item { border-top: 1px solid var(--border); }
+.faq-question {
+  width: 100%; display: flex; justify-content: space-between; gap: 12px;
+  background: none; border: none; padding: 10px 2px; cursor: pointer;
+  color: var(--text); font: inherit; font-weight: 600; text-align: left;
+}
+.faq-answer { margin: 0 0 12px; color: var(--muted); line-height: 1.55; }
+.about-support {
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
+}
+.donate-button {
+  display: inline-block; padding: 8px 16px; border-radius: 9px;
+  background: var(--accent); color: var(--accent-text);
+  font-weight: 700; text-decoration: none;
+}
+.donate-button:hover { filter: brightness(1.08); }

@@ -96,7 +96,11 @@ import {
   PLANE_PRESETS,
   calibrationTargets,
   isInsidePlane,
+  nextOrientation,
+  orientedPlaneSpec,
   planePreset,
+  remapPlanePoint,
+  type PlaneOrientation,
 } from './core/plane';
 import {
   courtAnchors,
@@ -188,6 +192,8 @@ import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 import { LANGUAGES, isLanguage, useI18n, type TranslationKey } from './i18n';
 import { AnnotationOverlay, MiniPlane } from './ui/overlay';
+import { TOOL_DEFS, TOOL_SHORTCUTS, Toolbar } from './ui/toolbar';
+import { AboutView } from './ui/about';
 import { AngleAngleChart, MultiSeriesChart } from './ui/charts';
 import {
   angleAnglePoints,
@@ -291,26 +297,7 @@ import {
 
 type Tool = 'select' | 'pan' | AnnotationType | 'eraser' | 'calibrate' | 'track' | 'custom';
 
-const TOOLS: readonly { id: Tool; labelKey: TranslationKey; hintKey: TranslationKey }[] = [
-  { id: 'select', labelKey: 'tools.select', hintKey: 'tools.hintSelect' },
-  { id: 'pan', labelKey: 'tools.pan', hintKey: 'tools.hintPan' },
-  { id: 'marker', labelKey: 'tools.marker', hintKey: 'tools.hintMarker' },
-  { id: 'line', labelKey: 'tools.line', hintKey: 'tools.hintLine' },
-  { id: 'arrow', labelKey: 'tools.arrow', hintKey: 'tools.hintArrow' },
-  { id: 'cross', labelKey: 'tools.cross', hintKey: 'tools.hintCross' },
-  { id: 'angle', labelKey: 'tools.angle', hintKey: 'tools.hintAngle' },
-  { id: 'ellipse', labelKey: 'tools.ellipse', hintKey: 'tools.hintEllipse' },
-  { id: 'rectangle', labelKey: 'tools.rectangle', hintKey: 'tools.hintRectangle' },
-  { id: 'polygon', labelKey: 'tools.polygon', hintKey: 'tools.hintPolygon' },
-  { id: 'freehand', labelKey: 'tools.freehand', hintKey: 'tools.hintFreehand' },
-  { id: 'text', labelKey: 'tools.text', hintKey: 'tools.hintText' },
-  { id: 'stopwatch', labelKey: 'tools.stopwatch', hintKey: 'tools.hintStopwatch' },
-  { id: 'counter', labelKey: 'tools.counter', hintKey: 'tools.hintCounter' },
-  { id: 'custom', labelKey: 'tools.custom', hintKey: 'tools.hintCustomNone' },
-  { id: 'eraser', labelKey: 'tools.eraser', hintKey: 'tools.hintEraser' },
-  { id: 'calibrate', labelKey: 'tools.calibrate', hintKey: 'calibration.dragHint' },
-  { id: 'track', labelKey: 'tools.track', hintKey: 'tools.hintTrack' },
-];
+const TOOLS = TOOL_DEFS;
 
 /** Which tools each work mode offers (phase 6a shell). */
 const MODE_TOOLS: Record<Mode, readonly Tool[]> = {
@@ -387,8 +374,10 @@ interface PaneBundle {
   /** Line (1D) calibration data, kept across mode switches. */
   lineCalibration: LineCalibration | null;
   presetId: string;
+  /** Canonical plane size; orientation rotates it in the image. */
   planeWidth: number;
   planeHeight: number;
+  planeOrientation: PlaneOrientation;
   selectedId: string | null;
   selectedTrackId: string | null;
   selectedAngleId: string | null;
@@ -408,6 +397,7 @@ const EMPTY_BUNDLE: PaneBundle = {
   presetId: 'volleyball',
   planeWidth: 18,
   planeHeight: 9,
+  planeOrientation: 0,
   selectedId: null,
   selectedTrackId: null,
   selectedAngleId: null,
@@ -573,6 +563,8 @@ export default function App() {
   const [presetId, setPresetId] = useState('volleyball');
   const [planeWidth, setPlaneWidth] = useState(18);
   const [planeHeight, setPlaneHeight] = useState(9);
+  const [planeOrientation, setPlaneOrientation] =
+    useState<PlaneOrientation>(0);
   const [showGrid, setShowGrid] = useState(true);
   // Regulation court/field internal markings (courts.ts).
   const [showMarkings, setShowMarkings] = useState(true);
@@ -654,6 +646,7 @@ export default function App() {
   const [mode, setMode] = useState<Mode>('observe');
   const [focusMode, setFocusMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   // Phase 7a export state.
   const [exportFormat, setExportFormat] = useState<ImageFormat>('png');
   const [sequenceFpsCap, setSequenceFpsCap] = useState<string>('5');
@@ -759,7 +752,7 @@ export default function App() {
 
   bundleARef.current = {
     annotations, tracks, angles, segments, customTools, calibration,
-    calibrationMode, lineCalibration, presetId, planeWidth, planeHeight,
+    calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation,
     selectedId, selectedTrackId, selectedAngleId, selectedSegmentId,
     selectedCustomToolId,
   };
@@ -779,14 +772,14 @@ export default function App() {
   // B in paneB. Panels and tools act on the active pane.
   const bundleA: PaneBundle = {
     annotations, tracks, angles, segments, customTools, calibration,
-    calibrationMode, lineCalibration, presetId, planeWidth, planeHeight,
+    calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation,
     selectedId, selectedTrackId, selectedAngleId, selectedSegmentId,
     selectedCustomToolId,
   };
   const bundleOf = useCallback(
     (pane: PaneId): PaneBundle => (pane === 'A' ? bundleA : paneB),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [annotations, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, selectedId, selectedTrackId, selectedAngleId, selectedSegmentId, selectedCustomToolId, paneB],
+    [annotations, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, selectedId, selectedTrackId, selectedAngleId, selectedSegmentId, selectedCustomToolId, paneB],
   );
   const updateBundle = useCallback(
     (pane: PaneId, update: (bundle: PaneBundle) => PaneBundle) => {
@@ -806,6 +799,7 @@ export default function App() {
       setPresetId(next.presetId);
       setPlaneWidth(next.planeWidth);
       setPlaneHeight(next.planeHeight);
+      setPlaneOrientation(next.planeOrientation ?? 0);
       setSelectedId(next.selectedId);
       setSelectedTrackId(next.selectedTrackId);
       setSelectedAngleId(next.selectedAngleId ?? null);
@@ -819,7 +813,12 @@ export default function App() {
   const aspectA = meta.width > 0 && meta.height > 0 ? meta.width / meta.height : 16 / 9;
   const aspectB = metaB.width > 0 && metaB.height > 0 ? metaB.width / metaB.height : 16 / 9;
 
-  const planeOf = (bundle: PaneBundle) => ({ width: bundle.planeWidth, height: bundle.planeHeight });
+  /** Oriented plane size: width/height roles swap at 90/270. */
+  const planeOf = (bundle: PaneBundle) =>
+    orientedPlaneSpec(
+      { width: bundle.planeWidth, height: bundle.planeHeight },
+      bundle.planeOrientation ?? 0,
+    );
   const planeA = planeOf(bundleA);
   const planeB = planeOf(paneB);
   const plane = planeOf(activeBundle);
@@ -1718,6 +1717,7 @@ export default function App() {
       setPresetId(project.plane.presetId);
       setPlaneWidth(project.plane.width);
       setPlaneHeight(project.plane.height);
+      setPlaneOrientation(project.plane.orientation ?? 0);
       if (project.compare) {
         setLayout(project.compare.layout);
         setSync(project.compare.sync);
@@ -1738,6 +1738,7 @@ export default function App() {
             presetId: second.plane.presetId,
             planeWidth: second.plane.width,
             planeHeight: second.plane.height,
+            planeOrientation: second.plane.orientation ?? 0,
             selectedId: null,
             selectedTrackId: second.tracks[0]?.id ?? null,
             selectedAngleId: second.angles[0]?.id ?? null,
@@ -1783,7 +1784,7 @@ export default function App() {
     project.calibration = calibration;
     project.calibrationMode = calibrationMode;
     project.lineCalibration = lineCalibration;
-    project.plane = { presetId, width: planeWidth, height: planeHeight };
+    project.plane = { presetId, width: planeWidth, height: planeHeight, orientation: planeOrientation };
     if (sourceB || paneB.annotations.length > 0 || paneB.tracks.length > 0 || paneB.angles.length > 0 || paneB.segments.length > 0 || (paneB.customTools?.length ?? 0) > 0) {
       project.compare = {
         layout,
@@ -1800,6 +1801,7 @@ export default function App() {
             presetId: paneB.presetId,
             width: paneB.planeWidth,
             height: paneB.planeHeight,
+            orientation: paneB.planeOrientation ?? 0,
           },
           tracks: paneB.tracks,
           angles: paneB.angles,
@@ -1810,7 +1812,7 @@ export default function App() {
       };
     }
     return project;
-  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, sourceB, paneB, layout, sync, overlayOpacity, blend]);
+  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, sourceB, paneB, layout, sync, overlayOpacity, blend]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
@@ -2875,6 +2877,7 @@ export default function App() {
               calibration: [],
               calibrationMode: 'none' as CalibrationMode,
               lineCalibration: null,
+              planeOrientation: 0 as PlaneOrientation,
               selectedId: null,
               selectedTrackId: null,
               selectedAngleId: null,
@@ -2894,6 +2897,7 @@ export default function App() {
                 presetId: result.plane.presetId,
                 planeWidth: result.plane.width,
                 planeHeight: result.plane.height,
+                planeOrientation: result.plane.orientation ?? 0,
               }
             : result.lineCalibration
               ? {
@@ -3387,6 +3391,31 @@ export default function App() {
     [activeBundle.planeWidth, activeBundle.planeHeight, pushHistory, activePane, updateBundle],
   );
 
+  /**
+   * Rotate the court 90 degrees in the image (camera behind the
+   * baseline: long axis vertical). Existing calibration points keep
+   * their image positions; their plane coordinates are remapped so
+   * the fit and all measured distances stay valid. Undoable.
+   */
+  const rotateCourt = useCallback(() => {
+    pushHistory(activePane);
+    setPendingAnchor(null);
+    updateBundle(activePane, (bundle) => {
+      const from = bundle.planeOrientation ?? 0;
+      const to = nextOrientation(from);
+      const spec = { width: bundle.planeWidth, height: bundle.planeHeight };
+      return {
+        ...bundle,
+        planeOrientation: to,
+        calibrationMode: 'plane',
+        calibration: bundle.calibration.map((point) => ({
+          ...point,
+          plane: remapPlanePoint(point.plane, spec, from, to),
+        })),
+      };
+    });
+  }, [pushHistory, activePane, updateBundle]);
+
   const saveProject = useCallback(() => {
     const base = (source?.name ?? 'kinetika').replace(/\.[^.]+$/, '');
     const text = serializeProject(currentProject());
@@ -3522,6 +3551,7 @@ export default function App() {
         showMarkings,
         markingOpacity,
         plane: planeOf(bundle),
+        planeOrientation: bundle.planeOrientation ?? 0,
         preset: planePreset(bundle.presetId),
         planeToImage: paneHomography ? invertHomography(paneHomography) : null,
         cursor: null,
@@ -4236,6 +4266,14 @@ export default function App() {
           return;
         }
       }
+      if (
+        !e.ctrlKey && !e.metaKey && !e.altKey && source &&
+        TOOL_SHORTCUTS[e.key.toLowerCase()]
+      ) {
+        e.preventDefault();
+        selectTool(TOOL_SHORTCUTS[e.key.toLowerCase()] as Tool);
+        return;
+      }
       if (!source) return;
       if (e.code === 'Space') {
         e.preventDefault();
@@ -4264,7 +4302,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe, selectedCalibration]);
+  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe, selectedCalibration, selectTool]);
 
   const onDropPane = (pane: PaneId) => (e: React.DragEvent) => {
     e.preventDefault();
@@ -4534,6 +4572,11 @@ export default function App() {
       run: () => setTheme('system'),
     },
     {
+      id: 'about',
+      label: t('command.about'),
+      run: () => setAboutOpen(true),
+    },
+    {
       id: 'check-updates',
       label: t('command.checkUpdates'),
       disabled: !isTauri(),
@@ -4640,6 +4683,14 @@ export default function App() {
       id: 'toggle-markings',
       label: t('command.toggleMarkings'),
       run: () => setShowMarkings((value) => !value),
+    },
+    {
+      id: 'rotate-court',
+      label: t('command.rotateCourt'),
+      run: () => {
+        switchMode('measure');
+        rotateCourt();
+      },
     },
     { id: 'new-track', label: t('command.newTrack'), disabled: !activeSource, run: () => createTrack() },
     {
@@ -4968,6 +5019,9 @@ export default function App() {
               ))}
             </select>
           </label>
+          <button type="button" onClick={() => setAboutOpen(true)}>
+            {t('about.open')}
+          </button>
           <button
             type="button"
             className={libraryOpen ? 'active' : ''}
@@ -5248,6 +5302,7 @@ export default function App() {
                         showMarkings={showMarkings}
                         markingOpacity={markingOpacity}
                         plane={panePlane}
+                        planeOrientation={bundle.planeOrientation ?? 0}
                         preset={planePreset(bundle.presetId)}
                         planeToImage={
                           paneHomography ? invertHomography(paneHomography) : null
@@ -5391,21 +5446,13 @@ export default function App() {
               </section>
               <section aria-label={t('observe.tools')}>
                 <h2>{t('observe.tools')}</h2>
-                <div className="tool-grid">
-                  {TOOLS.filter((item) => MODE_TOOLS.observe.includes(item.id)).map(
-                    (item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={tool === item.id ? 'active' : ''}
-                        disabled={!activeSource}
-                        onClick={() => selectTool(item.id)}
-                      >
-                        {t(item.labelKey)}
-                      </button>
-                    ),
-                  )}
-                </div>
+                <Toolbar
+                  mode="observe"
+                  modeTools={MODE_TOOLS.observe}
+                  activeTool={tool}
+                  disabled={!activeSource}
+                  onSelect={selectTool}
+                />
                 <p className="hint-text">
                   {t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintPan')}
                 </p>
@@ -5599,19 +5646,13 @@ export default function App() {
           {mode === 'annotate' && (
           <section aria-label={t('tools.label')}>
             <h2>{t('tools.label')}</h2>
-            <div className="tool-grid">
-              {TOOLS.filter((item) => MODE_TOOLS.annotate.includes(item.id)).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={tool === item.id ? 'active' : ''}
-                  disabled={!activeSource}
-                  onClick={() => selectTool(item.id)}
-                >
-                  {t(item.labelKey)}
-                </button>
-              ))}
-            </div>
+            <Toolbar
+              mode="annotate"
+              modeTools={MODE_TOOLS.annotate}
+              activeTool={tool}
+              disabled={!activeSource}
+              onSelect={selectTool}
+            />
             <p className="hint-text">
               {tool === 'custom' && activeCustomDef
                 ? t('tools.hintCustom', {
@@ -5931,19 +5972,13 @@ export default function App() {
           <>
           <section aria-label={t('tools.label')}>
             <h2>{t('tools.label')}</h2>
-            <div className="tool-grid">
-              {TOOLS.filter((item) => MODE_TOOLS.measure.includes(item.id)).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={tool === item.id ? 'active' : ''}
-                  disabled={!activeSource}
-                  onClick={() => selectTool(item.id)}
-                >
-                  {t(item.labelKey)}
-                </button>
-              ))}
-            </div>
+            <Toolbar
+              mode="measure"
+              modeTools={MODE_TOOLS.measure}
+              activeTool={tool}
+              disabled={!activeSource}
+              onSelect={selectTool}
+            />
             <p className="hint-text">
               {calibrationHint ??
                 t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintSelect')}
@@ -6091,6 +6126,22 @@ export default function App() {
               </label>
             </div>
             <div className="group">
+              <button type="button" onClick={rotateCourt}>
+                {t('calibration.rotateCourt')}
+              </button>
+              <span className="hint-text">
+                {t('calibration.orientation', {
+                  degrees: activeBundle.planeOrientation ?? 0,
+                  layout: t(
+                    (activeBundle.planeOrientation ?? 0) % 180 === 0
+                      ? 'calibration.orientationHorizontal'
+                      : 'calibration.orientationVertical',
+                  ),
+                })}
+              </span>
+            </div>
+            <p className="hint-text">{t('calibration.orientationHint')}</p>
+            <div className="group">
               <button
                 type="button"
                 className={calibrating ? 'active' : ''}
@@ -6145,7 +6196,7 @@ export default function App() {
                 <h3>{t('court.anchorsTitle')}</h3>
                 <p className="hint-text">{t('court.anchorsHint')}</p>
                 <ul className="anchor-list">
-                  {courtAnchors(activeBundle.presetId, plane).map((anchor) => {
+                  {courtAnchors(activeBundle.presetId, { width: activeBundle.planeWidth, height: activeBundle.planeHeight }, activeBundle.planeOrientation ?? 0).map((anchor) => {
                     const placed = activeBundle.calibration.some(
                       (point) => point.targetId === anchor.id,
                     );
@@ -6259,6 +6310,7 @@ export default function App() {
             <h3>{t('mini.title')}</h3>
             <MiniPlane
               plane={plane}
+              planeOrientation={activeBundle.planeOrientation ?? 0}
               preset={preset}
               showMarkings={showMarkings}
               markingOpacity={markingOpacity}
@@ -7891,6 +7943,7 @@ export default function App() {
       </section>
       )}
 
+      {aboutOpen && <AboutView onClose={() => setAboutOpen(false)} />}
       {paletteOpen && (
         <CommandPalette
           commands={commands}

@@ -560,6 +560,19 @@ Phase 8 is complete; version 0.8.0.
   they join the least-squares fit and the per-point residuals, and
   are stored in the project JSON like other calibration points
   (older files load unchanged).
+- **Court orientation**: "Rotate court 90°" cycles 0/90/180/270 for
+  cameras behind a baseline, where the field's long axis runs
+  vertically in the image. Markings, anchors, grid, top-down view
+  and corner order follow; already-clicked calibration points keep
+  their image positions and are remapped, so the fit and measured
+  distances stay valid (undoable, persisted in the project JSON,
+  absent = horizontal in older files).
+- **Contextual toolbar**: tools grouped by purpose (Select, Draw,
+  Shapes, Measure, Mark time, Track & calibrate) with labeled
+  collapsible sections, icon + label buttons with tooltip and
+  single-letter shortcuts; the current mode's tools come first and
+  the rest sit behind "More tools". The command palette remains
+  the full index.
 
 Phase 9 and court markings are complete; version 0.9.0. Packaging and
 releases are in place (installers in GitHub Releases, tag aligned with

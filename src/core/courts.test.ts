@@ -167,3 +167,42 @@ describe('projection through a homography', () => {
     }
   });
 });
+
+describe('court orientation rotation', () => {
+  const spec = { width: 18, height: 9 };
+
+  it('volleyball vertical: attack lines become horizontal at depths 6 and 12', () => {
+    const markings = courtMarkings('volleyball', spec, 90);
+    const left = markings.find((m) => m.id === 'attack-line-left');
+    const right = markings.find((m) => m.id === 'attack-line-right');
+    const center = markings.find((m) => m.id === 'center-line');
+    // Horizontal lines spanning the 9 m width, at 3 m either side of
+    // the centre depth 9 along the 18 m axis.
+    for (const [marking, depth] of [[left, 6], [right, 12], [center, 9]] as const) {
+      expect(marking?.points.map((p) => p.y)).toEqual([depth, depth]);
+      expect(marking?.points.map((p) => p.x).sort((a, b) => a - b)).toEqual([0, 9]);
+    }
+  });
+
+  it('anchors rotate with the court', () => {
+    const anchors = courtAnchors('volleyball', spec, 90);
+    const attack = anchors.find((a) => a.id === 'anchor-volleyball-attack-left-top');
+    // Canonical (6, 0) -> oriented (9, 6).
+    expect(attack?.plane).toEqual({ x: 9, y: 6 });
+    for (const anchor of anchors) {
+      expect(anchor.plane.x).toBeGreaterThanOrEqual(0);
+      expect(anchor.plane.x).toBeLessThanOrEqual(9);
+      expect(anchor.plane.y).toBeGreaterThanOrEqual(0);
+      expect(anchor.plane.y).toBeLessThanOrEqual(18);
+    }
+  });
+
+  it('180 rotation mirrors markings, 270 mirrors 90', () => {
+    const at180 = courtMarkings('volleyball', spec, 180)
+      .find((m) => m.id === 'attack-line-left');
+    expect(at180?.points[0]?.x).toBe(12);
+    const at270 = courtMarkings('volleyball', spec, 270)
+      .find((m) => m.id === 'attack-line-left');
+    expect(at270?.points.map((p) => p.y)).toEqual([12, 12]);
+  });
+});

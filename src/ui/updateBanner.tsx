@@ -11,6 +11,7 @@
 import { useState } from 'react';
 import { useI18n } from '../i18n';
 import type { AvailableUpdate } from '../platform/updater';
+import { DonateButton } from './about';
 
 export function UpdateBanner({
   update,
@@ -63,6 +64,7 @@ export function UpdateBanner({
           <button type="button" className="primary" onClick={install}>
             {t('update.install')}
           </button>
+          <DonateButton />
           <button type="button" onClick={onDismiss}>
             {t('update.later')}
           </button>

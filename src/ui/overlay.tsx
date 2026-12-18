@@ -13,8 +13,10 @@ import { useEffect, useRef } from 'react';
 import type { Point } from '../core/homography';
 import { courtMarkings } from '../core/courts';
 import {
+  orientedPlaneSpec,
   planeGridLines,
   planeLines,
+  type PlaneOrientation,
   type PlanePreset,
   type PlaneSpec,
 } from '../core/plane';
@@ -96,7 +98,9 @@ export function AnnotationOverlay(props: OverlayProps) {
 }
 
 export interface MiniPlaneProps {
+  /** Plane size in the oriented frame (top-down follows rotation). */
   plane: PlaneSpec;
+  planeOrientation?: PlaneOrientation;
   preset: PlanePreset;
   /** Regulation court/field internal markings (courts.ts). */
   showMarkings?: boolean;
@@ -114,7 +118,7 @@ export interface MiniPlaneProps {
 }
 
 /** Top-down rectangle view with preset markings and projected markers. */
-export function MiniPlane({ plane, preset, showMarkings = true, markingOpacity = 0.9, markers, cursorPlane, paths = [], calibrationPoints = [] }: MiniPlaneProps) {
+export function MiniPlane({ plane, planeOrientation = 0, preset, showMarkings = true, markingOpacity = 0.9, markers, cursorPlane, paths = [], calibrationPoints = [] }: MiniPlaneProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   useCanvasSize(canvasRef);
 
@@ -149,7 +153,7 @@ export function MiniPlane({ plane, preset, showMarkings = true, markingOpacity =
       }
       if (showMarkings) {
         const alpha = Math.max(0, Math.min(1, markingOpacity));
-        for (const marking of courtMarkings(preset.id, plane)) {
+        for (const marking of courtMarkings(preset.id, orientedPlaneSpec(plane, planeOrientation), planeOrientation)) {
           if (marking.spot) {
             const at = px(marking.points[0] as Point);
             ctx.fillStyle = `rgba(255,255,255,${alpha})`;

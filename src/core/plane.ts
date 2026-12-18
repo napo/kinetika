@@ -22,6 +22,90 @@ export interface PlanePreset extends PlaneSpec {
   id: string;
 }
 
+/**
+ * Court orientation in the image (maintainer feedback 2026-12-18):
+ * the camera is often behind a baseline, so the field's long axis
+ * runs vertically in frame instead of horizontally. Orientation is
+ * the rotation, in degrees, of the canonical plane frame (length
+ * along x) into the oriented frame calibration points are stored
+ * in: 90/270 swap the width/height roles. Absent in older project
+ * files = 0 (horizontal).
+ */
+export type PlaneOrientation = 0 | 90 | 180 | 270;
+
+export function isPlaneOrientation(value: unknown): value is PlaneOrientation {
+  return value === 0 || value === 90 || value === 180 || value === 270;
+}
+
+export function nextOrientation(
+  orientation: PlaneOrientation,
+): PlaneOrientation {
+  return ((orientation + 90) % 360) as PlaneOrientation;
+}
+
+/** Plane size in the oriented frame (width/height swap at 90/270). */
+export function orientedPlaneSpec(
+  spec: PlaneSpec,
+  orientation: PlaneOrientation,
+): PlaneSpec {
+  return orientation === 90 || orientation === 270
+    ? { width: spec.height, height: spec.width }
+    : { width: spec.width, height: spec.height };
+}
+
+/** Canonical plane point -> oriented frame. */
+export function rotatePlanePoint(
+  point: Point,
+  spec: PlaneSpec,
+  orientation: PlaneOrientation,
+): Point {
+  const { width: w, height: h } = spec;
+  switch (orientation) {
+    case 90:
+      return { x: h - point.y, y: point.x };
+    case 180:
+      return { x: w - point.x, y: h - point.y };
+    case 270:
+      return { x: point.y, y: w - point.x };
+    default:
+      return { x: point.x, y: point.y };
+  }
+}
+
+/** Oriented-frame point -> canonical plane point. */
+export function unrotatePlanePoint(
+  point: Point,
+  spec: PlaneSpec,
+  orientation: PlaneOrientation,
+): Point {
+  const { width: w, height: h } = spec;
+  switch (orientation) {
+    case 90:
+      return { x: point.y, y: h - point.x };
+    case 180:
+      return { x: w - point.x, y: h - point.y };
+    case 270:
+      return { x: w - point.y, y: point.x };
+    default:
+      return { x: point.x, y: point.y };
+  }
+}
+
+/**
+ * Remap a stored calibration point's plane coordinates when the
+ * orientation changes: image position untouched, plane coordinates
+ * rotated consistently so the homography fit (and every distance
+ * measured through it) stays valid.
+ */
+export function remapPlanePoint(
+  point: Point,
+  spec: PlaneSpec,
+  from: PlaneOrientation,
+  to: PlaneOrientation,
+): Point {
+  return rotatePlanePoint(unrotatePlanePoint(point, spec, from), spec, to);
+}
+
 /** Common playing surfaces; dimensions are editable after choosing one. */
 export const PLANE_PRESETS: readonly PlanePreset[] = [
   { id: 'volleyball', width: 18, height: 9 },

@@ -31,7 +31,11 @@
  */
 
 import type { Point } from './homography';
-import type { PlaneSpec } from './plane';
+import {
+  rotatePlanePoint,
+  type PlaneOrientation,
+  type PlaneSpec,
+} from './plane';
 
 export interface CourtMarking {
   id: string;
@@ -349,11 +353,27 @@ const MARKING_BUILDERS: Record<string, (spec: PlaneSpec) => CourtMarking[]> = {
   soccer: soccerMarkings,
 };
 
-/** Internal markings for a preset at the given plane size, clipped. */
-export function courtMarkings(presetId: string, spec: PlaneSpec): CourtMarking[] {
+/**
+ * Internal markings for a preset at the given (canonical) plane
+ * size, clipped, then rotated into the oriented frame so a court
+ * running vertically in the image (camera behind the baseline)
+ * draws its lines across the frame.
+ */
+export function courtMarkings(
+  presetId: string,
+  spec: PlaneSpec,
+  orientation: PlaneOrientation = 0,
+): CourtMarking[] {
   const builder = MARKING_BUILDERS[presetId];
   if (!builder || !(spec.width > 0) || !(spec.height > 0)) return [];
-  return builder(spec).flatMap((marking) => clipMarking(marking, spec));
+  const markings = builder(spec).flatMap((marking) => clipMarking(marking, spec));
+  if (orientation === 0) return markings;
+  return markings.map((marking) => ({
+    ...marking,
+    points: marking.points.map((point) =>
+      rotatePlanePoint(point, spec, orientation),
+    ),
+  }));
 }
 
 export function hasCourtMarkings(presetId: string): boolean {
@@ -365,7 +385,11 @@ export function hasCourtMarkings(presetId: string): boolean {
  * Coordinates follow the same anchoring rules as the markings, so an
  * edited plane size keeps anchors on their lines.
  */
-export function courtAnchors(presetId: string, spec: PlaneSpec): CourtAnchor[] {
+export function courtAnchors(
+  presetId: string,
+  spec: PlaneSpec,
+  orientation: PlaneOrientation = 0,
+): CourtAnchor[] {
   const { width: w, height: h } = spec;
   const cx = w / 2;
   const cy = h / 2;
@@ -448,7 +472,12 @@ export function courtAnchors(presetId: string, spec: PlaneSpec): CourtAnchor[] {
     default:
       anchors = [];
   }
-  return anchors.filter(
-    (a) => a.plane.x >= 0 && a.plane.x <= w && a.plane.y >= 0 && a.plane.y <= h,
-  );
+  return anchors
+    .filter(
+      (a) => a.plane.x >= 0 && a.plane.x <= w && a.plane.y >= 0 && a.plane.y <= h,
+    )
+    .map((a) => ({
+      ...a,
+      plane: rotatePlanePoint(a.plane, spec, orientation),
+    }));
 }

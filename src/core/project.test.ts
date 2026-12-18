@@ -33,7 +33,7 @@ describe('project file', () => {
     const project = emptyProject('match.mp4', '/videos/match.mp4');
     project.annotations = [MARKER];
     project.calibration = CALIBRATION;
-    project.plane = { presetId: 'basketball', width: 28, height: 15 };
+    project.plane = { presetId: 'basketball', width: 28, height: 15, orientation: 90 };
     const parsed = parseProject(serializeProject(project));
     expect(parsed).toEqual(project);
   });
@@ -121,7 +121,7 @@ describe('compare project (phase 5)', () => {
         video: { name: 'b.mp4', path: '/b.mp4' },
         annotations: [],
         calibration: [],
-        plane: { presetId: 'basketball', width: 28, height: 15 },
+        plane: { presetId: 'basketball', width: 28, height: 15, orientation: 0 },
         tracks: [],
         angles: [],
         segments: [],

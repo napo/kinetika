@@ -20,6 +20,10 @@ import {
   type PlacedCustomTool,
 } from './customTools';
 import {
+  isPlaneOrientation,
+  type PlaneOrientation,
+} from './plane';
+import {
   isCalibrationMode,
   type CalibrationMode,
   type LineCalibration,
@@ -56,8 +60,15 @@ export interface CalibrationPoint {
 
 export interface PlaneSettings {
   presetId: string;
+  /** Canonical length along x, metres (before orientation). */
   width: number;
+  /** Canonical depth along y, metres (before orientation). */
   height: number;
+  /**
+   * Court rotation in the image (0/90/180/270); absent in older
+   * files = 0. Calibration points are stored in the oriented frame.
+   */
+  orientation?: PlaneOrientation;
 }
 
 /** Per-video analysis data (phase 5: one set per compare pane). */
@@ -129,7 +140,7 @@ export function emptyPaneProject(
     video: { name: videoName, path: videoPath },
     annotations: [],
     calibration: [],
-    plane: { presetId: 'volleyball', width: 18, height: 9 },
+    plane: { presetId: 'volleyball', width: 18, height: 9, orientation: 0 },
     tracks: [],
     angles: [],
     segments: [],
@@ -147,7 +158,7 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     video: { name: videoName, path: videoPath },
     annotations: [],
     calibration: [],
-    plane: { presetId: 'volleyball', width: 18, height: 9 },
+    plane: { presetId: 'volleyball', width: 18, height: 9, orientation: 0 },
     tracks: [],
     angles: [],
     segments: [],
@@ -403,6 +414,7 @@ function parsePlane(value: unknown): PlaneSettings {
     presetId: typeof plane.presetId === 'string' ? plane.presetId : 'custom',
     width: typeof plane.width === 'number' && plane.width > 0 ? plane.width : 18,
     height: typeof plane.height === 'number' && plane.height > 0 ? plane.height : 9,
+    orientation: isPlaneOrientation(plane.orientation) ? plane.orientation : 0,
   };
 }
 
