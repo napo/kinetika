@@ -70,7 +70,7 @@
   "version": "0.9.0",
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGNUI4Q0YxOTRFQUMyMEUKUldRT3d1cVU4WXhienp3TGhnWm9ZOFVmR1huT1BacTFrMmY2S0M0UTBkc1dGdDQxa3o5VnBOckEK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1OEU2NDI2NjdCQ0M5MDEKUldRQnlieG5KbVNPVmFJRG9LZGg4QVJ1RE52RUlXSFRSaHg3S1ZIZ011bkdibEpCWGFBbFFpUWEK",
       "endpoints": [
         "https://github.com/napo/kinetika/releases/latest/download/latest.json"
       ],
