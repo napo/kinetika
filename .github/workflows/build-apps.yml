@@ -1,0 +1,254 @@
+# SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Build installable desktop apps and, on a version tag, publish them as
+# a GitHub Release with the signed auto-update manifest (latest.json).
+#
+#   - Push a tag vX.Y.Z  -> build all platforms + create the release.
+#     The tag must match the version in package.json,
+#     src-tauri/tauri.conf.json and src-tauri/Cargo.toml, otherwise the
+#     check-version job fails before anything is built.
+#   - Run manually (workflow_dispatch) -> build all platforms and upload
+#     them as workflow artifacts only, no release. Use this to test the
+#     packaging without tagging.
+#
+# Updater artifacts are minisign-signed when the
+# TAURI_SIGNING_PRIVATE_KEY secret is set (see docs/builds.md). Without
+# it the build still produces installers, just without updater
+# artifacts and without latest.json.
+#
+# Note: this file must be committed by the maintainer personally; the
+# GitHub App used by the assistant cannot write .github/workflows.
+
+name: Build apps
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Least privilege by default; only the release job may write.
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    name: Check version matches tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify tag == package.json == tauri.conf.json == Cargo.toml
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/check-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/check-version.mjs
+          fi
+      - name: Export version
+        id: version
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: Desktop (${{ matrix.name }})
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            platform: windows-x86_64
+            rust-target: x86_64-pc-windows-msvc
+            tauri-target: ""
+            bundles: nsis,msi
+          - name: macos-aarch64
+            os: macos-latest
+            platform: darwin-aarch64
+            rust-target: aarch64-apple-darwin
+            tauri-target: aarch64-apple-darwin
+            bundles: app,dmg
+          # Intel macOS is cross-compiled from the Apple Silicon runner:
+          # the macos-13 Intel image is being retired by GitHub and Intel
+          # runners are scarce, while Rust/Tauri cross-compile the
+          # x86_64 app and DMG fine. The resulting binary is not run on
+          # Intel hardware in CI (see docs/builds.md).
+          - name: macos-x86_64
+            os: macos-latest
+            platform: darwin-x86_64
+            rust-target: x86_64-apple-darwin
+            tauri-target: x86_64-apple-darwin
+            bundles: app,dmg
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            platform: linux-x86_64
+            rust-target: x86_64-unknown-linux-gnu
+            tauri-target: ""
+            bundles: deb,rpm,appimage
+    runs-on: ${{ matrix.os }}
+    env:
+      # Ad-hoc code signing for macOS (no Developer ID certificate):
+      # the app runs after right-click -> Open, see docs/builds.md.
+      APPLE_SIGNING_IDENTITY: "-"
+      # AppImage tooling on CI runners without FUSE.
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libsoup-3.0-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf \
+            rpm \
+            file \
+            ffmpeg
+
+      - name: Install Rust stable and target
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.rust-target }}"
+          rustc --version
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: npm ci
+
+      # No-op once src-tauri/icons/ is committed; until then it decodes
+      # assets/logo.webp.b64 and regenerates the icon set.
+      - name: Ensure bundle icons exist
+        shell: bash
+        run: node scripts/generate-icons.mjs
+
+      - name: Build desktop bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          args=(--bundles "${{ matrix.bundles }}")
+          if [ -n "${{ matrix.tauri-target }}" ]; then
+            args+=(--target "${{ matrix.tauri-target }}")
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret is not set;" \
+              "building installers without signed updater artifacts." \
+              "See docs/builds.md."
+            args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npx tauri build "${args[@]}"
+
+      - name: Collect bundle outputs
+        shell: bash
+        run: >-
+          node scripts/collect-desktop.mjs dist-release
+          --platform "${{ matrix.platform }}"
+          --version "${{ needs.check-version.outputs.version }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kinetika-${{ matrix.name }}
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-version, desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kinetika-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: List release assets
+        shell: bash
+        run: ls -la dist-release
+
+      # latest.json is the Tauri updater manifest; the app fetches it
+      # from releases/latest/download/latest.json. It is only written
+      # when signed updater artifacts (.sig files) are present.
+      - name: Build updater manifest (latest.json)
+        shell: bash
+        run: |
+          notes_file="docs/releases/${GITHUB_REF_NAME}.md"
+          if ls dist-release/*.sig >/dev/null 2>&1; then
+            args=(dist-release
+              --version "${{ needs.check-version.outputs.version }}"
+              --tag "$GITHUB_REF_NAME")
+            if [ -f "$notes_file" ]; then
+              args+=(--notes-file "$notes_file")
+            fi
+            node scripts/updater-manifest.mjs "${args[@]}"
+          else
+            echo "::warning::No .sig files among the release assets;" \
+              "skipping latest.json. Auto-update will not offer this" \
+              "release. Set the TAURI_SIGNING_PRIVATE_KEY secret" \
+              "(docs/builds.md) and re-tag to fix."
+          fi
+
+      - name: Check for curated release notes
+        id: notes
+        shell: bash
+        run: |
+          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::docs/releases/${GITHUB_REF_NAME}.md not found;" \
+              "using generated release notes."
+          fi
+
+      - name: Publish release with curated notes
+        if: steps.notes.outputs.exists == 'true'
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          files: dist-release/*
+          body_path: docs/releases/${{ github.ref_name }}.md
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+      - name: Publish release with generated notes
+        if: steps.notes.outputs.exists != 'true'
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          files: dist-release/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
