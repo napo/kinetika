@@ -14,6 +14,11 @@ SPDX-License-Identifier: CC-BY-4.0
   sport (like Kinovea), never volleyball-only. Calibration is a generic
   ground plane with editable size and sport presets; core naming stays
   sport-agnostic (plane/field, not court).
+- **Direction** (maintainer, 2026-12-18): Kinovea parity first — cover
+  all of Kinovea's functions before automatic player/ball detection —
+  with an innovative interface and excellent UX (video-first stage,
+  tool rail, modes, contextual inspector, timeline lanes; see
+  `docs/ROADMAP.md`). Parity of functions, not of Kinovea's layout.
 - **Errors from the Rust core** are stable English codes (e.g.
   `ffmpeg_not_found`), mapped to i18n keys in
   `src/platform/ffmpegEngine.ts`.

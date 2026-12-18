@@ -11,9 +11,11 @@ rehab, technique work: if it moves on video, Kinetika measures it. No
 account, no uploads. Inspired by Kinovea, which runs only on Windows
 (WinForms / .NET Framework 4.8, roughly 189,000 lines of C#): this code is
 new, written from scratch with Tauri 2 + React 19 + TypeScript + Vite.
-Long-term goal: automatic player/ball detection and event extraction on
-top of the manual analysis tools (volleyball is the maintainer's first
-use case, not a limitation).
+Direction (2026-12-18): cover all of Kinovea's functions first, with an
+innovative interface and excellent UX; automatic player/ball detection
+and event extraction come afterwards, on top of the complete manual
+analysis tool (volleyball is the maintainer's first use case, not a
+limitation). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The name comes from the Greek κινητική, the science of movement.
 
@@ -262,11 +264,25 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
    tracking, trajectories, kinematics, speed chart, track CSV export.
 5. **Phase 5 (done)**: two-video comparison and synchronization
    (anchor sync, rate ratio, layouts, per-pane analysis).
-6. **Phase 6**: ONNX detection on CPU (players + ball, small model,
-   stride) feeding the same track model.
-7. **Phase 7**: sport-specific event tagging (e.g. ball touches for
-   volleyball, towards OpenVolleyScout), Linux/Windows/macOS packaging
-   (including bundled FFmpeg).
+6. **Phase 6**: new UX shell (tool rail, modes, contextual inspector,
+   timeline lanes, command palette), observation tools (zoom/pan,
+   mirror, rotate), keyframes with comments, missing drawing tools
+   (arrow, circle, rectangle, stopwatch, counter, ...).
+7. **Phase 7**: export — annotated video, frame/sequence images,
+   keyframe slideshow and PDF report, spreadsheet export.
+8. **Phase 8**: advanced measurement — angular kinematics, segment
+   (stick figure) model, multi-series graphs, line calibration.
+9. **Phase 9**: library (recent files, video browser, workspace
+   restore), style templates and custom tools, KVA import.
+10. **Phase 10**: camera capture and delayed replay.
+11. **After parity**: ONNX detection on CPU (players + ball, small
+    model, stride) feeding the same track model, sport-specific event
+    tagging (e.g. ball touches for volleyball, towards
+    OpenVolleyScout), packaging polish (signed installers, bundled
+    FFmpeg, auto-update).
+
+Full rationale, parity matrix and interface direction:
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 
