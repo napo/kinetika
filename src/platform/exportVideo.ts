@@ -21,10 +21,17 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/**
+ * Mime negotiation, never assumed: Chromium/Firefox WebM VP9/VP8,
+ * newer Firefox/Safari MP4/H.264 as fallback. isTypeSupported is
+ * the only authority; no supported type is an honest error.
+ */
 const WEBM_MIME_CANDIDATES = [
   'video/webm;codecs=vp9',
   'video/webm;codecs=vp8',
   'video/webm',
+  'video/mp4;codecs=avc1',
+  'video/mp4',
 ] as const;
 
 /** Supported MediaRecorder WebM mime type, or null when unavailable. */
@@ -54,19 +61,42 @@ export interface WebVideoRecordOptions {
  * interval simply holds the previous frame longer (documented).
  * Resolves to the WebM blob, or null when cancelled/failed.
  */
+export interface WebVideoResult {
+  blob: Blob | null;
+  mimeType: string;
+  /** Frame index where recording failed, when it did. */
+  failedFrame: number | null;
+  cause: string;
+}
+
 export async function recordWebVideo(
   options: WebVideoRecordOptions,
-): Promise<Blob | null> {
+): Promise<WebVideoResult> {
   const mimeType = webVideoMimeType();
-  if (!mimeType) return null;
+  if (!mimeType) {
+    return { blob: null, mimeType: '', failedFrame: null, cause: 'MediaRecorder: no supported video mime type' };
+  }
   const { canvas, fps, totalFrames } = options;
-  // captureStream(0) + requestFrame: frames are pushed manually so
-  // each rendered frame is captured exactly once.
-  const stream = canvas.captureStream(0);
-  const track = stream.getVideoTracks()[0] as
+  // captureStream(0) + requestFrame where available (Chromium,
+  // Firefox): frames pushed manually, captured exactly once.
+  // Without requestFrame, fall back to captureStream(fps) and the
+  // real-time pacing below — never fail for this alone.
+  let stream = canvas.captureStream(0);
+  let track = stream.getVideoTracks()[0] as
     | (MediaStreamTrack & { requestFrame?: () => void })
     | undefined;
-  if (!track?.requestFrame) return null;
+  if (!track?.requestFrame) {
+    stream.getTracks().forEach((t) => t.stop());
+    stream = canvas.captureStream(Math.max(1, fps));
+    track = stream.getVideoTracks()[0] as typeof track;
+    if (!track) {
+      return {
+        blob: null, mimeType, failedFrame: null,
+        cause: 'canvas captureStream unavailable',
+      };
+    }
+  }
+  const pushFrame = () => track?.requestFrame?.();
   const recorder = new MediaRecorder(stream, {
     mimeType,
     videoBitsPerSecond: 8_000_000,
@@ -81,13 +111,16 @@ export async function recordWebVideo(
 
   // Render the first frame before starting so the recording does
   // not begin with a blank canvas.
-  if (!(await options.renderFrame(0))) return null;
+  if (!(await options.renderFrame(0))) {
+    return { blob: null, mimeType, failedFrame: 0, cause: 'frame capture failed' };
+  }
   recorder.start(250);
-  track.requestFrame();
+  pushFrame();
   options.onProgress(1);
   const frameMs = 1000 / Math.max(1, fps);
   const startAt = performance.now();
   let ok = true;
+  let failedFrame: number | null = null;
   for (let index = 1; index < totalFrames; index++) {
     if (options.isCancelled()) {
       ok = false;
@@ -95,9 +128,10 @@ export async function recordWebVideo(
     }
     if (!(await options.renderFrame(index))) {
       ok = false;
+      failedFrame = index;
       break;
     }
-    track.requestFrame();
+    pushFrame();
     options.onProgress(index + 1);
     const dueAt = startAt + index * frameMs;
     const wait = dueAt - performance.now();
@@ -112,8 +146,15 @@ export async function recordWebVideo(
   recorder.stop();
   await stopped;
   stream.getTracks().forEach((t) => t.stop());
-  if (!ok || chunks.length === 0) return null;
-  return new Blob(chunks, { type: 'video/webm' });
+  if (!ok || chunks.length === 0) {
+    return {
+      blob: null,
+      mimeType,
+      failedFrame,
+      cause: failedFrame !== null ? 'frame capture failed' : 'recorder produced no data',
+    };
+  }
+  return { blob: new Blob(chunks, { type: mimeType }), mimeType, failedFrame: null, cause: '' };
 }
 
 /**
@@ -129,4 +170,45 @@ export async function askExportDestination(
     filters: [{ name: 'MP4 video', extensions: ['mp4'] }],
   });
   return chosen ?? null;
+}
+
+/**
+ * Web destination-first: ask where to save before recording, where
+ * File System Access exists. Returns a writable handle, 'download'
+ * for the classic fallback, or null when the user cancels.
+ */
+export async function askWebExportDestination(
+  suggestedName: string,
+): Promise<
+  | { kind: 'handle'; write: (blob: Blob) => Promise<void> }
+  | { kind: 'download' }
+  | null
+> {
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (options?: unknown) => Promise<{
+        createWritable: () => Promise<{
+          write: (data: Blob) => Promise<void>;
+          close: () => Promise<void>;
+        }>;
+      }>;
+    }
+  ).showSaveFilePicker;
+  if (!picker) return { kind: 'download' };
+  try {
+    const handle = await picker({
+      suggestedName,
+      types: [{ description: 'WebM video', accept: { 'video/webm': ['.webm'] } }],
+    });
+    return {
+      kind: 'handle',
+      write: async (blob: Blob) => {
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      },
+    };
+  } catch {
+    return null; // Cancelled: abort cleanly before recording.
+  }
 }

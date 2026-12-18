@@ -23,6 +23,8 @@ export interface LibraryProps {
   t: Translate;
   language: string;
   desktop: boolean;
+  /** File System Access available (Chrome/Edge): handles may reopen. */
+  fileAccess?: boolean;
   hasVideo: boolean;
   recentVideos: RecentVideo[];
   recentProjects: RecentProject[];
@@ -273,7 +275,13 @@ export function LibraryView(props: LibraryProps) {
                   })}
                 </span>
                 {!props.desktop && !missing && (
-                  <span className="library-meta">{t('library.repick')}</span>
+                  <span className="library-meta">
+                    {video.hasProject
+                      ? t(props.fileAccess
+                          ? 'library.cardAnalysisHandle'
+                          : 'library.cardAnalysisWeb')
+                      : t('library.cardVideoWeb')}
+                  </span>
                 )}
                 {missing && (
                   <span className="library-meta library-missing-note" role="status">
@@ -294,10 +302,10 @@ export function LibraryView(props: LibraryProps) {
                     <button
                       type="button"
                       className="primary library-open"
-                      aria-label={`${t('library.openItem')}: ${video.name}`}
+                      aria-label={`${t(video.hasProject ? 'library.openAnalysis' : 'library.openVideoItem')}: ${video.name}`}
                       onClick={() => props.onOpenRecentVideo(video)}
                     >
-                      {t('library.openItem')}
+                      {t(video.hasProject ? 'library.openAnalysis' : 'library.openVideoItem')}
                     </button>
                   )}
                   <button
@@ -347,14 +355,17 @@ export function LibraryView(props: LibraryProps) {
                     .filter(Boolean)
                     .join(' · ')}
                 </span>
+                {!props.desktop && (
+                  <span className="library-meta">{t('library.cardProjectWeb')}</span>
+                )}
                 <span className="library-card-actions">
                   <button
                     type="button"
                     className="primary library-open"
-                    aria-label={`${t('library.openProject')}: ${project.name}`}
+                    aria-label={`${t('library.openAnalysis')}: ${project.name}`}
                     onClick={() => props.onOpenRecentProject(project)}
                   >
-                    {t('library.openItem')}
+                    {t('library.openAnalysis')}
                   </button>
                   <button
                     type="button"

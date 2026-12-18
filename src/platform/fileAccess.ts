@@ -143,3 +143,61 @@ export async function reopenHandle(name: string): Promise<File | null> {
     return null;
   }
 }
+
+export type HandleState = 'unsupported' | 'none' | 'granted' | 'prompt' | 'denied';
+
+async function readHandle(name: string): Promise<FileHandleLike | null> {
+  const db = await openHandleDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(name);
+      request.onsuccess = () =>
+        resolve((request.result as FileHandleLike) ?? null);
+      request.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Whether a recent file can be reopened without re-picking, so the
+ * library card can say what will happen before the click.
+ */
+export async function handleState(name: string): Promise<HandleState> {
+  if (!fileAccessSupported()) return 'unsupported';
+  const handle = await readHandle(name);
+  if (!handle || typeof handle.getFile !== 'function') return 'none';
+  if (!handle.queryPermission) return 'granted';
+  try {
+    return await handle.queryPermission({ mode: 'read' });
+  } catch {
+    return 'denied';
+  }
+}
+
+/**
+ * Remember the handle of a dropped file where the browser exposes
+ * it (Chrome/Edge DataTransferItem.getAsFileSystemHandle), so a
+ * later library reopen needs only a permission prompt.
+ */
+export async function rememberDroppedHandle(
+  item: DataTransferItem | undefined,
+  name: string,
+): Promise<void> {
+  const getter = (
+    item as
+      | (DataTransferItem & {
+          getAsFileSystemHandle?: () => Promise<unknown>;
+        })
+      | undefined
+  )?.getAsFileSystemHandle;
+  if (!getter) return;
+  try {
+    const handle = await getter.call(item);
+    if (handle) await rememberHandle(name, handle);
+  } catch {
+    // Best-effort: re-picking remains the fallback.
+  }
+}

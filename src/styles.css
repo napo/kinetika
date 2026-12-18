@@ -675,3 +675,11 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .measure-step-body > section { margin: 0; }
 .measure-subhead { margin: 14px 0 6px; font-size: 13.5px; }
 .measure-empty { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+
+/* Guided reopen banner: analysis loaded, video file still needed.
+   Sits above the stage panes, never clipped by the flex centering. */
+.reopen-banner {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+  z-index: 6; width: min(760px, calc(100% - 36px)); margin: 0;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 45%);
+}

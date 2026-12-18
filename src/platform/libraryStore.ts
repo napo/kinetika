@@ -69,3 +69,41 @@ export function loadWorkspace(): WorkspaceState | null {
 export function saveWorkspace(state: WorkspaceState | null): void {
   write(WORKSPACE_KEY, state ? serializeWorkspace(state) : null);
 }
+
+/**
+ * Analysis snapshots, keyed by recent-video / recent-project key.
+ * A card with "analysis saved" must be able to land in that
+ * analysis without the video file, so the project JSON is kept
+ * locally per video (IndexedDB-backed storage). Bounded: snapshots
+ * past the cap are not stored (the explicit project file remains
+ * the record), and removing a recent should drop its snapshot.
+ */
+const MAX_SNAPSHOT_CHARS = 2_000_000;
+
+function snapshotKey(kind: 'video' | 'project', key: string): string {
+  return `kinetika-analysis-${kind}:${key}`;
+}
+
+export function saveAnalysisSnapshot(
+  kind: 'video' | 'project',
+  key: string,
+  projectJson: string,
+): boolean {
+  if (projectJson.length > MAX_SNAPSHOT_CHARS) return false;
+  write(snapshotKey(kind, key), projectJson);
+  return true;
+}
+
+export function loadAnalysisSnapshot(
+  kind: 'video' | 'project',
+  key: string,
+): string | null {
+  return read(snapshotKey(kind, key));
+}
+
+export function dropAnalysisSnapshot(
+  kind: 'video' | 'project',
+  key: string,
+): void {
+  write(snapshotKey(kind, key), null);
+}

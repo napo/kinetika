@@ -138,6 +138,7 @@ import {
 } from './core/videoExport';
 import {
   askExportDestination,
+  askWebExportDestination,
   bytesToBase64,
   recordWebVideo,
   webVideoMimeType,
@@ -167,10 +168,13 @@ import {
   type WorkspaceState,
 } from './core/library';
 import {
+  dropAnalysisSnapshot,
+  loadAnalysisSnapshot,
   loadFavoriteFolders,
   loadRecentProjects,
   loadRecentVideos,
   loadWorkspace,
+  saveAnalysisSnapshot,
   saveFavoriteFolders,
   saveRecentProjects,
   saveRecentVideos,
@@ -195,11 +199,19 @@ import { applyPwaUpdate, registerPwa } from './platform/pwa';
 import { storageGet, storageSet } from './platform/storage';
 import {
   fileAccessSupported,
+  handleState,
   pickVideoFileAccess,
+  rememberDroppedHandle,
   rememberHandle,
   reopenHandle,
   saveTextFileAccess,
 } from './platform/fileAccess';
+import {
+  completeReopen,
+  planReopen,
+  startReopen,
+  type ReopenSession,
+} from './core/reopen';
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 import { useI18n, type TranslationKey } from './i18n';
@@ -739,6 +751,14 @@ export default function App() {
   const [missingVideoKeys, setMissingVideoKeys] = useState<ReadonlySet<string>>(
     new Set(),
   );
+  /**
+   * Guided reopen: analysis already loaded, video file still needed
+   * (web without a handle). The banner asks for the file by name
+   * instead of a bare dialog surprising the user.
+   */
+  const [pendingReopen, setPendingReopen] = useState<ReopenSession | null>(null);
+  const pendingVerifyRef = useRef<{ session: ReopenSession; pickedName: string } | null>(null);
+  const applyProjectRef = useRef<((project: ProjectFile) => void) | null>(null);
   /**
    * Measure workflow sections: the user's explicit open/closed choice
    * persists; until they choose, contextual defaults apply.
@@ -1465,39 +1485,139 @@ export default function App() {
     [loadSource, loadSourceB, t],
   );
 
+  /**
+   * Load the saved analysis for a video/project card, if one is
+   * stored locally (per-video snapshot, or the legacy global
+   * autosave when it belongs to this video). Returns the project.
+   */
+  const loadStoredAnalysis = useCallback(
+    (kind: 'video' | 'project', key: string, videoName: string) => {
+      const raw =
+        loadAnalysisSnapshot(kind, key) ??
+        (kind === 'video' ? storageGet(AUTOSAVE_KEY) : null);
+      if (!raw) return null;
+      const project = parseProject(raw);
+      if (!project) return null;
+      if (
+        kind === 'video' &&
+        project.video.name &&
+        project.video.name.toLowerCase() !== videoName.toLowerCase() &&
+        !loadAnalysisSnapshot(kind, key)
+      ) {
+        return null; // Legacy autosave of a different video.
+      }
+      applyProjectRef.current?.(project);
+      return project;
+    },
+    [],
+  );
+
+  /** Analysis first; the video file only when truly needed. */
   const openRecentVideo = useCallback(
     (video: RecentVideo) => {
-      if (video.path && isTauri()) {
-        void openPathChecked(video.path, video.name).then((ok) => {
+      const project = video.hasProject
+        ? loadStoredAnalysis('video', video.key, video.name)
+        : null;
+      const analysisLoaded = Boolean(project);
+      void (async () => {
+        const state = isTauri() ? 'unsupported' : await handleState(video.name);
+        const plan = planReopen({
+          desktop: isTauri(),
+          hasPath: Boolean(video.path),
+          hasAnalysis: analysisLoaded,
+          fileAccess: fileAccessSupported(),
+          hasHandle: state === 'granted' || state === 'prompt',
+        });
+        if (plan === 'open-path' && video.path) {
+          const ok = await openPathChecked(video.path, video.name);
           setMissingVideoKeys((prev) => {
             const next = new Set(prev);
             if (ok) next.delete(video.key);
             else next.add(video.key);
             return next;
           });
-        });
-      } else {
-        // Web: reopen via the remembered File System Access handle
-        // when available; otherwise the file must be re-picked.
-        void reopenHandle(video.name).then((file) => {
+          if (ok && analysisLoaded) {
+            setNotice(t('library.reopenMatched', { name: video.name }));
+          }
+          return;
+        }
+        if (plan === 'open-handle') {
+          const file = await reopenHandle(video.name);
           if (file) {
             setMissingVideoKeys((prev) => {
               const next = new Set(prev);
               next.delete(video.key);
               return next;
             });
+            pendingVerifyRef.current = {
+              session: startReopen(
+                { name: video.name, durationSec: video.durationSec },
+                analysisLoaded,
+              ),
+              pickedName: file.name,
+            };
             loadSource(sourceFromFile(file));
-          } else {
-            // No handle / permission denied: mark the card so it
-            // explains itself, then let the user pick the file again.
-            setMissingVideoKeys((prev) => new Set(prev).add(video.key));
-            setNotice(t('library.reopenWeb'));
-            fileInputRef.current?.click();
+            return;
           }
-        });
-      }
+          // Permission denied: fall through to the guided re-pick.
+        }
+        // Guided re-pick: land in the analysis, ask for the file by
+        // name from a banner — never a bare surprise dialog.
+        setLibraryOpen(false);
+        setPendingReopen(
+          startReopen(
+            { name: video.name, durationSec: video.durationSec },
+            analysisLoaded,
+          ),
+        );
+        if (analysisLoaded) {
+          setNotice(t('library.analysisLoadedPick', { name: video.name }));
+        }
+      })();
     },
-    [openPathChecked, loadSource, t],
+    [loadStoredAnalysis, openPathChecked, loadSource, t],
+  );
+
+  /** Recent project: stored snapshot first, video guided after. */
+  const openRecentProject = useCallback(
+    (project: RecentProject) => {
+      const loaded = loadStoredAnalysis('project', project.key, project.videoName);
+      if (!loaded) {
+        // Legacy card without a stored snapshot: say so, then pick
+        // the project file once (it is stored from then on).
+        setNotice(t('library.projectNotStored'));
+        projectInputRef.current?.click();
+        return;
+      }
+      const videoName = loaded.video.name || project.videoName;
+      void (async () => {
+        if (loaded.video.path && isTauri()) {
+          const ok = await openPathChecked(loaded.video.path, videoName);
+          if (ok) setNotice(t('library.reopenMatched', { name: videoName }));
+          return;
+        }
+        const file = isTauri() ? null : await reopenHandle(videoName);
+        if (file) {
+          pendingVerifyRef.current = {
+            session: startReopen({ name: videoName, durationSec: null }, true),
+            pickedName: file.name,
+          };
+          loadSource(sourceFromFile(file));
+          return;
+        }
+        if (source && source.name.toLowerCase() === videoName.toLowerCase()) {
+          setLibraryOpen(false);
+          setNotice(t('library.reopenMatched', { name: videoName }));
+          return;
+        }
+        setLibraryOpen(false);
+        setPendingReopen(
+          startReopen({ name: videoName, durationSec: null }, true),
+        );
+        setNotice(t('library.analysisLoadedPick', { name: videoName }));
+      })();
+    },
+    [loadStoredAnalysis, openPathChecked, loadSource, source, t],
   );
 
   const openFolderEntry = useCallback(
@@ -1878,6 +1998,7 @@ export default function App() {
     },
     [loadSourceB],
   );
+  applyProjectRef.current = applyProject;
 
   // Restore autosaved project once, then autosave on every change.
   const restoredRef = useRef(false);
@@ -1939,8 +2060,35 @@ export default function App() {
 
   useEffect(() => {
     if (!restoredRef.current) return;
-    storageSet(AUTOSAVE_KEY, serializeProject(currentProject()));
-  }, [currentProject]);
+    const text = serializeProject(currentProject());
+    storageSet(AUTOSAVE_KEY, text);
+    // Per-video snapshot: the library card must land in this
+    // analysis even when the video file needs re-picking.
+    if (source) {
+      saveAnalysisSnapshot(
+        'video',
+        recentVideoKey(source.name, source.path ?? null),
+        text,
+      );
+    }
+  }, [currentProject, source]);
+
+  // Verify a re-picked video once its duration is known: warn on
+  // mismatch, never discard the loaded analysis.
+  useEffect(() => {
+    const pending = pendingVerifyRef.current;
+    if (!pending || !Number.isFinite(meta.duration) || meta.duration <= 0) return;
+    pendingVerifyRef.current = null;
+    const { match } = completeReopen(pending.session, {
+      name: pending.pickedName,
+      durationSec: meta.duration,
+    });
+    setNotice(
+      match.matched
+        ? t('library.reopenMatched', { name: pending.session.expected.name })
+        : t('library.reopenMismatch', { name: pending.session.expected.name }),
+    );
+  }, [meta.duration, t]);
 
   const togglePlay = useCallback(() => {
     const player = playerRef.current;
@@ -3620,6 +3768,11 @@ export default function App() {
     } else {
       downloadText(`${base}.kinetika.json`, text, 'application/json');
     }
+    saveAnalysisSnapshot(
+      'project',
+      `project:${`${base}.kinetika.json`.toLowerCase()}`,
+      text,
+    );
     void libraryThumbnail(frameOverlay, videoRef.current).then((thumbnail) => {
       setRecentProjects((prev) =>
         upsertRecentProject(prev, {
@@ -3840,8 +3993,15 @@ export default function App() {
         });
         video.currentTime = atTime;
         if (!(await seeked)) {
-          lastCaptureErrorRef.current = 'seek timed out';
-          return null;
+          // Firefox may not fire 'seeked' for tiny seeks; if the
+          // frame is actually present, use it instead of failing.
+          if (
+            video.readyState < 2 ||
+            Math.abs(video.currentTime - atTime) > 0.25
+          ) {
+            lastCaptureErrorRef.current = 'seek timed out';
+            return null;
+          }
         }
         // Let the compositor present the seeked frame.
         await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
@@ -3906,7 +4066,7 @@ export default function App() {
       setNotice(t('export.done', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'frame image', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [activePane, source, sourceB, time, timeB, exportProgress, runExport, captureExportFrame, exportFormat, t]);
 
   /** Annotated canvases for every keyframe (pane A), in time order. */
@@ -3962,7 +4122,7 @@ export default function App() {
       setNotice(t('export.done', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'keyframe ZIP', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [source, keyframes, exportProgress, runExport, captureKeyframeCanvases, exportFormat, t]);
 
   const exportContactSheet = useCallback(async () => {
@@ -3990,7 +4150,7 @@ export default function App() {
       setNotice(t('export.done', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'contact sheet', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [source, keyframes, exportProgress, runExport, captureKeyframeCanvases, aspectA, t]);
 
   const exportReport = useCallback(async () => {
@@ -4093,7 +4253,7 @@ export default function App() {
       setNotice(t('export.done', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'PDF report', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [source, exportProgress, runExport, captureKeyframeCanvases, bundleOf, homographyA, lineScaleA, meta, duration, fps, smoothingWindow, language, t]);
 
   /** Sequence sampling plan for the active pane (A-B loop on A). */
@@ -4144,7 +4304,7 @@ export default function App() {
       setNotice(t('export.done', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'image sequence', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [activePane, source, sourceB, exportProgress, sequencePlan, runExport, captureExportFrame, exportFormat, t]);
 
   const exportXlsx = useCallback(() => {
@@ -4236,6 +4396,13 @@ export default function App() {
       destination = exportFilename(paneSource.name, 'annotated', 'webm', new Date());
       setExportDestination(destination);
     }
+    const webDestination = desktop
+      ? null
+      : await askWebExportDestination(destination as string);
+    if (!desktop && !webDestination) {
+      setNotice(t('export.cancelled'));
+      return;
+    }
     const frameOptions = (index: number) => {
       const ref = exportFrameAt(plan, index);
       if (!ref) return null;
@@ -4290,7 +4457,10 @@ export default function App() {
                 }
               : null,
           );
-          if (!begun) return false;
+          if (!begun) {
+            setError(t('export.engineFailed', { stage: 'start' }));
+            return true;
+          }
           for (let index = 0; index < plan.totalFrames; index++) {
             if (exportCancelRef.current) {
               await exportVideoCancel().catch(() => undefined);
@@ -4313,7 +4483,10 @@ export default function App() {
             report(index + 1);
           }
           const result = await exportVideoFinish();
-          if (!result) return false;
+          if (!result) {
+            setError(t('export.engineFailed', { stage: 'finish' }));
+            return true;
+          }
           setNotice(t('export.videoDone', { name: result.outputPath }));
           return true;
         } catch (e) {
@@ -4327,8 +4500,14 @@ export default function App() {
       canvas.width = size.width;
       canvas.height = size.height;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return false;
-      const blob = await recordWebVideo({
+      if (!ctx) {
+        setError(t('export.failedWhat', {
+          what: 'video',
+          cause: 'canvas 2d context unavailable',
+        }));
+        return true;
+      }
+      const recorded = await recordWebVideo({
         canvas,
         fps: plan.outputFps,
         totalFrames: plan.totalFrames,
@@ -4349,14 +4528,30 @@ export default function App() {
         setNotice(t('export.cancelled'));
         return true;
       }
-      if (!blob) return false;
-      const name = destination ??
+      if (!recorded.blob) {
+        const ref = exportFrameAt(plan, recorded.failedFrame ?? 0);
+        setError(t('export.captureFailedAt', {
+          frame: (recorded.failedFrame ?? 0) + 1,
+          total: plan.totalFrames,
+          time: formatTimecode(ref?.sourceTime ?? 0),
+          cause: lastCaptureErrorRef.current || recorded.cause,
+        }));
+        return true; // error already reported precisely
+      }
+      let name = destination ??
         exportFilename(paneSource.name, 'annotated', 'webm', new Date());
-      downloadBytes(name, new Uint8Array(await blob.arrayBuffer()), 'video/webm');
+      if (recorded.mimeType.startsWith('video/mp4')) {
+        name = name.replace(/\.webm$/i, '.mp4');
+      }
+      if (webDestination?.kind === 'handle') {
+        await webDestination.write(recorded.blob);
+      } else {
+        downloadBytes(name, new Uint8Array(await recorded.blob.arrayBuffer()), 'video/webm');
+      }
       setNotice(t('export.videoDone', { name }));
       return true;
     });
-    if (!ok) setError(t('export.failed'));
+    if (!ok) setError(t('export.failedWhat', { what: 'video', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [activePane, source, sourceB, videoPlan, exportProgress, runExport, captureExportFrame, videoAudio, probe, probeB, engineNotice, t]);
 
   const syncHere = useCallback(() => {
@@ -4378,6 +4573,11 @@ export default function App() {
       }
       pushHistory('A');
       applyProject(project);
+      saveAnalysisSnapshot(
+        'project',
+        `project:${file.name.toLowerCase()}`,
+        await file.text(),
+      );
       void libraryThumbnail(frameOverlay, videoRef.current).then((thumbnail) => {
         setRecentProjects((prev) =>
           upsertRecentProject(prev, {
@@ -4389,11 +4589,22 @@ export default function App() {
         );
       });
       setError(null);
-      setNotice(
-        source && project.video.name && project.video.name !== source.name
-          ? t('project.videoMismatch', { name: project.video.name })
-          : t('project.loaded', { count: project.annotations.length }),
-      );
+      if (
+        project.video.name &&
+        (!source || project.video.name.toLowerCase() !== source.name.toLowerCase())
+      ) {
+        // Analysis loaded; guide to its video instead of a bare
+        // mismatch note with no next step.
+        setLibraryOpen(false);
+        setPendingReopen(
+          startReopen({ name: project.video.name, durationSec: null }, true),
+        );
+        setNotice(
+          t('library.analysisLoadedPick', { name: project.video.name }),
+        );
+      } else {
+        setNotice(t('project.loaded', { count: project.annotations.length }));
+      }
     },
     [pushHistory, source, t, applyProject, libraryThumbnail, frameOverlay],
   );
@@ -4542,6 +4753,7 @@ export default function App() {
     setDragging(false);
     const file = e.dataTransfer.files[0];
     if (file && looksLikeVideo(file)) {
+      void rememberDroppedHandle(e.dataTransfer.items?.[0], file.name);
       if (pane === 'A') loadSource(sourceFromFile(file));
       else loadSourceB(sourceFromFile(file));
     } else if (file) setError(t('error.notVideo', { name: file.name }));
@@ -5291,7 +5503,16 @@ export default function App() {
             hidden
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (file) loadSource(sourceFromFile(file));
+              if (file) {
+                if (pendingReopen) {
+                  pendingVerifyRef.current = {
+                    session: pendingReopen,
+                    pickedName: file.name,
+                  };
+                  setPendingReopen(null);
+                }
+                loadSource(sourceFromFile(file));
+              }
               e.target.value = '';
             }}
           />
@@ -5354,6 +5575,7 @@ export default function App() {
               t={t}
               language={language}
               desktop={isTauri()}
+              fileAccess={fileAccessSupported()}
               hasVideo={Boolean(source)}
               recentVideos={recentVideos}
               recentProjects={recentProjects}
@@ -5368,13 +5590,15 @@ export default function App() {
               onClose={() => setLibraryOpen(false)}
               onOpenVideo={() => void openPicker()}
               onOpenRecentVideo={openRecentVideo}
-              onRemoveRecentVideo={(key) =>
-                setRecentVideos((prev) => removeRecent(prev, key))
-              }
-              onOpenRecentProject={() => projectInputRef.current?.click()}
-              onRemoveRecentProject={(key) =>
-                setRecentProjects((prev) => removeRecent(prev, key))
-              }
+              onRemoveRecentVideo={(key) => {
+                dropAnalysisSnapshot('video', key);
+                setRecentVideos((prev) => removeRecent(prev, key));
+              }}
+              onOpenRecentProject={openRecentProject}
+              onRemoveRecentProject={(key) => {
+                dropAnalysisSnapshot('project', key);
+                setRecentProjects((prev) => removeRecent(prev, key));
+              }}
               onClearRecents={clearRecents}
               onAddFolder={() => void addFavoriteFolder()}
               onRemoveFolder={(folderPath) =>
@@ -5387,6 +5611,36 @@ export default function App() {
               missingVideoKeys={missingVideoKeys}
               onPickAgain={() => fileInputRef.current?.click()}
             />
+          )}
+          {pendingReopen && !libraryOpen && (
+            <div className="library-session reopen-banner" role="status">
+              <div>
+                <strong>{t('library.pickVideoToContinue')}</strong>
+                <p>
+                  {pendingReopen.analysisLoaded
+                    ? t('library.analysisLoadedPick', {
+                        name: pendingReopen.expected.name,
+                      })
+                    : t('library.pickVideoNamed', {
+                        name: pendingReopen.expected.name,
+                      })}
+                </p>
+              </div>
+              <div className="group">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {t('library.pickVideoNamed', {
+                    name: pendingReopen.expected.name,
+                  })}
+                </button>
+                <button type="button" onClick={() => setPendingReopen(null)}>
+                  {t('library.cancelReopen')}
+                </button>
+              </div>
+            </div>
           )}
           <div
             className={`panes layout-${sourceB ? layout : 'single'}${libraryOpen ? ' panes-hidden' : ''}`}
