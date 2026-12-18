@@ -589,8 +589,14 @@ installable PWA); the first packaged release follows the maintainer
 steps in [docs/builds.md](docs/builds.md). Phase 10 capture is done:
 webcam/USB camera preview, recording and 0-30 s delayed replay via
 standard getUserMedia (driver-based machine-vision cameras are out
-of scope). The honest feature-by-feature Kinovea parity matrix is
-in [docs/PARITY.md](docs/PARITY.md).
+of scope). The parity completion pass closed the 13 missing Kinovea
+functions: side-by-side composite export, dual capture, lens
+distortion, camera-motion compensation, metronome, GIF export,
+named workspaces, shortcut customization, TRC/OpenPose import,
+audio waveform, capture triggers, circle tracker, bitmap/SVG
+overlays. The honest feature-by-feature Kinovea parity matrix
+(59 done, 7 partial, 0 missing, 2 out of scope) is in
+[docs/PARITY.md](docs/PARITY.md).
 
 ## FFmpeg requirement (desktop)
 

@@ -143,6 +143,20 @@ export interface OverlayScene {
   customTools?: OverlayCustomTool[];
   /** Custom tool being placed: clicked points + next point name. */
   customDraft?: { points: Point[]; nextName: string; color: string } | null;
+  /** Imported bitmap/SVG overlays resolved at the scene time. */
+  imageOverlays?: {
+    image: CanvasImageSource | null;
+    /** Normalized rect in image coordinates. */
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    opacity: number;
+  }[];
+  /** Cadence/metronome beat overlay (phase 0..1 within the beat). */
+  metronome?: { bpm: number; phase: number; label: string } | null;
+  /** Lens-distortion preview grid (radial k1/k2), drawn distorted. */
+  lensGrid?: { k1: number; k2: number } | null;
 }
 
 /**
@@ -504,8 +518,85 @@ export function drawOverlayScene(
     ctx.restore();
   };
 
+  // Imported bitmap/SVG overlays sit under the drawings.
+  for (const overlay of scene.imageOverlays ?? []) {
+    if (!overlay.image) continue;
+    const topLeft = px({ x: overlay.x, y: overlay.y });
+    const bottomRight = px({
+      x: overlay.x + overlay.width,
+      y: overlay.y + overlay.height,
+    });
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, overlay.opacity));
+    try {
+      ctx.drawImage(
+        overlay.image,
+        topLeft.x,
+        topLeft.y,
+        bottomRight.x - topLeft.x,
+        bottomRight.y - topLeft.y,
+      );
+    } catch {
+      // Broken image element: skip, never kill the scene.
+    }
+    ctx.restore();
+  }
+
+  // Lens-distortion preview: an ideal grid warped by the radial
+  // model, so straightening a known straight line is visual.
+  if (scene.lensGrid && (scene.lensGrid.k1 !== 0 || scene.lensGrid.k2 !== 0)) {
+    const { k1, k2 } = scene.lensGrid;
+    const warp = (p: Point): Point => {
+      const dx = p.x - 0.5;
+      const dy = p.y - 0.5;
+      const r2 = dx * dx + dy * dy;
+      const factor = 1 + k1 * r2 + k2 * r2 * r2;
+      return { x: 0.5 + dx * factor, y: 0.5 + dy * factor };
+    };
+    ctx.save();
+    ctx.strokeStyle = 'rgba(64,196,255,0.55)';
+    ctx.lineWidth = scale;
+    for (let i = 0; i <= 8; i++) {
+      for (const vertical of [true, false]) {
+        ctx.beginPath();
+        for (let s = 0; s <= 32; s++) {
+          const u = i / 8;
+          const v = s / 32;
+          const p = px(warp(vertical ? { x: u, y: v } : { x: v, y: u }));
+          if (s === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   for (const annotation of annotations) {
     drawAnnotation(annotation, annotation.id === selectedId);
+  }
+
+  // Metronome beat overlay: pulsing dot + phase bar, top-left.
+  if (scene.metronome) {
+    const { phase, label } = scene.metronome;
+    const pulse = Math.max(0, 1 - phase * 3);
+    const cx = 34 * scale;
+    const cy = 34 * scale;
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.65 * pulse;
+    ctx.fillStyle = '#e3b341';
+    ctx.beginPath();
+    ctx.arc(cx, cy, (8 + 7 * pulse) * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(16 * scale, 54 * scale, 120 * scale, 6 * scale);
+    ctx.fillStyle = '#e3b341';
+    ctx.fillRect(16 * scale, 54 * scale, 120 * scale * phase, 6 * scale);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `600 ${13 * scale}px system-ui, sans-serif`;
+    ctx.fillText(label, 58 * scale, 39 * scale);
+    ctx.restore();
   }
   if (draft) {
     drawAnnotation(

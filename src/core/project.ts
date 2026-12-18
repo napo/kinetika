@@ -42,6 +42,11 @@ import {
   type SyncModel,
 } from './sync';
 import {
+  parseImageOverlays,
+  type ImageOverlay,
+  type LensDistortion,
+} from './parityFeatures';
+import {
   applyHomography,
   computeHomography,
   type Correspondence,
@@ -90,6 +95,12 @@ export interface PaneProject {
   lineCalibration: LineCalibration | null;
   /** Deinterlace this video in the FFmpeg engine (phase 7b). */
   deinterlace: boolean;
+  /** Lens distortion correction (parity); absent = none. */
+  lens?: LensDistortion | null;
+  /** Imported bitmap/SVG overlays (parity); absent = none. */
+  imageOverlays?: ImageOverlay[];
+  /** Camera-motion compensation reference (parity). */
+  cameraMotion?: { enabled: boolean; trackId: string | null } | null;
 }
 
 /** Two-video comparison state (phase 5); absent in older project files. */
@@ -130,6 +141,9 @@ export interface ProjectFile {
   keyframes: Keyframe[];
   /** Deinterlace video A in the FFmpeg engine (phase 7b); absent = off. */
   deinterlace: boolean;
+  lens?: LensDistortion | null;
+  imageOverlays?: ImageOverlay[];
+  cameraMotion?: { enabled: boolean; trackId: string | null } | null;
 }
 
 export function emptyPaneProject(
@@ -148,6 +162,9 @@ export function emptyPaneProject(
     calibrationMode: 'none',
     lineCalibration: null,
     deinterlace: false,
+    lens: null,
+    imageOverlays: [],
+    cameraMotion: null,
   };
 }
 
@@ -168,6 +185,9 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     compare: null,
     keyframes: [],
     deinterlace: false,
+    lens: null,
+    imageOverlays: [],
+    cameraMotion: null,
   };
 }
 
@@ -230,6 +250,22 @@ function parseAnnotation(value: unknown): Annotation | null {
       ? { stopwatchEnd: optionalNumber(value.stopwatchEnd) ?? null }
       : {}),
     ...(counterValue !== undefined ? { counterValue } : {}),
+    ...(optionalNumber(value.fadeInSec) !== undefined
+      ? { fadeInSec: Math.max(0, optionalNumber(value.fadeInSec) as number) }
+      : {}),
+    ...(optionalNumber(value.fadeOutSec) !== undefined
+      ? { fadeOutSec: Math.max(0, optionalNumber(value.fadeOutSec) as number) }
+      : {}),
+    ...(optionalNumber(value.stopwatchFactor) !== undefined &&
+    (optionalNumber(value.stopwatchFactor) as number) > 0
+      ? { stopwatchFactor: optionalNumber(value.stopwatchFactor) }
+      : {}),
+    ...(optionalNumber(value.gridCols) !== undefined
+      ? { gridCols: Math.max(1, Math.round(optionalNumber(value.gridCols) as number)) }
+      : {}),
+    ...(optionalNumber(value.gridRows) !== undefined
+      ? { gridRows: Math.max(1, Math.round(optionalNumber(value.gridRows) as number)) }
+      : {}),
   };
 }
 
@@ -421,6 +457,30 @@ function parsePlane(value: unknown): PlaneSettings {
   };
 }
 
+function parseLens(value: unknown): LensDistortion | null {
+  if (!isRecord(value)) return null;
+  const k1 = optionalNumber(value.k1);
+  const k2 = optionalNumber(value.k2);
+  if (k1 === undefined && k2 === undefined) return null;
+  return {
+    k1: Math.min(1, Math.max(-1, k1 ?? 0)),
+    k2: Math.min(1, Math.max(-1, k2 ?? 0)),
+    cx: Math.min(1, Math.max(0, optionalNumber(value.cx) ?? 0.5)),
+    cy: Math.min(1, Math.max(0, optionalNumber(value.cy) ?? 0.5)),
+    enabled: value.enabled === true,
+  };
+}
+
+function parseCameraMotion(
+  value: unknown,
+): { enabled: boolean; trackId: string | null } | null {
+  if (!isRecord(value)) return null;
+  return {
+    enabled: value.enabled === true,
+    trackId: typeof value.trackId === 'string' ? value.trackId : null,
+  };
+}
+
 function parsePane(value: unknown): PaneProject | null {
   if (!isRecord(value)) return null;
   const video = isRecord(value.video) ? value.video : {};
@@ -451,6 +511,9 @@ function parsePane(value: unknown): PaneProject | null {
     calibrationMode: parseCalibrationMode(value.calibrationMode, paneCalibration),
     lineCalibration: parseLineCalibration(value.lineCalibration),
     deinterlace: value.deinterlace === true,
+    lens: parseLens(value.lens),
+    imageOverlays: parseImageOverlays(value.imageOverlays),
+    cameraMotion: parseCameraMotion(value.cameraMotion),
   };
 }
 
@@ -509,6 +572,9 @@ export function parseProject(json: string): ProjectFile | null {
     lineCalibration: parseLineCalibration(data.lineCalibration),
     compare: parseCompare(data.compare),
     deinterlace: data.deinterlace === true,
+    lens: parseLens(data.lens),
+    imageOverlays: parseImageOverlays(data.imageOverlays),
+    cameraMotion: parseCameraMotion(data.cameraMotion),
     keyframes: boundKeyframes(
       sortKeyframes(
         Array.isArray(data.keyframes)

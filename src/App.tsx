@@ -248,6 +248,7 @@ import {
 import {
   classifyPlanePoint,
   emptyTrack,
+  interpolateAt,
   nudgeLastSample,
   removeLastSample,
   trackKinematics,
@@ -324,12 +325,41 @@ import { buildXlsx } from './core/xlsx';
 import { buildZip } from './core/zip';
 import {
   canvasToBytes,
+  compositeSideBySide,
   downloadBytes,
   loadImage,
   renderAnnotatedFrame,
   renderContactSheet,
+  undistortCanvas,
   type ImageFormat,
 } from './platform/exportImage';
+import {
+  DEFAULT_LENS_DISTORTION,
+  DEFAULT_SHORTCUTS,
+  beatPhase,
+  bpmFromHz,
+  compositeSize,
+  detectCircle,
+  encodeGif,
+  findOnsets,
+  isBeatOnset,
+  OPENPOSE_SEGMENTS,
+  parseOpenPose,
+  parseShortcuts,
+  parseTrc,
+  parseWorkspaces,
+  remapShortcut,
+  removeWorkspace,
+  undistortPoint,
+  upsertWorkspace,
+  waveformPeaks,
+  type ImageOverlay,
+  type LensDistortion,
+  type NamedWorkspace,
+  type ShortcutAction,
+  type ShortcutMap,
+} from './core/parityFeatures';
+import { captureFrameGray } from './platform/frameCapture';
 import type { OverlayCustomTool, OverlayScene } from './ui/overlayDraw';
 import {
   CustomToolEditor,
@@ -431,6 +461,9 @@ interface PaneBundle {
   selectedAngleId: string | null;
   selectedSegmentId: string | null;
   selectedCustomToolId: string | null;
+  lens: LensDistortion | null;
+  imageOverlays: ImageOverlay[];
+  cameraMotion: { enabled: boolean; trackId: string | null } | null;
 }
 
 const EMPTY_BUNDLE: PaneBundle = {
@@ -451,6 +484,9 @@ const EMPTY_BUNDLE: PaneBundle = {
   selectedAngleId: null,
   selectedSegmentId: null,
   selectedCustomToolId: null,
+  lens: null,
+  imageOverlays: [],
+  cameraMotion: null,
 };
 
 interface Snapshot extends PaneBundle {
@@ -659,6 +695,9 @@ export default function App() {
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   // Phase 9b: placed custom tools (pane A; B in paneB), presets, KVA.
   const [customTools, setCustomTools] = useState<PlacedCustomTool[]>([]);
+  const [lensA, setLensA] = useState<LensDistortion | null>(null);
+  const [imageOverlaysA, setImageOverlaysA] = useState<ImageOverlay[]>([]);
+  const [cameraMotionA, setCameraMotionA] = useState<{ enabled: boolean; trackId: string | null } | null>(null);
   const [selectedCustomToolId, setSelectedCustomToolId] = useState<string | null>(null);
   const [presets, setPresets] = useState<StylePreset[]>(() =>
     loadLocalList(PRESETS_KEY, parsePresets),
@@ -745,6 +784,25 @@ export default function App() {
   const [videoPauseKeyframes, setVideoPauseKeyframes] = useState(true);
   const [videoMaxHeight, setVideoMaxHeight] = useState<string>('1080');
   const [videoAudio, setVideoAudio] = useState(true);
+  // Parity completion state.
+  const [metronome, setMetronome] = useState({ enabled: false, bpm: 120, sound: false });
+  const [aspectOverride, setAspectOverride] = useState<string>('native');
+  const [workspaces, setWorkspaces] = useState<NamedWorkspace[]>(() => {
+    try {
+      const raw = storageGet('kinetika-workspaces-v1');
+      return raw ? parseWorkspaces(JSON.parse(raw)) : [];
+    } catch { return []; }
+  });
+  const [workspaceName, setWorkspaceName] = useState('');
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => {
+    try {
+      const raw = storageGet('kinetika-shortcuts-v1');
+      return raw ? parseShortcuts(JSON.parse(raw)) : { ...DEFAULT_SHORTCUTS };
+    } catch { return { ...DEFAULT_SHORTCUTS }; }
+  });
+  const [waveform, setWaveform] = useState<{ peaks: number[]; onsets: number[]; name: string } | null>(null);
+  const overlayImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [, setOverlayTick] = useState(0);
   const [viewA, setViewA] = useState<ViewState>(DEFAULT_VIEW);
   const [viewB, setViewB] = useState<ViewState>(DEFAULT_VIEW);
   const viewRef = useRef<Record<PaneId, ViewState>>({ A: DEFAULT_VIEW, B: DEFAULT_VIEW });
@@ -866,7 +924,8 @@ export default function App() {
     annotations, tracks, angles, segments, customTools, calibration,
     calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation,
     selectedId, selectedTrackId, selectedAngleId, selectedSegmentId,
-    selectedCustomToolId,
+    selectedCustomToolId, lens: lensA, imageOverlays: imageOverlaysA,
+    cameraMotion: cameraMotionA,
   };
   const duration = Number.isFinite(meta.duration) ? meta.duration : 0;
   const range = loopRange(loop);
@@ -886,12 +945,13 @@ export default function App() {
     annotations, tracks, angles, segments, customTools, calibration,
     calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation,
     selectedId, selectedTrackId, selectedAngleId, selectedSegmentId,
-    selectedCustomToolId,
+    selectedCustomToolId, lens: lensA, imageOverlays: imageOverlaysA,
+    cameraMotion: cameraMotionA,
   };
   const bundleOf = useCallback(
     (pane: PaneId): PaneBundle => (pane === 'A' ? bundleA : paneB),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [annotations, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, selectedId, selectedTrackId, selectedAngleId, selectedSegmentId, selectedCustomToolId, paneB],
+    [annotations, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, selectedId, selectedTrackId, selectedAngleId, selectedSegmentId, selectedCustomToolId, lensA, imageOverlaysA, cameraMotionA, paneB],
   );
   const updateBundle = useCallback(
     (pane: PaneId, update: (bundle: PaneBundle) => PaneBundle) => {
@@ -917,10 +977,81 @@ export default function App() {
       setSelectedAngleId(next.selectedAngleId ?? null);
       setSelectedSegmentId(next.selectedSegmentId ?? null);
       setSelectedCustomToolId(next.selectedCustomToolId ?? null);
+      setLensA(next.lens ?? null);
+      setImageOverlaysA(next.imageOverlays ?? []);
+      setCameraMotionA(next.cameraMotion ?? null);
     },
     [],
   );
   const activeBundle = activePane === 'A' ? bundleA : paneB;
+
+  /**
+   * Camera-motion compensation offset at a time: displacement of the
+   * chosen background reference track from its first sample. Overlay
+   * annotations/trajectories shift by the negative offset so they
+   * stay glued to the scene; video pixels are not warped.
+   */
+  const motionOffsetFor = useCallback(
+    (bundle: PaneBundle, atTime: number): Point => {
+      const motion = bundle.cameraMotion;
+      if (!motion?.enabled || !motion.trackId) return { x: 0, y: 0 };
+      const track = bundle.tracks.find((item) => item.id === motion.trackId);
+      if (!track || track.samples.length === 0) return { x: 0, y: 0 };
+      const first = track.samples[0] as { point: Point };
+      const current = interpolateAt(track.samples, atTime) ?? first.point;
+      return { x: current.x - first.point.x, y: current.y - first.point.y };
+    },
+    [],
+  );
+  const shiftPoint = (point: Point, offset: Point): Point => ({
+    x: point.x - offset.x,
+    y: point.y - offset.y,
+  });
+  /** Image overlays resolved to drawable images for a scene. */
+  const resolvedOverlaysFor = useCallback(
+    (bundle: PaneBundle, atTime: number, frameWidth = 1280) =>
+      (bundle.imageOverlays ?? [])
+        .filter(
+          (overlay) =>
+            atTime >= overlay.time &&
+            (!Number.isFinite(overlay.endTime) || atTime <= overlay.endTime),
+        )
+        .map((overlay) => {
+          let image = overlayImageCacheRef.current.get(overlay.id) ?? null;
+          if (!image) {
+            const element = new Image();
+            element.onload = () => setOverlayTick((tick) => tick + 1);
+            element.src = overlay.dataUrl;
+            overlayImageCacheRef.current.set(overlay.id, element);
+            image = element;
+          }
+          const width = (overlay.width * overlay.scale) / Math.max(2, frameWidth);
+          const aspect =
+            overlay.width > 0 && overlay.height > 0
+              ? overlay.height / overlay.width
+              : 1;
+          return {
+            image: image.complete && image.naturalWidth > 0 ? image : null,
+            x: overlay.x,
+            y: overlay.y,
+            width,
+            height: width * aspect,
+            opacity: overlay.opacity,
+          };
+        }),
+    [],
+  );
+  const metronomeScene = useCallback(
+    (atTime: number) =>
+      metronome.enabled
+        ? {
+            bpm: metronome.bpm,
+            phase: beatPhase(atTime, metronome.bpm, range?.start ?? 0),
+            label: `${metronome.bpm} BPM`,
+          }
+        : null,
+    [metronome, range],
+  );
   const measureSections =
     measureSectionChoice ??
     defaultMeasureSections({
@@ -944,8 +1075,14 @@ export default function App() {
     }
   };
   const durationB = Number.isFinite(metaB.duration) ? metaB.duration : 0;
-  const aspectA = meta.width > 0 && meta.height > 0 ? meta.width / meta.height : 16 / 9;
-  const aspectB = metaB.width > 0 && metaB.height > 0 ? metaB.width / metaB.height : 16 / 9;
+  const aspectOverrideRatio =
+    aspectOverride === '4:3' ? 4 / 3
+    : aspectOverride === '16:9' ? 16 / 9
+    : aspectOverride === '1:1' ? 1
+    : aspectOverride === '9:16' ? 9 / 16
+    : null;
+  const aspectA = aspectOverrideRatio ?? (meta.width > 0 && meta.height > 0 ? meta.width / meta.height : 16 / 9);
+  const aspectB = aspectOverrideRatio ?? (metaB.width > 0 && metaB.height > 0 ? metaB.width / metaB.height : 16 / 9);
 
   /** Oriented plane size: width/height roles swap at 90/270. */
   const planeOf = (bundle: PaneBundle) =>
@@ -964,13 +1101,27 @@ export default function App() {
   );
   // Raw plane fits (for quality feedback even in another mode) vs the
   // effective homography that drives measurements in plane mode.
+  // Lens correction: calibration points are undistorted before the
+  // plane fit, so measurements use ideal image coordinates.
+  const undistortedCalibration = (
+    points: CalibrationPoint[],
+    lens: LensDistortion | null,
+  ): CalibrationPoint[] =>
+    lens?.enabled
+      ? points.map((point) => ({ ...point, image: undistortPoint(point.image, lens) }))
+      : points;
   const planeHomographyA = useMemo(
-    () => calibrationHomography(calibration),
-    [calibration],
+    () => calibrationHomography(undistortedCalibration(calibration, lensA)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [calibration, lensA],
   );
   const planeHomographyB = useMemo(
-    () => calibrationHomography(paneB.calibration),
-    [paneB.calibration],
+    () =>
+      calibrationHomography(
+        undistortedCalibration(paneB.calibration, paneB.lens ?? null),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [paneB.calibration, paneB.lens],
   );
   const homographyA = calibrationMode === 'plane' ? planeHomographyA : null;
   const homographyB =
@@ -1081,7 +1232,7 @@ export default function App() {
   const applySnapshot = useCallback(
     (snap: Snapshot) => {
       const { pane, keyframes: snapKeyframes, ...bundle } = snap;
-      updateBundle(pane, () => ({ ...bundle, tracks: bundle.tracks ?? [], angles: bundle.angles ?? [], segments: bundle.segments ?? [], customTools: bundle.customTools ?? [], selectedCustomToolId: bundle.selectedCustomToolId ?? null, calibrationMode: bundle.calibrationMode ?? 'none', lineCalibration: bundle.lineCalibration ?? null, selectedSegmentId: bundle.selectedSegmentId ?? null }));
+      updateBundle(pane, () => ({ ...bundle, tracks: bundle.tracks ?? [], angles: bundle.angles ?? [], segments: bundle.segments ?? [], customTools: bundle.customTools ?? [], selectedCustomToolId: bundle.selectedCustomToolId ?? null, calibrationMode: bundle.calibrationMode ?? 'none', lineCalibration: bundle.lineCalibration ?? null, selectedSegmentId: bundle.selectedSegmentId ?? null, lens: bundle.lens ?? null, imageOverlays: bundle.imageOverlays ?? [], cameraMotion: bundle.cameraMotion ?? null }));
       if (pane === 'A' && snapKeyframes) setKeyframes(snapKeyframes);
       setDraftPoints([]);
       setCustomDraftPoints([]);
@@ -1957,6 +2108,9 @@ export default function App() {
       setAngles(project.angles);
       setSegments(project.segments);
       setCustomTools(project.customTools ?? []);
+      setLensA(project.lens ?? null);
+      setImageOverlaysA(project.imageOverlays ?? []);
+      setCameraMotionA(project.cameraMotion ?? null);
       setSelectedCustomToolId(null);
       setSelectedAngleId(project.angles[0]?.id ?? null);
       setSelectedSegmentId(project.segments[0]?.id ?? null);
@@ -1994,6 +2148,9 @@ export default function App() {
             selectedAngleId: second.angles[0]?.id ?? null,
             selectedSegmentId: second.segments[0]?.id ?? null,
             selectedCustomToolId: null,
+            lens: second.lens ?? null,
+            imageOverlays: second.imageOverlays ?? [],
+            cameraMotion: second.cameraMotion ?? null,
           });
           if (second.video.path && isTauri()) {
             void sourceFromPath(second.video.path, second.video.name)
@@ -2032,6 +2189,9 @@ export default function App() {
     project.angles = angles;
     project.segments = segments;
     project.customTools = customTools;
+    project.lens = lensA;
+    project.imageOverlays = imageOverlaysA;
+    project.cameraMotion = cameraMotionA;
     project.calibration = calibration;
     project.calibrationMode = calibrationMode;
     project.lineCalibration = lineCalibration;
@@ -2059,11 +2219,14 @@ export default function App() {
           segments: paneB.segments,
           customTools: paneB.customTools ?? [],
           deinterlace: deinterlaceB,
+          lens: paneB.lens ?? null,
+          imageOverlays: paneB.imageOverlays ?? [],
+          cameraMotion: paneB.cameraMotion ?? null,
         },
       };
     }
     return project;
-  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, sourceB, paneB, layout, sync, overlayOpacity, blend]);
+  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, sourceB, paneB, layout, sync, overlayOpacity, blend, lensA, imageOverlaysA, cameraMotionA]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
@@ -3300,6 +3463,9 @@ export default function App() {
               selectedAngleId: null,
               selectedSegmentId: null,
               selectedCustomToolId: null,
+              lens: null,
+              imageOverlays: [],
+              cameraMotion: null,
             }
           : bundle;
         return {
@@ -3963,11 +4129,16 @@ export default function App() {
           ? `${measurement.value.toFixed(digits)} x ${measurement.secondaryValue.toFixed(digits)} ${measurement.unit}`
           : `${measurement.value.toFixed(digits)} ${measurement.unit}`;
       };
+      const motionOffset = motionOffsetFor(bundle, atTime);
       return {
         annotations: visibleAnnotations(bundle.annotations, atTime).map((a) => ({
           ...a,
+          points: a.points.map((point) => shiftPoint(point, motionOffset)),
           displayLabel: labelFor(a) || undefined,
         })),
+        imageOverlays: resolvedOverlaysFor(bundle, atTime, paneMeta.width || 1280),
+        metronome: metronomeScene(atTime),
+        lensGrid: bundle.lens?.enabled ? { k1: bundle.lens.k1, k2: bundle.lens.k2 } : null,
         draft: null,
         selectedId: null,
         calibration: [],
@@ -3980,7 +4151,13 @@ export default function App() {
         preset: planePreset(bundle.presetId),
         planeToImage: paneHomography ? invertHomography(paneHomography) : null,
         cursor: null,
-        tracks: bundle.tracks,
+        tracks: bundle.tracks.map((track) => ({
+          ...track,
+          samples: track.samples.map((sample) => ({
+            ...sample,
+            point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
+          })),
+        })),
         trackedAngles: overlayAnglesFor(pane, atTime),
         segments: overlaySegmentsFor(pane, atTime),
         customTools: overlayCustomToolsFor(pane, atTime),
@@ -3995,7 +4172,7 @@ export default function App() {
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [bundleOf, meta, metaB, homographyA, homographyB, lineScaleA, lineScaleB, showGrid, showMarkings, markingOpacity, trailSeconds, speedColor, smoothingWindow, overlayAnglesFor, overlaySegmentsFor, overlayComFor, overlayCustomToolsFor],
+    [bundleOf, meta, metaB, homographyA, homographyB, lineScaleA, lineScaleB, showGrid, showMarkings, markingOpacity, trailSeconds, speedColor, smoothingWindow, overlayAnglesFor, overlaySegmentsFor, overlayComFor, overlayCustomToolsFor, motionOffsetFor, resolvedOverlaysFor, metronomeScene],
   );
 
   /**
@@ -4035,10 +4212,13 @@ export default function App() {
               );
               if (image) {
                 lastCaptureErrorRef.current = '';
-                return renderAnnotatedFrame(
+                const rendered = renderAnnotatedFrame(
                   image, image.naturalWidth, image.naturalHeight, scene,
                   3840, options,
                 );
+                return rendered
+                  ? undistortCanvas(rendered, bundleOf(pane).lens)
+                  : null;
               }
               lastCaptureErrorRef.current = 'still image decode failed';
             } else {
@@ -4085,14 +4265,15 @@ export default function App() {
         await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
       }
       try {
-        return renderAnnotatedFrame(
+        const rendered = renderAnnotatedFrame(
           video, video.videoWidth, video.videoHeight, scene, 3840, options,
         );
+        return rendered ? undistortCanvas(rendered, bundleOf(pane).lens) : null;
       } catch {
         return null; // tainted canvas / no frame
       }
     },
-    [exportScene],
+    [exportScene, bundleOf],
   );
 
   /**
@@ -4633,6 +4814,500 @@ export default function App() {
     if (!ok) setError(t('export.failedWhat', { what: 'video', cause: lastCaptureErrorRef.current || 'no frame captured' }));
   }, [activePane, source, sourceB, videoPlan, exportProgress, runExport, captureExportFrame, videoAudio, probe, probeB, engineNotice, t]);
 
+  // --- Parity completion ---------------------------------------------------
+  const parityInputRefs = {
+    trc: useRef<HTMLInputElement>(null),
+    openPose: useRef<HTMLInputElement>(null),
+    image: useRef<HTMLInputElement>(null),
+  };
+
+  /** Side-by-side composite export: both panes, synchronized (B via sync). */
+  const exportComposite = useCallback(async () => {
+    if (!source || !sourceB || exportProgress) return;
+    const size = compositeSize(
+      { width: meta.width || 1280, height: meta.height || 720 },
+      { width: metaB.width || 1280, height: metaB.height || 720 },
+      Number(videoMaxHeight),
+    );
+    const desktop = Boolean(source.path) && isTauri();
+    let destination: string | null = null;
+    if (desktop) {
+      destination = await askExportDestination(
+        exportFilename(source.name, 'composite', 'mp4', new Date()),
+      ).catch(() => null);
+      if (!destination) {
+        setNotice(t('export.cancelled'));
+        return;
+      }
+    } else {
+      if (!webVideoMimeType()) {
+        setError(t('export.videoUnsupported'));
+        return;
+      }
+      destination = exportFilename(source.name, 'composite', 'webm', new Date());
+    }
+    setExportDestination(destination);
+    const webDestination = desktop
+      ? null
+      : await askWebExportDestination(destination as string);
+    if (!desktop && !webDestination) {
+      setNotice(t('export.cancelled'));
+      return;
+    }
+    const start = range?.start ?? 0;
+    const end = range?.end ?? duration;
+    const plan = planVideoExport({
+      mode: 'range',
+      start,
+      end,
+      speed: Number(videoSpeed),
+      pauseOnKeyframes: false,
+      keyframes: [],
+      sourceFps: fps,
+    });
+    if (plan.totalFrames === 0 || plan.tooLong) return;
+    const compositeFrame = async (index: number) => {
+      const ref = exportFrameAt(plan, index);
+      if (!ref) return null;
+      const timeBForFrame = clampedTimeBForA(sync, ref.sourceTime, durationB);
+      const left = await captureExportFrame('A', ref.sourceTime, {
+        targetWidth: size.left.width,
+        targetHeight: size.left.height,
+      });
+      if (!left) return null;
+      const right = await captureExportFrame('B', timeBForFrame, {
+        targetWidth: size.right.width,
+        targetHeight: size.right.height,
+      });
+      if (!right) return null;
+      return compositeSideBySide(left, right, size.width, size.height);
+    };
+    const ok = await runExport(plan.totalFrames, async (report) => {
+      if (desktop && destination) {
+        try {
+          const begun = await exportVideoBegin(destination, plan.outputFps, plan.outputDuration, null);
+          if (!begun) {
+            setError(t('export.engineFailed', { stage: 'start' }));
+            return true;
+          }
+          for (let index = 0; index < plan.totalFrames; index++) {
+            if (exportCancelRef.current) {
+              await exportVideoCancel().catch(() => undefined);
+              setNotice(t('export.cancelled'));
+              return true;
+            }
+            const canvas = await compositeFrame(index);
+            const bytes = canvas ? await canvasToBytes(canvas, 'jpeg', 0.88) : null;
+            if (!bytes) {
+              await exportVideoCancel().catch(() => undefined);
+              setError(t('export.captureFailedAt', {
+                frame: index + 1,
+                total: plan.totalFrames,
+                time: formatTimecode(exportFrameAt(plan, index)?.sourceTime ?? 0),
+                cause: lastCaptureErrorRef.current || 'unknown',
+              }));
+              return true;
+            }
+            await exportVideoWriteFrame(bytesToBase64(bytes));
+            report(index + 1);
+          }
+          const result = await exportVideoFinish();
+          if (!result) {
+            setError(t('export.engineFailed', { stage: 'finish' }));
+            return true;
+          }
+          setNotice(t('export.videoDone', { name: result.outputPath }));
+          return true;
+        } catch (e) {
+          await exportVideoCancel().catch(() => undefined);
+          engineNotice(e);
+          return true;
+        }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = size.width;
+      canvas.height = size.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+      const recorded = await recordWebVideo({
+        canvas,
+        fps: plan.outputFps,
+        totalFrames: plan.totalFrames,
+        isCancelled: () => exportCancelRef.current,
+        onProgress: report,
+        renderFrame: async (index) => {
+          const frame = await compositeFrame(index);
+          if (!frame) return false;
+          ctx.drawImage(frame, 0, 0, size.width, size.height);
+          return true;
+        },
+      });
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      if (!recorded.blob) {
+        setError(t('export.captureFailedAt', {
+          frame: (recorded.failedFrame ?? 0) + 1,
+          total: plan.totalFrames,
+          time: formatTimecode(exportFrameAt(plan, recorded.failedFrame ?? 0)?.sourceTime ?? 0),
+          cause: lastCaptureErrorRef.current || recorded.cause,
+        }));
+        return true;
+      }
+      let name = destination as string;
+      if (recorded.mimeType.startsWith('video/mp4')) name = name.replace(/\.webm$/i, '.mp4');
+      if (webDestination?.kind === 'handle') await webDestination.write(recorded.blob);
+      else downloadBytes(name, new Uint8Array(await recorded.blob.arrayBuffer()), 'video/webm');
+      setNotice(t('export.videoDone', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failedWhat', { what: 'composite', cause: lastCaptureErrorRef.current || 'no frame captured' }));
+  }, [source, sourceB, exportProgress, meta, metaB, videoMaxHeight, range, duration, durationB, videoSpeed, fps, sync, runExport, captureExportFrame, engineNotice, t]);
+
+  /** Animated GIF of the A-B loop (bounded frames/width, destination first). */
+  const exportGif = useCallback(async () => {
+    const pane = activePane;
+    const paneSource = pane === 'A' ? source : sourceB;
+    if (!paneSource || exportProgress) return;
+    const paneDuration = pane === 'A' ? duration : durationB;
+    const start = pane === 'A' && range ? range.start : 0;
+    const end = pane === 'A' && range ? range.end : Math.min(paneDuration, start + 5);
+    const gifFps = 10;
+    const maxFrames = 100;
+    const width = 480;
+    const paneMeta = pane === 'A' ? meta : metaB;
+    const height = Math.max(2, Math.round((width * (paneMeta.height || 720)) / (paneMeta.width || 1280)));
+    const count = Math.min(maxFrames, Math.max(2, Math.floor((end - start) * gifFps)));
+    const name = exportFilename(paneSource.name, 'loop', 'gif', new Date());
+    setExportDestination(name);
+    const webDestination = await askWebExportDestination(name);
+    if (!webDestination) {
+      setNotice(t('export.cancelled'));
+      return;
+    }
+    const ok = await runExport(count, async (report) => {
+      const frames: { width: number; height: number; pixels: Uint8ClampedArray }[] = [];
+      for (let index = 0; index < count; index++) {
+        if (exportCancelRef.current) {
+          setNotice(t('export.cancelled'));
+          return true;
+        }
+        const atTime = start + ((end - start) * index) / count;
+        const canvas = await captureExportFrame(pane, atTime, { targetWidth: width, targetHeight: height });
+        const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+        if (!canvas || !ctx) {
+          setError(t('export.captureFailedAt', {
+            frame: index + 1,
+            total: count,
+            time: formatTimecode(atTime),
+            cause: lastCaptureErrorRef.current || 'unknown',
+          }));
+          return true;
+        }
+        frames.push({ width, height, pixels: ctx.getImageData(0, 0, width, height).data });
+        report(index + 1);
+      }
+      const bytes = encodeGif(frames, Math.round(100 / gifFps));
+      if (webDestination.kind === 'handle') {
+        await webDestination.write(new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' }));
+      } else {
+        downloadBytes(name, bytes, 'image/gif');
+      }
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failedWhat', { what: 'GIF', cause: lastCaptureErrorRef.current || 'no frame captured' }));
+  }, [activePane, source, sourceB, exportProgress, duration, durationB, range, meta, metaB, runExport, captureExportFrame, t]);
+
+  /** Shared tail of TRC/OpenPose import: normalized tracks into the bundle. */
+  const addImportedTracks = useCallback(
+    (
+      imported: { name: string; samples: { time: number; x: number; y: number; confidence?: number }[] }[],
+      normalize: (x: number, y: number) => Point,
+      fileName: string,
+    ) => {
+      const usable = imported.filter((track) => track.samples.length > 0);
+      if (usable.length === 0) {
+        setNotice(t('parity.importFailed', { name: fileName }));
+        return;
+      }
+      pushHistory(activePane);
+      const base = activeBundle.tracks.length;
+      const tracks = usable.map((track, index) => ({
+        ...emptyTrack(track.name, activePalette[(base + index) % activePalette.length] as string),
+        samples: track.samples.map((sample) => ({
+          time: sample.time,
+          point: normalize(sample.x, sample.y),
+          source: 'auto' as const,
+          confidence: sample.confidence ?? 1,
+        })),
+      }));
+      updateBundle(activePane, (bundle) => ({
+        ...bundle,
+        tracks: [...bundle.tracks, ...tracks],
+        selectedTrackId: tracks[0]?.id ?? bundle.selectedTrackId,
+      }));
+      setNotice(t('parity.importDone', { count: tracks.length, name: fileName }));
+    },
+    [activePane, activeBundle.tracks.length, activePalette, pushHistory, updateBundle, t],
+  );
+
+  const importTrc = useCallback(
+    async (file: File) => {
+      const data = parseTrc(await file.text());
+      const paneMeta = activePane === 'A' ? meta : metaB;
+      // TRC coordinates are raw file units: normalize by video size when
+      // they look like pixels, else by the data extent (declared in UI).
+      let maxX = 0;
+      let maxY = 0;
+      for (const track of data.tracks) {
+        for (const sample of track.samples) {
+          maxX = Math.max(maxX, Math.abs(sample.x));
+          maxY = Math.max(maxY, Math.abs(sample.y));
+        }
+      }
+      const scaleX = maxX > 1.5 ? (paneMeta.width > 0 && maxX <= paneMeta.width * 1.5 ? paneMeta.width : maxX) : 1;
+      const scaleY = maxY > 1.5 ? (paneMeta.height > 0 && maxY <= paneMeta.height * 1.5 ? paneMeta.height : maxY) : 1;
+      addImportedTracks(data.tracks, (x, y) => ({ x: x / scaleX, y: y / scaleY }), file.name);
+    },
+    [activePane, meta, metaB, addImportedTracks],
+  );
+
+  const importOpenPose = useCallback(
+    async (file: File) => {
+      const paneFps = activePane === 'A' ? fps : fpsB;
+      const data = parseOpenPose(await file.text(), paneFps);
+      const paneMeta = activePane === 'A' ? meta : metaB;
+      const width = data.width || paneMeta.width || 1280;
+      const height = data.height || paneMeta.height || 720;
+      const before = activeBundle.tracks.length;
+      addImportedTracks(
+        data.tracks,
+        (x, y) => ({ x: x / width, y: y / height }),
+        file.name,
+      );
+      // Skeleton segments between imported keypoint tracks, when present.
+      if (data.tracks.length > 0) {
+        window.setTimeout(() => {
+          updateBundle(activePane, (bundle) => {
+            const importedTracks = bundle.tracks.slice(before);
+            const byName = new Map(importedTracks.map((track) => [track.name, track.id]));
+            const names = data.tracks.map((track) => track.name);
+            const segments = OPENPOSE_SEGMENTS.flatMap(([a, b]) => {
+              const fromId = byName.get(names[a] as string);
+              const toId = byName.get(names[b] as string);
+              return fromId && toId
+                ? [{ ...emptyTrackedSegment(`${names[a]}-${names[b]}`, '#40c4ff', fromId, toId) }]
+                : [];
+            });
+            return segments.length > 0
+              ? { ...bundle, segments: [...bundle.segments, ...segments] }
+              : bundle;
+          });
+        }, 0);
+      }
+    },
+    [activePane, fps, fpsB, meta, metaB, activeBundle.tracks.length, addImportedTracks, updateBundle],
+  );
+
+  const importImageOverlay = useCallback(
+    async (file: File) => {
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (!dataUrl) {
+        setNotice(t('parity.importFailed', { name: file.name }));
+        return;
+      }
+      const image = await loadImage(dataUrl);
+      const paneMeta = activePane === 'A' ? meta : metaB;
+      const naturalWidth = image?.naturalWidth || 320;
+      const naturalHeight = image?.naturalHeight || 240;
+      const overlay: ImageOverlay = {
+        id: `overlay-${Date.now().toString(36)}`,
+        name: file.name,
+        dataUrl,
+        width: naturalWidth,
+        height: naturalHeight,
+        x: 0.05,
+        y: 0.05,
+        // Default display width: 30% of the frame.
+        scale: (0.3 * (paneMeta.width || 1280)) / naturalWidth,
+        opacity: 0.85,
+        time: activePane === 'A' ? time : timeB,
+        endTime: Number.POSITIVE_INFINITY,
+      };
+      pushHistory(activePane);
+      updateBundle(activePane, (bundle) => ({
+        ...bundle,
+        imageOverlays: [...(bundle.imageOverlays ?? []), overlay],
+      }));
+      setNotice(t('parity.importDone', { count: 1, name: file.name }));
+    },
+    [activePane, meta, metaB, time, timeB, pushHistory, updateBundle, t],
+  );
+
+  /** Decode the audio track locally into waveform peaks + sync markers. */
+  const analyzeWaveform = useCallback(async () => {
+    const paneSource = activePane === 'A' ? source : sourceB;
+    if (!paneSource) return;
+    try {
+      const buffer = paneSource.url
+        ? await (await fetch(paneSource.url)).arrayBuffer()
+        : null;
+      if (!buffer) throw new Error('no bytes');
+      const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) throw new Error('no AudioContext');
+      const ctx = new AudioCtx();
+      const decoded = await ctx.decodeAudioData(buffer);
+      void ctx.close().catch(() => undefined);
+      const channel = decoded.getChannelData(0);
+      const buckets = 600;
+      const peaks = waveformPeaks(channel, buckets).map((peak) => peak.peak);
+      const maxPeak = Math.max(0.001, ...peaks);
+      const onsetBuckets = findOnsets(peaks, maxPeak * 0.55, { minDistanceBuckets: 8 });
+      const onsets = onsetBuckets.map((bucket) => (bucket / buckets) * decoded.duration);
+      setWaveform({ peaks, onsets, name: paneSource.name });
+      setNotice(t('parity.waveformDone', { count: onsets.length }));
+    } catch {
+      setWaveform(null);
+      setError(t('parity.waveformFailed'));
+    }
+  }, [activePane, source, sourceB, t]);
+
+  /** Circle tracker: radial search around the selected track's last point. */
+  const circleTrack = useCallback(async () => {
+    const track = activeBundle.tracks.find((item) => item.id === activeBundle.selectedTrackId);
+    const paneSource = activePane === 'A' ? source : sourceB;
+    if (!track || track.samples.length === 0 || !paneSource || autoTracking) {
+      setNotice(t('parity.circleFailed'));
+      return;
+    }
+    const paneFps = activePane === 'A' ? fps : fpsB;
+    const paneDuration = activePane === 'A' ? duration : durationB;
+    const paneMeta = activePane === 'A' ? meta : metaB;
+    const video = activePane === 'A' ? videoRef.current : videoRefB.current;
+    pushHistory(activePane);
+    setAutoTracking(true);
+    autoCancelRef.current = false;
+    let seed = { ...(track.samples[track.samples.length - 1] as { point: Point }).point };
+    let atTime = (track.samples[track.samples.length - 1] as { time: number }).time;
+    let radiusPx = Math.max(6, (paneMeta.width || 1280) * 0.02);
+    let added = 0;
+    try {
+      for (let stepIndex = 0; stepIndex < 600; stepIndex++) {
+        if (autoCancelRef.current) break;
+        atTime += 1 / paneFps;
+        if (paneDuration > 0 && atTime > paneDuration) break;
+        const gray = await captureFrameGray(video, paneSource.path ?? null, atTime, perfMode, 854);
+        if (!gray) break;
+        const seedPx = { x: seed.x * gray.width, y: seed.y * gray.height };
+        const found = detectCircle(Uint8ClampedArray.from(gray.data), gray.width, gray.height, seedPx, {
+          min: Math.max(3, radiusPx * (gray.width / (paneMeta.width || gray.width)) * 0.5),
+          max: radiusPx * (gray.width / (paneMeta.width || gray.width)) * 2,
+        });
+        if (!found) break;
+        seed = { x: found.x / gray.width, y: found.y / gray.height };
+        radiusPx = found.radius * ((paneMeta.width || gray.width) / gray.width);
+        added += 1;
+        const sample = { time: atTime, point: seed, source: 'auto' as const, confidence: found.confidence };
+        updateBundle(activePane, (bundle) => ({
+          ...bundle,
+          tracks: bundle.tracks.map((item) =>
+            item.id === track.id ? upsertSample(item, sample) : item,
+          ),
+        }));
+        setTrackDiagnostics({
+          frame: Math.round(atTime * paneFps),
+          similarity: found.confidence,
+          confidence: found.confidence,
+          radius: Math.round(found.radius),
+          searchX: seed.x,
+          searchY: seed.y,
+          status: 'circle',
+        });
+      }
+    } finally {
+      setAutoTracking(false);
+    }
+    setNotice(added > 0 ? t('parity.circleDone', { count: added }) : t('parity.circleFailed'));
+  }, [activeBundle, activePane, source, sourceB, autoTracking, fps, fpsB, duration, durationB, meta, metaB, perfMode, pushHistory, updateBundle, t]);
+
+  const persistWorkspaces = (next: NamedWorkspace[]) => {
+    setWorkspaces(next);
+    try {
+      storageSet('kinetika-workspaces-v1', JSON.stringify(next));
+    } catch {
+      // Storage unavailable: workspaces simply do not persist.
+    }
+  };
+  const saveNamedWorkspace = () => {
+    const name = workspaceName.trim();
+    if (!name) return;
+    const workspace: NamedWorkspace = {
+      id: `ws-${Date.now().toString(36)}`,
+      name,
+      mode,
+      layout,
+      focusMode,
+      measureSections: Object.entries(measureSections)
+        .filter(([, open]) => open)
+        .map(([id]) => id),
+      createdAt: Date.now(),
+    };
+    persistWorkspaces(upsertWorkspace(workspaces, workspace));
+    setWorkspaceName('');
+    setNotice(t('parity.workspaceSaved', { name }));
+  };
+  const loadWorkspaceById = (workspace: NamedWorkspace) => {
+    const modes: Mode[] = ['observe', 'annotate', 'measure', 'compare', 'export', 'capture'];
+    if (modes.includes(workspace.mode as Mode)) switchMode(workspace.mode as Mode);
+    if (workspace.layout === 'side' || workspace.layout === 'stacked' || workspace.layout === 'overlay') {
+      setLayout(workspace.layout);
+    }
+    setFocusMode(workspace.focusMode);
+    if (workspace.measureSections) {
+      const next = { ...measureSections };
+      (Object.keys(next) as MeasureSectionId[]).forEach((id) => {
+        next[id] = workspace.measureSections?.includes(id) ?? next[id];
+      });
+      setMeasureSectionChoice(next);
+    }
+    setLibraryOpen(false);
+    setNotice(t('parity.workspaceLoaded', { name: workspace.name }));
+  };
+
+  // Metronome click while playing (WebAudio oscillator, local only).
+  const metronomePrevRef = useRef(0);
+  useEffect(() => {
+    if (!metronome.enabled || !metronome.sound || !playing) return;
+    if (isBeatOnset(metronomePrevRef.current, time, metronome.bpm, range?.start ?? 0)) {
+      try {
+        const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const oscillator = ctx.createOscillator();
+          const gain = ctx.createGain();
+          oscillator.frequency.value = 1568;
+          gain.gain.setValueAtTime(0.12, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.07);
+          oscillator.connect(gain).connect(ctx.destination);
+          oscillator.start();
+          oscillator.stop(ctx.currentTime + 0.08);
+          oscillator.onended = () => void ctx.close().catch(() => undefined);
+        }
+      } catch {
+        // Audio unavailable: visual beat still shows.
+      }
+    }
+    metronomePrevRef.current = time;
+  }, [time, playing, metronome, range]);
+
+
   const syncHere = useCallback(() => {
     const next = {
       ...sync,
@@ -4707,7 +5382,13 @@ export default function App() {
       ) {
         return;
       }
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
+      const keyMatches = (action: ShortcutAction) => {
+        const bound = shortcuts[action];
+        if (!bound) return false;
+        if (bound === 'Space') return e.code === 'Space';
+        return e.key === bound || e.key.toLowerCase() === bound.toLowerCase();
+      };
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && keyMatches('focus')) {
         e.preventDefault();
         setFocusMode((focus) => !focus);
         return;
@@ -4788,7 +5469,11 @@ export default function App() {
           return;
         }
       }
+      const remappedAction = (Object.keys(shortcuts) as ShortcutAction[]).some(
+        (action) => shortcuts[action] !== DEFAULT_SHORTCUTS[action] && keyMatches(action),
+      );
       if (
+        !remappedAction &&
         !e.ctrlKey && !e.metaKey && !e.altKey && source &&
         TOOL_SHORTCUTS[e.key.toLowerCase()]
       ) {
@@ -4797,24 +5482,24 @@ export default function App() {
         return;
       }
       if (!source) return;
-      if (e.code === 'Space') {
+      if (keyMatches('play')) {
         e.preventDefault();
         togglePlay();
-      } else if (e.key === 'ArrowRight') {
+      } else if (keyMatches('stepForward')) {
         e.preventDefault();
         step(e.shiftKey ? 10 : 1);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (keyMatches('stepBack')) {
         e.preventDefault();
         step(e.shiftKey ? -10 : -1);
-      } else if (e.key.toLowerCase() === 'i') {
+      } else if (keyMatches('loopIn')) {
         setLoop((prev) => ({ ...prev, a: playerRef.current?.getState().time ?? 0 }));
-      } else if (e.key.toLowerCase() === 'o') {
+      } else if (keyMatches('loopOut')) {
         setLoop((prev) => ({ ...prev, b: playerRef.current?.getState().time ?? 0 }));
-      } else if (e.key.toLowerCase() === 'k') {
+      } else if (keyMatches('keyframe')) {
         void addKeyframe();
-      } else if (e.key === '[') {
+      } else if (keyMatches('previousKeyframe')) {
         jumpKeyframe(-1);
-      } else if (e.key === ']') {
+      } else if (keyMatches('nextKeyframe')) {
         jumpKeyframe(1);
       } else if (e.key === 'Escape') {
         setDraftPoints([]);
@@ -4824,7 +5509,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe, selectedCalibration, selectTool]);
+  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe, selectedCalibration, selectTool, shortcuts]);
 
   const onDropPane = (pane: PaneId) => (e: React.DragEvent) => {
     e.preventDefault();
@@ -5506,6 +6191,41 @@ export default function App() {
       run: () => srtInputRef.current?.click(),
     },
     {
+      id: 'composite-export',
+      label: t('command.compositeExport'),
+      disabled: !source || !sourceB,
+      run: () => void exportComposite(),
+    },
+    {
+      id: 'gif-export',
+      label: t('command.gifExport'),
+      disabled: !activeSource,
+      run: () => void exportGif(),
+    },
+    {
+      id: 'waveform',
+      label: t('command.waveform'),
+      disabled: !activeSource,
+      run: () => void analyzeWaveform(),
+    },
+    {
+      id: 'metronome',
+      label: t('command.metronome'),
+      run: () => setMetronome((prev) => ({ ...prev, enabled: !prev.enabled })),
+    },
+    {
+      id: 'import-trc',
+      label: t('parity.importTrc'),
+      disabled: !activeSource,
+      run: () => parityInputRefs.trc.current?.click(),
+    },
+    {
+      id: 'import-openpose',
+      label: t('parity.importOpenPose'),
+      disabled: !activeSource,
+      run: () => parityInputRefs.openPose.current?.click(),
+    },
+    {
       id: 'export-presets',
       label: t('command.exportPresets'),
       disabled: presets.length === 0,
@@ -5765,14 +6485,21 @@ export default function App() {
                 const paneHomography = pane === 'A' ? homographyA : homographyB;
                 const panePlane = pane === 'A' ? planeA : planeB;
                 const tinted = tint && layout === 'overlay' && sourceB;
+                const paneMotionOffset = motionOffsetFor(bundle, paneTime);
                 const overlayAnnotations = paneVisible.map((a) => ({
                   ...a,
+                  points: a.points.map((point) => shiftPoint(point, paneMotionOffset)),
                   ...(tinted ? { color: PANE_TINT[pane] } : {}),
                   displayLabel: measureLabelFor(a, pane) || undefined,
                 }));
-                const overlayTracks = tinted
-                  ? bundle.tracks.map((track) => ({ ...track, color: PANE_TINT[pane] }))
-                  : bundle.tracks;
+                const overlayTracks = bundle.tracks.map((track) => ({
+                  ...track,
+                  ...(tinted ? { color: PANE_TINT[pane] } : {}),
+                  samples: track.samples.map((sample) => ({
+                    ...sample,
+                    point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
+                  })),
+                }));
                 const isOverlayB = layout === 'overlay' && pane === 'B' && sourceB;
                 const basePaneView = pane === 'A' ? viewA : viewB;
                 const paneCalibrating = calibrating && activePane === pane;
@@ -5937,6 +6664,9 @@ export default function App() {
                         speedColor={speedColor}
                         smoothingWindow={smoothingWindow}
                         homography={paneHomography}
+                        imageOverlays={resolvedOverlaysFor(bundle, paneTime, (pane === 'A' ? meta : metaB).width || 1280)}
+                        metronome={metronomeScene(paneTime)}
+                        lensGrid={bundle.lens?.enabled ? { k1: bundle.lens.k1, k2: bundle.lens.k2 } : null}
                       />
                     )}
                     </div>
@@ -6046,6 +6776,124 @@ export default function App() {
                     ? t('observe.deinterlaceHint')
                     : t('observe.deinterlaceWeb')}
                 </p>
+              </section>
+              <section aria-label={t('parity.title')}>
+                <h2>{t('parity.title')}</h2>
+                <div className="parity-grid">
+                  <label className="field">
+                    {t('parity.aspect')}
+                    <select value={aspectOverride} onChange={(e) => setAspectOverride(e.target.value)}>
+                      <option value="native">{t('parity.aspectNative')}</option>
+                      <option value="4:3">4:3</option>
+                      <option value="16:9">16:9</option>
+                      <option value="1:1">1:1</option>
+                      <option value="9:16">9:16</option>
+                    </select>
+                  </label>
+                  <p className="hint-text">{t('parity.aspectHint')}</p>
+                  <h3>{t('parity.waveform')}</h3>
+                  <button type="button" disabled={!activeSource} onClick={() => void analyzeWaveform()}>
+                    {t('parity.waveformLoad')}
+                  </button>
+                  <p className="hint-text">{t('parity.waveformHint')}</p>
+                  <h3>{t('parity.metronome')}</h3>
+                  <label className="field">
+                    <input
+                      type="checkbox"
+                      checked={metronome.enabled}
+                      onChange={(e) => setMetronome((prev) => ({ ...prev, enabled: e.target.checked }))}
+                    />{' '}
+                    {t('parity.metronomeEnable')}
+                  </label>
+                  <label className="field">
+                    {t('parity.metronomeBpm')}
+                    <input
+                      type="number"
+                      min="20"
+                      max="300"
+                      value={metronome.bpm}
+                      onChange={(e) => setMetronome((prev) => ({ ...prev, bpm: Math.max(20, Math.min(300, Number(e.target.value) || 120)) }))}
+                    />
+                  </label>
+                  <label className="field">
+                    <input
+                      type="checkbox"
+                      checked={metronome.sound}
+                      onChange={(e) => setMetronome((prev) => ({ ...prev, sound: e.target.checked }))}
+                    />{' '}
+                    {t('parity.metronomeSound')}
+                  </label>
+                  <p className="hint-text">{t('parity.metronomeHint')}</p>
+                  <h3>{t('parity.workspaces')}</h3>
+                  <label className="field">
+                    {t('parity.workspaceName')}
+                    <input
+                      type="text"
+                      value={workspaceName}
+                      placeholder={t('parity.workspaceName')}
+                      aria-label={t('parity.workspaceName')}
+                      onChange={(e) => setWorkspaceName(e.target.value)}
+                    />
+                  </label>
+                  <button type="button" disabled={!workspaceName.trim()} onClick={saveNamedWorkspace}>
+                    {t('parity.workspaceSave')}
+                  </button>
+                  {workspaces.map((workspace) => (
+                    <div className="workspace-row" key={workspace.id}>
+                      <span>{workspace.name}</span>
+                      <button type="button" onClick={() => loadWorkspaceById(workspace)}>
+                        {t('parity.workspaceLoad')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => persistWorkspaces(removeWorkspace(workspaces, workspace.id))}
+                      >
+                        {t('parity.workspaceDelete')}
+                      </button>
+                    </div>
+                  ))}
+                  <p className="hint-text">{t('parity.workspaceHint')}</p>
+                  <h3>{t('parity.shortcuts')}</h3>
+                  {(['play', 'stepForward', 'stepBack', 'loopIn', 'loopOut', 'keyframe', 'focus'] as ShortcutAction[]).map((action) => (
+                    <div className="shortcut-row" key={action}>
+                      <span>{t(`parity.shortcut.${action}` as TranslationKey)}</span>
+                      <input
+                        type="text"
+                        readOnly
+                        value={shortcuts[action]}
+                        aria-label={t(`parity.shortcut.${action}` as TranslationKey)}
+                        onKeyDown={(e) => {
+                          e.preventDefault();
+                          const result = remapShortcut(shortcuts, action, e.key);
+                          if (result.conflict) {
+                            setNotice(t('parity.shortcutConflict', { key: e.key, action: result.conflict }));
+                            return;
+                          }
+                          setShortcuts(result.map);
+                          try {
+                            storageSet('kinetika-shortcuts-v1', JSON.stringify(result.map));
+                          } catch {
+                            // Best effort persistence.
+                          }
+                        }}
+                      />
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShortcuts({ ...DEFAULT_SHORTCUTS });
+                      try {
+                        storageSet('kinetika-shortcuts-v1', JSON.stringify(DEFAULT_SHORTCUTS));
+                      } catch {
+                        // Best effort persistence.
+                      }
+                    }}
+                  >
+                    {t('parity.shortcutReset')}
+                  </button>
+                  <p className="hint-text">{t('parity.shortcutHint')}</p>
+                </div>
               </section>
               <section aria-label={t('observe.tools')}>
                 <h2>{t('observe.tools')}</h2>
@@ -6382,6 +7230,104 @@ export default function App() {
                 </span>
               </label>
               <p className="hint-text">{t('tools.styleHint')}</p>
+              {selectedAnnotation && (
+                <>
+                  <label className="field">
+                    {t('parity.fadeIn')}
+                    <input
+                      type="number"
+                      min="0"
+                      max="10"
+                      step="0.1"
+                      value={selectedAnnotation.fadeInSec ?? 0}
+                      onChange={(e) => updateAnnotation(selectedAnnotation.id, { fadeInSec: Math.max(0, Number(e.target.value) || 0) })}
+                    />
+                  </label>
+                  <label className="field">
+                    {t('parity.fadeOut')}
+                    <input
+                      type="number"
+                      min="0"
+                      max="10"
+                      step="0.1"
+                      value={selectedAnnotation.fadeOutSec ?? 0}
+                      onChange={(e) => updateAnnotation(selectedAnnotation.id, { fadeOutSec: Math.max(0, Number(e.target.value) || 0) })}
+                    />
+                  </label>
+                  {selectedAnnotation.type === 'stopwatch' && (
+                    <label className="field">
+                      {t('parity.stopwatchFactor')}
+                      <input
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        value={selectedAnnotation.stopwatchFactor ?? 1}
+                        onChange={(e) => updateAnnotation(selectedAnnotation.id, { stopwatchFactor: Math.max(0.01, Number(e.target.value) || 1) })}
+                      />
+                    </label>
+                  )}
+                </>
+              )}
+              {(activeBundle.imageOverlays ?? []).length > 0 && (
+                <div className="tool-options">
+                  <h3>{t('parity.imageOverlays')}</h3>
+                  {(activeBundle.imageOverlays ?? []).map((overlay) => (
+                    <div key={overlay.id} className="parity-grid">
+                      <span>{overlay.name}</span>
+                      <label className="field">
+                        {t('parity.overlayOpacity')}
+                        <input
+                          type="range"
+                          min="0"
+                          max="1"
+                          step="0.05"
+                          value={overlay.opacity}
+                          onChange={(e) =>
+                            updateBundle(activePane, (bundle) => ({
+                              ...bundle,
+                              imageOverlays: (bundle.imageOverlays ?? []).map((item) =>
+                                item.id === overlay.id ? { ...item, opacity: Number(e.target.value) } : item,
+                              ),
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="field">
+                        {t('parity.overlayScale')}
+                        <input
+                          type="range"
+                          min="0.05"
+                          max="3"
+                          step="0.05"
+                          value={Math.min(3, overlay.scale * (overlay.width / Math.max(2, (activePane === 'A' ? meta : metaB).width || 1280)) / 0.3)}
+                          onChange={(e) =>
+                            updateBundle(activePane, (bundle) => ({
+                              ...bundle,
+                              imageOverlays: (bundle.imageOverlays ?? []).map((item) =>
+                                item.id === overlay.id
+                                  ? { ...item, scale: (Number(e.target.value) * 0.3 * ((activePane === 'A' ? meta : metaB).width || 1280)) / item.width }
+                                  : item,
+                              ),
+                            }))
+                          }
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateBundle(activePane, (bundle) => ({
+                            ...bundle,
+                            imageOverlays: (bundle.imageOverlays ?? []).filter((item) => item.id !== overlay.id),
+                          }))
+                        }
+                      >
+                        {t('parity.overlayRemove')}
+                      </button>
+                    </div>
+                  ))}
+                  <p className="hint-text">{t('parity.overlayHint')}</p>
+                </div>
+              )}
               {tool === 'polygon' && draftPoints.length >= 3 && (
                 <button type="button" onClick={closePolygon}>
                   {t('tools.closePolygon')}
@@ -6622,6 +7568,140 @@ export default function App() {
                 </p>
               ) : null;
             })()}
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.trc.current?.click()}>
+                {t('parity.importTrc')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.openPose.current?.click()}>
+                {t('parity.importOpenPose')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.image.current?.click()}>
+                {t('parity.importImage')}
+              </button>
+            </span>
+            <p className="hint-text">{t('parity.importHint')}</p>
+            <span className="group">
+              <button
+                type="button"
+                disabled={!activeSource || !selectedTrack || selectedTrack.samples.length === 0 || autoTracking}
+                onClick={() => void circleTrack()}
+              >
+                {t('parity.circleTrack')}
+              </button>
+              {autoTracking && (
+                <button type="button" onClick={() => { autoCancelRef.current = true; }}>
+                  {t('export.cancel')}
+                </button>
+              )}
+            </span>
+            <p className="hint-text">{t('parity.circleHint')}</p>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const freq = dominantFrequency(
+                    selectedTrack.samples.map((sample) => sample.time),
+                    selectedTrack.samples.map((sample) => sample.point.y),
+                  );
+                  if (freq) {
+                    setMetronome((prev) => ({
+                      ...prev,
+                      enabled: true,
+                      bpm: Math.round(Math.max(20, Math.min(300, bpmFromHz(freq.hz)))),
+                    }));
+                  }
+                }}
+              >
+                {t('parity.metronomeFromTrack')}
+              </button>
+            )}
+          </section>
+
+          <section className="group-box" aria-label={t('parity.lens')}>
+            <h3>{t('parity.lens')}</h3>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={activeBundle.lens?.enabled ?? false}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: e.target.checked },
+                  }))
+                }
+              />{' '}
+              {t('parity.lensEnable')}
+            </label>
+            <label className="field">
+              {t('parity.lensK1')} {(activeBundle.lens?.k1 ?? 0).toFixed(2)}
+              <input
+                type="range"
+                min="-0.6"
+                max="0.6"
+                step="0.01"
+                value={activeBundle.lens?.k1 ?? 0}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k1: Number(e.target.value) },
+                  }))
+                }
+              />
+            </label>
+            <label className="field">
+              {t('parity.lensK2')} {(activeBundle.lens?.k2 ?? 0).toFixed(2)}
+              <input
+                type="range"
+                min="-0.4"
+                max="0.4"
+                step="0.01"
+                value={activeBundle.lens?.k2 ?? 0}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k2: Number(e.target.value) },
+                  }))
+                }
+              />
+            </label>
+            <p className="hint-text">{t('parity.lensHint')}</p>
+            <h3>{t('parity.cameraMotion')}</h3>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={activeBundle.cameraMotion?.enabled ?? false}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    cameraMotion: {
+                      enabled: e.target.checked,
+                      trackId: bundle.cameraMotion?.trackId ?? bundle.selectedTrackId,
+                    },
+                  }))
+                }
+              />{' '}
+              {t('parity.cameraMotionEnable')}
+            </label>
+            <label className="field">
+              {t('parity.cameraMotionTrack')}
+              <select
+                value={activeBundle.cameraMotion?.trackId ?? ''}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    cameraMotion: { enabled: true, trackId: e.target.value || null },
+                  }))
+                }
+              >
+                <option value="">—</option>
+                {activeBundle.tracks.map((track) => (
+                  <option key={track.id} value={track.id}>
+                    {track.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="hint-text">{t('parity.cameraMotionHint')}</p>
           </section>
 
           <MeasureSection
@@ -8209,6 +9289,24 @@ export default function App() {
                 {t('export.video')}
               </button>
             </div>
+            <div className="group">
+              <button
+                type="button"
+                disabled={!source || !sourceB || !!exportProgress}
+                onClick={() => void exportComposite()}
+              >
+                {t('export.composite')}
+              </button>
+              <button
+                type="button"
+                disabled={!activeSource || !!exportProgress}
+                onClick={() => void exportGif()}
+              >
+                {t('export.gif')}
+              </button>
+            </div>
+            <p className="hint-text">{t('export.compositeHint')}</p>
+            <p className="hint-text">{t('export.gifHint', { max: 100, width: 480 })}</p>
             {activeSource && videoPlan.plan.totalFrames > 0 && (
               <p className="hint-text">
                 {t('export.videoPlan', {
@@ -8541,6 +9639,45 @@ export default function App() {
           </span>
         </div>
 
+        {source && duration > 0 && waveform && waveform.name === source.name && (
+          <div className="timeline-lanes">
+            <div className="timeline-lane" role="group" aria-label={t('timeline.laneAudio')}>
+              <span className="lane-label">{t('timeline.laneAudio')}</span>
+              <div className="waveform-lane">
+                <canvas
+                  width={900}
+                  height={44}
+                  ref={(canvas) => {
+                    const ctx = canvas?.getContext('2d');
+                    if (!canvas || !ctx) return;
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    ctx.fillStyle = 'rgba(64,196,255,0.75)';
+                    const maxPeak = Math.max(0.001, ...waveform.peaks);
+                    const barWidth = canvas.width / waveform.peaks.length;
+                    waveform.peaks.forEach((peak, index) => {
+                      const h = Math.max(1, (peak / maxPeak) * canvas.height);
+                      ctx.fillRect(index * barWidth, (canvas.height - h) / 2, Math.max(1, barWidth - 0.5), h);
+                    });
+                    ctx.fillStyle = '#e3b341';
+                    ctx.fillRect((time / duration) * canvas.width - 1, 0, 2, canvas.height);
+                  }}
+                />
+                {waveform.onsets.map((onset) => (
+                  <button
+                    key={onset}
+                    type="button"
+                    className="waveform-marker"
+                    style={{ left: `${(Math.min(onset, duration) / duration) * 100}%` }}
+                    title={formatTimecode(onset)}
+                    aria-label={formatTimecode(onset)}
+                    onClick={() => seekTo(onset)}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {source && duration > 0 &&
           (activeBundle.annotations.length > 0 ||
             activeBundle.tracks.length > 0 ||
@@ -8774,6 +9911,39 @@ export default function App() {
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void importSrt(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={parityInputRefs.trc}
+        type="file"
+        accept=".trc"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importTrc(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={parityInputRefs.openPose}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importOpenPose(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={parityInputRefs.image}
+        type="file"
+        accept="image/*,.svg"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importImageOverlay(file);
           e.target.value = '';
         }}
       />

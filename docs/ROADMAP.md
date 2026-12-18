@@ -227,8 +227,14 @@ screenshots, CI on the three platforms), like phases 1-5.
   feedback.
 - Maintainer decision (2026-12-18): no camera drivers or
   machine-vision SDKs (Basler, IDS, GenICam, IP cameras out of
-  scope this pass); dual capture and capture triggers remain
-  missing. Full honest matrix: docs/PARITY.md.
+  scope this pass).
+- Parity completion pass: the 13 missing functions closed
+  (composite export, dual capture, lens distortion, camera-motion
+  compensation, metronome, GIF, named workspaces, shortcut
+  customization, TRC/OpenPose import, audio waveform, capture
+  triggers, circle tracker, bitmap/SVG overlays). Matrix now
+  59 done / 7 partial / 0 missing / 2 out of scope:
+  docs/PARITY.md.
 
 ### After parity — automatic detection
 

@@ -221,3 +221,95 @@ export function renderContactSheet(
   });
   return canvas;
 }
+
+import { distortPoint, type LensDistortion } from '../core/parityFeatures';
+
+/**
+ * Undistort a rendered frame canvas with the radial lens model:
+ * each output (ideal) pixel samples the distorted source position.
+ * CPU bilinear remap, bounded by the export size. Returns the input
+ * unchanged when correction is disabled or identity.
+ */
+export function undistortCanvas(
+  source: HTMLCanvasElement,
+  lens: LensDistortion | null | undefined,
+): HTMLCanvasElement {
+  if (!lens?.enabled || (lens.k1 === 0 && lens.k2 === 0)) return source;
+  const { width, height } = source;
+  const srcCtx = source.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx) return source;
+  let srcData: ImageData;
+  try {
+    srcData = srcCtx.getImageData(0, 0, width, height);
+  } catch {
+    return source;
+  }
+  const out = document.createElement('canvas');
+  out.width = width;
+  out.height = height;
+  const outCtx = out.getContext('2d');
+  if (!outCtx) return source;
+  const outData = outCtx.createImageData(width, height);
+  const src = srcData.data;
+  const dst = outData.data;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const ideal = { x: width > 1 ? x / (width - 1) : 0.5, y: height > 1 ? y / (height - 1) : 0.5 };
+      const distorted = distortPoint(ideal, lens);
+      const sx = distorted.x * (width - 1);
+      const sy = distorted.y * (height - 1);
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const di = (y * width + x) * 4;
+      for (let channel = 0; channel < 4; channel++) {
+        let value = 0;
+        let weight = 0;
+        for (const [ox, oy, w] of [
+          [0, 0, (1 - fx) * (1 - fy)],
+          [1, 0, fx * (1 - fy)],
+          [0, 1, (1 - fx) * fy],
+          [1, 1, fx * fy],
+        ] as const) {
+          const px = x0 + ox;
+          const py = y0 + oy;
+          if (px < 0 || py < 0 || px >= width || py >= height) continue;
+          value += (src[(py * width + px) * 4 + channel] as number) * w;
+          weight += w;
+        }
+        dst[di + channel] = weight > 0 ? value / weight : channel === 3 ? 255 : 0;
+      }
+    }
+  }
+  outCtx.putImageData(outData, 0, 0);
+  return out;
+}
+
+/** Side-by-side composite of two annotated frame canvases. */
+export function compositeSideBySide(
+  left: HTMLCanvasElement,
+  right: HTMLCanvasElement,
+  targetWidth: number,
+  targetHeight: number,
+): HTMLCanvasElement | null {
+  const canvas = document.createElement('canvas');
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, targetWidth, targetHeight);
+  const half = Math.floor(targetWidth / 2);
+  const drawFit = (image: HTMLCanvasElement, x: number, w: number) => {
+    const scale = Math.min(w / image.width, targetHeight / image.height);
+    const dw = image.width * scale;
+    const dh = image.height * scale;
+    ctx.drawImage(image, x + (w - dw) / 2, (targetHeight - dh) / 2, dw, dh);
+  };
+  drawFit(left, 0, half);
+  drawFit(right, half, targetWidth - half);
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.fillRect(half - 1, 0, 2, targetHeight);
+  return canvas;
+}
