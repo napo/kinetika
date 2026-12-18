@@ -18,7 +18,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
-tauri = { version = "=2.11.6", features = [] }
+# Exact pin plus the committed Cargo.lock: tauri's own tauri-runtime /
+# tauri-macros requirements are caret ranges, so without the lockfile CI
+# resolves newer 2.x minors that no longer compile against tauri 2.11.6
+# (Monitor / UnexpectedMenuKind errors). Keep Cargo.lock in the repo and
+# update the whole tauri-* set together when upgrading.
+tauri = { version = "=2.11.6", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Native "open video" dialog (exact versions mirror volleymatchup:
