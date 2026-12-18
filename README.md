@@ -19,6 +19,24 @@ limitation). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The name comes from the Greek κινητική, the science of movement.
 
+[![Build](https://github.com/napo/kinetika/actions/workflows/build.yml/badge.svg)](https://github.com/napo/kinetika/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/napo/kinetika)](https://github.com/napo/kinetika/releases)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](#license)
+
+## Get Kinetika
+
+- **Web, for anyone**: <https://napo.github.io/kinetika/> — runs fully
+  in your browser (installable PWA, works offline), videos never leave
+  your computer. The FFmpeg engine is desktop-only, so no proxy,
+  frame-accurate stills, deinterlace or MP4 export on the web, and
+  playback depends on browser codecs; the app states these limits.
+- **Desktop**: installers for Windows (NSIS/MSI), macOS (DMG, Apple
+  Silicon + Intel) and Linux (deb, rpm, AppImage) in
+  [GitHub Releases](https://github.com/napo/kinetika/releases). The app
+  checks for signed updates on startup (Linux: from the AppImage;
+  deb/rpm update via the package manager). Release process:
+  [docs/builds.md](docs/builds.md).
+
 ## CPU-first principle
 
 Hardware acceleration / GPU is **not always available** and must never be a
@@ -543,10 +561,11 @@ Phase 8 is complete; version 0.8.0.
   are stored in the project JSON like other calibration points
   (older files load unchanged).
 
-Phase 9 is complete; version 0.9.0. Next: packaging and releases
-(installers for Windows/macOS/Linux deb+rpm+AppImage in GitHub
-Releases, git tag aligned with the software version, signed
-auto-update), then phase 10 capture.
+Phase 9 and court markings are complete; version 0.9.0. Packaging and
+releases are in place (installers in GitHub Releases, tag aligned with
+the version, signed auto-update, web build on GitHub Pages as an
+installable PWA); the first packaged release follows the maintainer
+steps in [docs/builds.md](docs/builds.md). Next: phase 10 capture.
 
 ## FFmpeg requirement (desktop)
 
@@ -602,14 +621,15 @@ npm install
 npm run dev          # web, http://localhost:5173
 npm test             # core unit tests
 npm run typecheck    # type checking
-npm run build        # production build in dist/
+npm run build        # production build in dist/ (desktop)
+npm run build:web    # web build, relative base for GitHub Pages
 npm run desktop:dev  # Tauri desktop app (requires Rust + FFmpeg)
 npm run desktop:build
 ```
 
-Note: icons in `src-tauri/icons/` are provisional PNGs; for Windows/macOS
-packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
-1024x1024 PNG.
+Icons live in `src-tauri/icons/` (RGBA PNGs + `.ico`/`.icns`, generated
+from `assets/logo.png`); if they are missing in a fresh clone,
+`node scripts/generate-icons.mjs` recreates them.
 
 ## Roadmap
 

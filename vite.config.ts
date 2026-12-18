@@ -8,7 +8,11 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
   version: string;
 };
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  // Web build (GitHub Pages under /kinetika/, any subpath): relative
+  // base so assets resolve wherever the folder is served from.
+  // Desktop/dev keep the default absolute base Tauri expects.
+  base: mode === 'web' ? './' : '/',
   plugins: [react()],
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   // Tauri expects a fixed dev port and ignores src-tauri changes
@@ -18,4 +22,4 @@ export default defineConfig({
     globals: true,
     environment: 'node',
   },
-});
+}));

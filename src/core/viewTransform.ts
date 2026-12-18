@@ -56,6 +56,26 @@ export const DEFAULT_VIEW: ViewState = {
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 8;
 
+/**
+ * Calibration margin: while editing calibration, the stage zooms out
+ * so a margin of this fraction of the frame is visible on every side.
+ * A court corner can lie outside the shot; its handle must still be
+ * placeable by dragging until the internal court lines align with the
+ * real ones. Normalized calibration coordinates may therefore be
+ * outside 0..1 — nothing clamps them.
+ */
+export const CALIBRATION_MARGIN = 0.25;
+
+/** View with the calibration margin applied (zoom below 1 allowed). */
+export function calibrationView(view: ViewState): ViewState {
+  return { ...view, zoom: view.zoom / (1 + 2 * CALIBRATION_MARGIN) };
+}
+
+/** True when a normalized point lies outside the video frame. */
+export function isOffFrame(point: Point): boolean {
+  return point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1;
+}
+
 export interface Size {
   width: number;
   height: number;

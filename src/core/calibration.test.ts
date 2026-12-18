@@ -190,4 +190,32 @@ describe('plane calibration quality', () => {
     expect(hull).toHaveLength(4);
     expect(polygonArea(hull)).toBeCloseTo(1, 12);
   });
+
+  it('recovers plane coordinates with a corner outside the frame', () => {
+    // Volleyball 18x9, near-left corner off-screen (x<0, y>1): the
+    // court is not fully in shot. Coordinates stay unclamped.
+    const pairs = [
+      { from: { x: -0.18, y: 1.12 }, to: { x: 0, y: 9 } },
+      { from: { x: 0.92, y: 0.88 }, to: { x: 18, y: 9 } },
+      { from: { x: 0.78, y: 0.30 }, to: { x: 18, y: 0 } },
+      { from: { x: 0.08, y: 0.38 }, to: { x: 0, y: 0 } },
+      // 3 m attack line intersection, inside the frame.
+      { from: { x: 0.255, y: 0.62 }, to: { x: 6, y: 4.5 } },
+    ];
+    const homography = computeHomography(pairs.slice(0, 4));
+    expect(homography).not.toBeNull();
+    const points = pairs.slice(0, 4).map((pair, i) => ({
+      targetId: `corner-${i}`, image: pair.from, plane: pair.to,
+    }));
+    const residuals = calibrationResiduals(points, homography as never, 1920, 1080);
+    expect(residuals).toHaveLength(4);
+    for (const residual of residuals) {
+      expect(residual.planeErrorM).toBeLessThan(1e-6);
+    }
+    const quality = assessPlaneCalibration(
+      points,
+      homography, 1920, 1080,
+    );
+    expect(quality.coverage).toBeGreaterThan(0.3);
+  });
 });

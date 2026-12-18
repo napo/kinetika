@@ -125,6 +125,14 @@ export interface OverlayScene {
   lineCalibration?: { a: Point; b: Point; label: string } | null;
   /** Line-calibration scale for speed coloring without a homography. */
   lineMetersPerPixel?: number | null;
+  /**
+   * Calibration margin (fraction of frame per side): the canvas is
+   * extended beyond the video so off-frame calibration points and
+   * court markings outside the shot stay visible/draggable.
+   */
+  viewportMargin?: number;
+  /** Selected calibration point index (keyboard nudge target). */
+  selectedCalibrationIndex?: number | null;
   /** Placed custom tools visible at the scene time (phase 9b). */
   customTools?: OverlayCustomTool[];
   /** Custom tool being placed: clicked points + next point name. */
@@ -151,10 +159,15 @@ export function drawOverlayScene(
     smoothingWindow, homography, trackedAngles = [], segments = [],
     centerOfMass = null, lineCalibration = null, lineMetersPerPixel = null,
     customTools = [], customDraft = null,
+    viewportMargin = 0, selectedCalibrationIndex = null,
   } = scene;
   // No clearRect here: export composites over the video frame;
   // the on-screen overlay clears its own canvas before calling.
-  const px = (p: Point): Point => ({ x: p.x * w, y: p.y * h });
+  const margin = Math.max(0, viewportMargin);
+  const px = (p: Point): Point => ({
+    x: ((p.x + margin) / (1 + 2 * margin)) * w,
+    y: ((p.y + margin) / (1 + 2 * margin)) * h,
+  });
 
   // Projected plane grid (faint), boundary and regulation court
   // markings (bright). Markings are sampled polylines in plane
@@ -186,36 +199,63 @@ export function drawOverlayScene(
       if (closed) ctx.closePath();
       ctx.stroke();
     };
-    if (showGrid) {
-      for (const seg of planeGridLines(plane)) {
-        strokePolyline([seg.from, seg.to], 'rgba(255,255,255,0.20)', scale);
-      }
-    }
-    if (showMarkings) {
-      const alpha = Math.max(0, Math.min(1, markingOpacity));
-      // Dark underlay keeps white court lines readable on bright video.
-      for (const marking of courtMarkings(preset.id, plane)) {
-        if (marking.spot) continue;
-        strokePolyline(marking.points, `rgba(0,0,0,${0.45 * alpha})`,
-          3.4 * scale, marking.closed);
-      }
-      for (const marking of courtMarkings(preset.id, plane)) {
-        if (marking.spot) {
-          const projected = project(marking.points);
-          const at = projected?.[0];
-          if (!at) continue;
-          ctx.fillStyle = `rgba(255,255,255,${alpha})`;
-          ctx.beginPath();
-          ctx.arc(at.x, at.y, 3 * scale, 0, Math.PI * 2);
-          ctx.fill();
-          continue;
+    const drawPlaneLines = (alphaScale: number) => {
+      if (showGrid) {
+        for (const seg of planeGridLines(plane)) {
+          strokePolyline([seg.from, seg.to],
+            `rgba(255,255,255,${0.20 * alphaScale})`, scale);
         }
-        strokePolyline(marking.points, `rgba(255,255,255,${alpha})`,
-          2 * scale, marking.closed);
       }
-    }
-    for (const seg of planeLines(plane)) {
-      strokePolyline([seg.from, seg.to], 'rgba(245,166,35,0.95)', 2.5 * scale);
+      if (showMarkings) {
+        const alpha = Math.max(0, Math.min(1, markingOpacity)) * alphaScale;
+        // Dark underlay keeps white court lines readable on bright video.
+        for (const marking of courtMarkings(preset.id, plane)) {
+          if (marking.spot) continue;
+          strokePolyline(marking.points, `rgba(0,0,0,${0.45 * alpha})`,
+            3.4 * scale, marking.closed);
+        }
+        for (const marking of courtMarkings(preset.id, plane)) {
+          if (marking.spot) {
+            const projected = project(marking.points);
+            const at = projected?.[0];
+            if (!at) continue;
+            ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+            ctx.beginPath();
+            ctx.arc(at.x, at.y, 3 * scale, 0, Math.PI * 2);
+            ctx.fill();
+            continue;
+          }
+          strokePolyline(marking.points, `rgba(255,255,255,${alpha})`,
+            2 * scale, marking.closed);
+        }
+      }
+      for (const seg of planeLines(plane)) {
+        strokePolyline([seg.from, seg.to],
+          `rgba(245,166,35,${0.95 * alphaScale})`, 2.5 * scale);
+      }
+    };
+    if (margin > 0) {
+      // Outside the frame the court is drawn faint; inside, full
+      // strength. The frame edge itself is outlined so the user sees
+      // where the shot ends.
+      drawPlaneLines(0.4);
+      const frameTopLeft = px({ x: 0, y: 0 });
+      const frameBottomRight = px({ x: 1, y: 1 });
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(frameTopLeft.x, frameTopLeft.y,
+        frameBottomRight.x - frameTopLeft.x,
+        frameBottomRight.y - frameTopLeft.y);
+      ctx.clip();
+      drawPlaneLines(1);
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = 1.5 * scale;
+      ctx.strokeRect(frameTopLeft.x, frameTopLeft.y,
+        frameBottomRight.x - frameTopLeft.x,
+        frameBottomRight.y - frameTopLeft.y);
+    } else {
+      drawPlaneLines(1);
     }
   }
 
@@ -750,9 +790,54 @@ export function drawOverlayScene(
     drawLabel(lineCalibration.label, { x: mid.x + 8 * scale, y: mid.y - 10 * scale }, '#f5a623');
   }
 
-  // Calibration handles.
+  // Calibration handles. Points may lie outside the frame (court not
+  // fully in shot): in the normal view they clamp to the edge with a
+  // direction arrow; in the calibration margin view they draw at
+  // their true position with a dashed ring.
   calibration.forEach((point, index) => {
-    const p = px(point.image);
+    const offFrame =
+      point.image.x < 0 || point.image.x > 1 ||
+      point.image.y < 0 || point.image.y > 1;
+    let p = px(point.image);
+    if (offFrame && margin === 0) {
+      const edge = {
+        x: Math.min(0.985, Math.max(0.015, point.image.x)),
+        y: Math.min(0.97, Math.max(0.03, point.image.y)),
+      };
+      const at = px(edge);
+      const dirX = point.image.x < 0 ? -1 : point.image.x > 1 ? 1 : 0;
+      const dirY = point.image.y < 0 ? -1 : point.image.y > 1 ? 1 : 0;
+      const length = Math.hypot(dirX, dirY) || 1;
+      const ux = dirX / length;
+      const uy = dirY / length;
+      ctx.fillStyle = '#f5a623';
+      ctx.strokeStyle = '#101418';
+      ctx.lineWidth = 1.5 * scale;
+      ctx.beginPath();
+      ctx.moveTo(at.x + ux * 16 * scale, at.y + uy * 16 * scale);
+      ctx.lineTo(at.x - uy * 7 * scale, at.y + ux * 7 * scale);
+      ctx.lineTo(at.x + uy * 7 * scale, at.y - ux * 7 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      p = at;
+    }
+    if (index === selectedCalibrationIndex) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2 * scale;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 12 * scale, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    if (offFrame && margin > 0) {
+      ctx.strokeStyle = 'rgba(245,166,35,0.9)';
+      ctx.lineWidth = 1.5 * scale;
+      ctx.setLineDash([4 * scale, 3 * scale]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 12 * scale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
     ctx.fillStyle = '#f5a623';
     ctx.strokeStyle = '#101418';
     ctx.lineWidth = 2 * scale;

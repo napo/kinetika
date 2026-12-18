@@ -29,3 +29,9 @@ serde_json = "1"
 # Native "open video" dialog (exact versions mirror volleymatchup:
 # the newer ones need tauri 2.12)
 tauri-plugin-dialog = "=2.7.0"
+# Signed auto-update from GitHub Releases (packaging step). Exact pins
+# compatible with tauri 2.11.6: updater 2.10.1 needs tauri ^2.10,
+# process 2.3.1 needs tauri ^2.8.2; newer plugin minors target newer
+# tauri and must be upgraded together with the whole tauri-* set.
+tauri-plugin-updater = "=2.10.1"
+tauri-plugin-process = "=2.3.1"

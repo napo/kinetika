@@ -1,18 +1,60 @@
 /* SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com> */
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
-:root {
+/* Themes (maintainer request): "Kinetika" from the logo — deep navy
+   surfaces, white text, gold accent used sparingly — and "System",
+   following the OS light/dark preference with the same accent family.
+   Overlay drawing colors on video are user/annotation colors and do
+   not change with the theme. */
+:root,
+:root[data-theme='kinetika'] {
   color-scheme: dark;
-  --bg: #101418;
-  --panel: #171d24;
-  --panel-2: #1e262f;
-  --border: #2a343f;
-  --text: #e8edf2;
-  --muted: #93a1b0;
-  --accent: #f5a623;
-  --accent-text: #1a1206;
-  --danger: #ff7a6b;
+  --bg: #06142c;
+  --panel: #0a2148;
+  --panel-2: #10305f;
+  --border: #1d447c;
+  --text: #ffffff;
+  --muted: #b9cbe4;
+  --accent: #e3b341;
+  --accent-text: #0a2a5e;
+  --danger: #ff8a7a;
+  --stage-1: #0a2148;
+  --stage-2: #04101f;
+  --chart-bg: #071a38;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+:root[data-theme='system'] {
+  color-scheme: light dark;
+  --bg: #f4f6f9;
+  --panel: #ffffff;
+  --panel-2: #e8edf4;
+  --border: #c3cedd;
+  --text: #12233f;
+  --muted: #4c5f7a;
+  --accent: #b8860b;
+  --accent-text: #ffffff;
+  --danger: #c0392b;
+  --stage-1: #dbe4f0;
+  --stage-2: #b9c8dc;
+  --chart-bg: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] {
+    --bg: #14181d;
+    --panel: #1c2128;
+    --panel-2: #262d36;
+    --border: #39434f;
+    --text: #eef2f7;
+    --muted: #a7b4c2;
+    --accent: #e3b341;
+    --accent-text: #0a2a5e;
+    --danger: #ff8a7a;
+    --stage-1: #1c2128;
+    --stage-2: #0c0f12;
+    --chart-bg: #14181d;
+  }
 }
 
 * { box-sizing: border-box; }
@@ -61,7 +103,7 @@ select {
 .workspace { flex: 1; display: flex; min-height: 0; min-width: 0; }
 .stage {
   flex: 1; display: flex; align-items: center; justify-content: center;
-  background: radial-gradient(ellipse at center, #161c22 0%, #0b0e11 75%);
+  background: radial-gradient(ellipse at center, var(--stage-1) 0%, var(--stage-2) 75%);
   position: relative; min-height: 0; min-width: 0; padding: 18px; overflow: hidden;
 }
 .panes { display: flex; align-items: center; justify-content: center; gap: 12px; position: relative; }
@@ -80,7 +122,7 @@ select {
 }
 .minimap-viewport {
   position: absolute; border: 1.5px solid var(--accent);
-  background: rgba(245, 166, 35, 0.15); border-radius: 2px;
+  background: rgba(227, 179, 65, 0.15); border-radius: 2px;
 }
 .pane-hidden { display: none; }
 .pane-active { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
@@ -133,7 +175,7 @@ select {
 .timeline { width: 100%; accent-color: var(--accent); height: 28px; cursor: pointer; }
 .loop-region {
   position: absolute; top: 50%; height: 6px; transform: translateY(-50%);
-  background: rgba(245, 166, 35, 0.4); border-radius: 3px; pointer-events: none;
+  background: rgba(227, 179, 65, 0.4); border-radius: 3px; pointer-events: none;
 }
 
 .controls { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; margin-top: 8px; }
@@ -186,7 +228,7 @@ select {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 8px; font-size: 13.5px;
 }
-.mini-plane { width: 100%; height: 150px; display: block; background: #0b0e11; border-radius: 8px; }
+.mini-plane { width: 100%; height: 150px; display: block; background: var(--chart-bg); border-radius: 8px; }
 .annotation-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .annotation-list li { display: flex; gap: 4px; align-items: stretch; }
 .annotation-list li.selected .annotation-jump { border-color: var(--accent); }
@@ -205,7 +247,7 @@ select {
 }
 .notice {
   margin: 0; padding: 9px 20px; color: var(--accent);
-  background: rgba(245, 166, 35, 0.08); border-top: 1px solid rgba(245, 166, 35, 0.3);
+  background: rgba(227, 179, 65, 0.08); border-top: 1px solid rgba(227, 179, 65, 0.3);
   font-size: 13.5px;
 }
 .proxy-progress {
@@ -216,7 +258,7 @@ select {
 .proxy-progress > span { display: block; height: 100%; background: var(--accent); transition: width 0.2s; }
 .track-list li { align-items: center; }
 .track-meta { overflow-wrap: anywhere; }
-.multi-chart { width: 100%; height: 170px; display: block; background: #0b0e11; border-radius: 8px; cursor: crosshair; touch-action: none; }
+.multi-chart { width: 100%; height: 170px; display: block; background: var(--chart-bg); border-radius: 8px; cursor: crosshair; touch-action: none; }
 .chart-picker { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; margin-bottom: 8px; }
 .sidepanel .chart-series-toggle { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; flex-wrap: nowrap; }
 .chart-series-toggle span { min-width: 0; }
@@ -407,7 +449,7 @@ select {
 .kva-list { margin: 4px 0 8px; padding-left: 18px; font-size: 13px; line-height: 1.6; }
 .proxy-banner {
   margin: 0; padding: 14px 20px; color: var(--text);
-  background: rgba(245, 166, 35, 0.1); border-top: 1px solid rgba(245, 166, 35, 0.45);
+  background: rgba(227, 179, 65, 0.1); border-top: 1px solid rgba(227, 179, 65, 0.45);
   font-size: 13.5px; line-height: 1.55;
 }
 .proxy-banner h3 { margin: 0 0 6px; font-size: 15px; }
@@ -422,3 +464,22 @@ select {
 .anchor-list { list-style: none; margin: 6px 0 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 .anchor-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 8px; border-radius: 6px; background: var(--panel-2); }
 .anchor-list button { flex: 0 0 auto; }
+
+/* Packaging step: update banner + web limits note. */
+.update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  flex-wrap: wrap; padding: 10px 20px; font-size: 13.5px;
+  background: rgba(227, 179, 65, 0.12);
+  border-top: 1px solid rgba(227, 179, 65, 0.45);
+}
+.update-banner-text { display: flex; flex-direction: column; gap: 2px; min-width: 240px; flex: 1; }
+.update-banner-notes { color: var(--muted); font-size: 12.5px; }
+.update-banner-actions { display: flex; gap: 8px; }
+.update-banner-progress { display: flex; align-items: center; gap: 10px; }
+.web-limits { max-width: 720px; }
+
+.guidance {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 20px; font-size: 13.5px; color: var(--text);
+  background: var(--panel-2); border-top: 1px solid var(--border);
+}

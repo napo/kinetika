@@ -10,6 +10,9 @@ pub fn run() {
         // Native "open video" dialog; the chosen path feeds the FFmpeg
         // engine (probe / frame extraction / proxy) and the asset protocol.
         .plugin(tauri_plugin_dialog::init())
+        // Signed auto-update (GitHub Releases latest.json) + relaunch.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         // One annotated video export session at a time (phase 7b).
         .manage(engine::ExportState::default())
         // Local range-streaming server for native playback (phase 9b).

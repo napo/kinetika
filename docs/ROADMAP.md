@@ -188,7 +188,7 @@ screenshots, CI on the three platforms), like phases 1-5.
 - Named anchor points with known plane coordinates addable as extra
   calibration points, included in fit and residuals.
 
-### Packaging and releases (next, before phase 10)
+### Packaging and releases (done, before phase 10)
 
 - Installable builds in GitHub Releases: Windows (NSIS/MSI), macOS
   (app/DMG, Apple Silicon + Intel), Linux (deb, rpm, AppImage),
@@ -202,12 +202,20 @@ screenshots, CI on the three platforms), like phases 1-5.
   on startup and from the command palette. Linux note: the updater
   works from the AppImage; deb/rpm update through the package
   manager.
-- Native playback out of the box: deb/rpm packages should depend on
-  the GStreamer codec packages (`gstreamer1.0-libav`,
-  `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` on
-  Debian/Ubuntu; Fedora/Arch equivalents), and the AppImage should
-  bundle or clearly document them, so H.264 plays without a proxy
+- Native playback out of the box: deb/rpm packages depend on the
+  GStreamer codec packages and FFmpeg; the AppImage bundles the media
+  framework (`bundleMediaFramework`), so H.264 plays without a proxy
   on a fresh install.
+- Web build as a first-class target for anyone (not a demo): GitHub
+  Pages deploy on push to main, relative base, installable PWA with
+  offline shell and update prompt, IndexedDB persistence (library,
+  autosave, presets; localStorage migration + fallback), File System
+  Access reopen/save where the browser supports it, web limits stated
+  in the UI. ffmpeg.wasm evaluated and not integrated (see
+  docs/builds.md).
+- Maintainer steps remain: commit the workflow files and icon/logo
+  binaries, add the updater signing secrets, tag v0.9.0
+  (docs/builds.md).
 
 ### Phase 10 — capture
 

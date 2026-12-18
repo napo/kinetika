@@ -173,6 +173,17 @@ import {
   saveWorkspace,
 } from './platform/libraryStore';
 import { LibraryView } from './ui/library';
+import { UpdateBanner } from './ui/updateBanner';
+import { checkForUpdate, type AvailableUpdate } from './platform/updater';
+import { applyPwaUpdate, registerPwa } from './platform/pwa';
+import { storageGet, storageSet } from './platform/storage';
+import {
+  fileAccessSupported,
+  pickVideoFileAccess,
+  rememberHandle,
+  reopenHandle,
+  saveTextFileAccess,
+} from './platform/fileAccess';
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 import { LANGUAGES, isLanguage, useI18n, type TranslationKey } from './i18n';
@@ -225,7 +236,9 @@ import {
   type Keyframe,
 } from './core/keyframes';
 import {
+  CALIBRATION_MARGIN,
   DEFAULT_VIEW,
+  calibrationView,
   clampView,
   contentSize,
   effectiveAspect,
@@ -275,7 +288,6 @@ import {
   ProxyBanner,
 } from './ui/phase9b';
 
-declare const __APP_VERSION__: string;
 
 type Tool = 'select' | 'pan' | AnnotationType | 'eraser' | 'calibrate' | 'track' | 'custom';
 
@@ -341,7 +353,7 @@ const CUSTOM_TOOLS_KEY = 'kinetika-custom-tools-v1';
 /** Bounded local persistence for presets / custom tool definitions. */
 function loadLocalList<T>(key: string, parse: (value: unknown) => T[]): T[] {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = storageGet(key);
     return raw ? parse(JSON.parse(raw)) : [];
   } catch {
     return [];
@@ -350,7 +362,7 @@ function loadLocalList<T>(key: string, parse: (value: unknown) => T[]): T[] {
 
 function saveLocalList(key: string, value: unknown) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    storageSet(key, JSON.stringify(value));
   } catch {
     // Storage unavailable/full: presets simply do not persist.
   }
@@ -440,6 +452,48 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Packaging step: signed desktop update + web PWA update prompt.
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdate | null>(null);
+  const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+  const [theme, setTheme] = useState<'kinetika' | 'system'>(() => {
+    try {
+      return localStorage.getItem('kinetika-theme') === 'system'
+        ? 'system'
+        : 'kinetika';
+    } catch {
+      return 'kinetika';
+    }
+  });
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('kinetika-theme', theme);
+    } catch {
+      // Best-effort.
+    }
+  }, [theme]);
+  const [guidanceDismissed, setGuidanceDismissed] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('kinetika-guidance-dismissed');
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const dismissGuidance = useCallback((id: string) => {
+    setGuidanceDismissed((prev) => {
+      const next = [...new Set([...prev, id])];
+      try {
+        localStorage.setItem('kinetika-guidance-dismissed', JSON.stringify(next));
+      } catch {
+        // Best-effort.
+      }
+      return next;
+    });
+  }, []);
   const [probe, setProbe] = useState<VideoProbe | null>(null);
   const [proxyPath, setProxyPath] = useState<string | null>(null);
   const [proxyBusy, setProxyBusy] = useState(false);
@@ -524,6 +578,10 @@ export default function App() {
   const [showMarkings, setShowMarkings] = useState(true);
   const [markingOpacity, setMarkingOpacity] = useState(0.9);
   /** Anchor waiting for its image click in calibrate mode. */
+  const [selectedCalibration, setSelectedCalibration] = useState<{
+    pane: PaneId;
+    index: number;
+  } | null>(null);
   const [pendingAnchor, setPendingAnchor] = useState<{
     pane: PaneId;
     anchor: CourtAnchor;
@@ -1306,12 +1364,18 @@ export default function App() {
       if (video.path && isTauri()) {
         void openPathChecked(video.path, video.name);
       } else {
-        // Web: browsers cannot reopen by path; re-pick the file.
-        setNotice(t('library.reopenWeb'));
-        fileInputRef.current?.click();
+        // Web: reopen via the remembered File System Access handle
+        // when available; otherwise the file must be re-picked.
+        void reopenHandle(video.name).then((file) => {
+          if (file) loadSource(sourceFromFile(file));
+          else {
+            setNotice(t('library.reopenWeb'));
+            fileInputRef.current?.click();
+          }
+        });
       }
     },
-    [openPathChecked, t],
+    [openPathChecked, loadSource, t],
   );
 
   const openFolderEntry = useCallback(
@@ -1448,11 +1512,7 @@ export default function App() {
     setSavedSession(null);
     sessionDismissedRef.current = true;
     saveWorkspace(null);
-    try {
-      localStorage.removeItem(AUTOSAVE_KEY);
-    } catch {
-      // Best-effort.
-    }
+    storageSet(AUTOSAVE_KEY, null);
     updateBundle('A', () => EMPTY_BUNDLE);
     setPaneB(EMPTY_BUNDLE);
     setKeyframes([]);
@@ -1701,7 +1761,7 @@ export default function App() {
     if (restoredRef.current) return;
     restoredRef.current = true;
     try {
-      const saved = localStorage.getItem(AUTOSAVE_KEY);
+      const saved = storageGet(AUTOSAVE_KEY);
       if (!saved) return;
       const project = parseProject(saved);
       if (!project) return;
@@ -1754,11 +1814,7 @@ export default function App() {
 
   useEffect(() => {
     if (!restoredRef.current) return;
-    try {
-      localStorage.setItem(AUTOSAVE_KEY, serializeProject(currentProject()));
-    } catch {
-      // Autosave is best-effort.
-    }
+    storageSet(AUTOSAVE_KEY, serializeProject(currentProject()));
   }, [currentProject]);
 
   const togglePlay = useCallback(() => {
@@ -1947,6 +2003,13 @@ export default function App() {
     if (isTauri()) {
       const picked = await pickVideoNative().catch(() => null);
       if (picked) loadSource(picked);
+    } else if (fileAccessSupported()) {
+      // Keep the handle so the recent file can be reopened later.
+      const picked = await pickVideoFileAccess();
+      if (picked) {
+        void rememberHandle(picked.file.name, picked.handle);
+        loadSource(sourceFromFile(picked.file));
+      }
     } else {
       fileInputRef.current?.click();
     }
@@ -2913,6 +2976,7 @@ export default function App() {
         );
         if (handleIndex >= 0) {
           pushHistory(pane);
+          setSelectedCalibration({ pane, index: handleIndex });
           dragRef.current = { kind: 'calibration', index: handleIndex, pane };
           return;
         }
@@ -3214,13 +3278,16 @@ export default function App() {
   const paneVideoPoint = useCallback(
     (pane: PaneId, e: React.PointerEvent<HTMLElement>): Point => {
       const rect = e.currentTarget.getBoundingClientRect();
-      return paneToVideoClamped(
-        viewRef.current[pane],
-        { width: rect.width, height: rect.height },
-        { x: e.clientX - rect.left, y: e.clientY - rect.top },
-      );
+      const panePoint = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      const box = { width: rect.width, height: rect.height };
+      if (tool === 'calibrate' && pane === activePane) {
+        // Calibration margin view: coordinates may leave the frame
+        // (court corner outside the shot) and must not clamp.
+        return paneToVideo(calibrationView(viewRef.current[pane]), box, panePoint);
+      }
+      return paneToVideoClamped(viewRef.current[pane], box, panePoint);
     },
-    [],
+    [tool, activePane],
   );
 
   const onPanePointerDown = (pane: PaneId) => (e: React.PointerEvent<HTMLDivElement>) => {
@@ -3322,7 +3389,14 @@ export default function App() {
 
   const saveProject = useCallback(() => {
     const base = (source?.name ?? 'kinetika').replace(/\.[^.]+$/, '');
-    downloadText(`${base}.kinetika.json`, serializeProject(currentProject()), 'application/json');
+    const text = serializeProject(currentProject());
+    if (!isTauri() && fileAccessSupported()) {
+      void saveTextFileAccess(`${base}.kinetika.json`, text).then((saved) => {
+        if (!saved) downloadText(`${base}.kinetika.json`, text, 'application/json');
+      });
+    } else {
+      downloadText(`${base}.kinetika.json`, text, 'application/json');
+    }
     void libraryThumbnail(frameOverlay, videoRef.current).then((thumbnail) => {
       setRecentProjects((prev) =>
         upsertRecentProject(prev, {
@@ -4097,6 +4171,35 @@ export default function App() {
         redo();
         return;
       }
+      if (
+        tool === 'calibrate' &&
+        selectedCalibration?.pane === activePane &&
+        e.key.startsWith('Arrow')
+      ) {
+        e.preventDefault();
+        const delta = e.shiftKey ? 0.0005 : 0.003;
+        const dx = e.key === 'ArrowRight' ? delta : e.key === 'ArrowLeft' ? -delta : 0;
+        const dy = e.key === 'ArrowDown' ? delta : e.key === 'ArrowUp' ? -delta : 0;
+        const index = selectedCalibration.index;
+        updateBundle(activePane, (bundle) => ({
+          ...bundle,
+          calibration: bundle.calibration.map((c, i) =>
+            i === index
+              ? { ...c, image: { x: c.image.x + dx, y: c.image.y + dy } }
+              : c,
+          ),
+          lineCalibration:
+            bundle.calibrationMode === 'line' && bundle.lineCalibration
+              ? {
+                  ...bundle.lineCalibration,
+                  ...(index === 0
+                    ? { a: { x: bundle.lineCalibration.a.x + dx, y: bundle.lineCalibration.a.y + dy } }
+                    : {}),
+                }
+              : bundle.lineCalibration,
+        }));
+        return;
+      }
       if (tool === 'track' && activeBundle.selectedTrackId && e.key.startsWith('Arrow')) {
         e.preventDefault();
         const delta = e.shiftKey ? 0.0005 : 0.003;
@@ -4161,7 +4264,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe]);
+  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe, selectedCalibration]);
 
   const onDropPane = (pane: PaneId) => (e: React.DragEvent) => {
     e.preventDefault();
@@ -4402,8 +4505,40 @@ export default function App() {
     [t],
   );
 
+  const runUpdateCheck = useCallback(
+    async (manual: boolean) => {
+      const result = await checkForUpdate();
+      if (result.status === 'available') setAvailableUpdate(result.update);
+      else if (manual && result.status === 'none') setNotice(t('update.none'));
+      else if (manual && result.status === 'error') setNotice(t('update.checkFailed'));
+      // Startup check stays silent when there is nothing to install.
+    },
+    [t],
+  );
+  useEffect(() => {
+    void runUpdateCheck(false);
+    registerPwa(() => setPwaUpdateReady(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const commands: PaletteCommand[] = [
     { id: 'open', label: t('command.openVideo'), run: () => void openPicker() },
+    {
+      id: 'theme-kinetika',
+      label: t('command.themeKinetika'),
+      run: () => setTheme('kinetika'),
+    },
+    {
+      id: 'theme-system',
+      label: t('command.themeSystem'),
+      run: () => setTheme('system'),
+    },
+    {
+      id: 'check-updates',
+      label: t('command.checkUpdates'),
+      disabled: !isTauri(),
+      run: () => void runUpdateCheck(true),
+    },
     {
       id: 'library',
       label: t('command.library'),
@@ -4806,6 +4941,18 @@ export default function App() {
             </select>
           </label>
           <label className="field">
+            {t('theme.label')}
+            <select
+              value={theme}
+              onChange={(e) =>
+                setTheme(e.target.value === 'system' ? 'system' : 'kinetika')
+              }
+            >
+              <option value="kinetika">{t('theme.kinetika')}</option>
+              <option value="system">{t('theme.system')}</option>
+            </select>
+          </label>
+          <label className="field">
             {t('performance.label')}
             <select
               value={perfMode}
@@ -4970,7 +5117,11 @@ export default function App() {
                   ? bundle.tracks.map((track) => ({ ...track, color: PANE_TINT[pane] }))
                   : bundle.tracks;
                 const isOverlayB = layout === 'overlay' && pane === 'B' && sourceB;
-                const paneView = pane === 'A' ? viewA : viewB;
+                const basePaneView = pane === 'A' ? viewA : viewB;
+                const paneCalibrating = calibrating && activePane === pane;
+                const paneView = paneCalibrating
+                  ? calibrationView(basePaneView)
+                  : basePaneView;
                 const paneBox = paneBoxes[pane];
                 const content = contentSize(paneBox, paneView.rotation);
                 // Visible video rectangle for the zoom minimap.
@@ -5087,6 +5238,12 @@ export default function App() {
                           bundle.calibrationMode === 'plane' ? bundle.calibration : []
                         }
                         calibrating={calibrating && activePane === pane}
+                        viewportMargin={paneCalibrating ? CALIBRATION_MARGIN : 0}
+                        selectedCalibrationIndex={
+                          selectedCalibration?.pane === pane
+                            ? selectedCalibration.index
+                            : null
+                        }
                         showGrid={showGrid}
                         showMarkings={showMarkings}
                         markingOpacity={markingOpacity}
@@ -5791,6 +5948,7 @@ export default function App() {
               {calibrationHint ??
                 t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintSelect')}
             </p>
+            {calibrating && <p className="hint-text">{t('calibration.offFrameHint')}</p>}
             <span className="group">
               <button type="button" disabled={undoStack.length === 0} onClick={undo}>
                 {t('tools.undo')}
@@ -7358,6 +7516,40 @@ export default function App() {
           onCancel={cancelProxyCreation}
           onCopyCommand={copyCommand}
         />
+      )}
+      {(() => {
+        const guidance =
+          mode === 'measure' && activeBundle.tracks.length === 0 && source
+            ? { id: 'measure-track', text: t('guidance.measureTrack') }
+            : mode === 'annotate' && activeBundle.annotations.length === 0 && source
+              ? { id: 'annotate', text: t('guidance.annotate') }
+              : calibrating && activeBundle.calibration.length === 0
+                ? { id: 'calibrate', text: t('guidance.calibrate') }
+                : null;
+        if (!guidance || guidanceDismissed.includes(guidance.id)) return null;
+        return (
+          <div className="guidance" role="status">
+            <span>{guidance.text}</span>
+            <button type="button" onClick={() => dismissGuidance(guidance.id)}>
+              {t('guidance.dismiss')}
+            </button>
+          </div>
+        );
+      })()}
+      {availableUpdate && (
+        <UpdateBanner
+          update={availableUpdate}
+          platform={platform}
+          onDismiss={() => setAvailableUpdate(null)}
+        />
+      )}
+      {pwaUpdateReady && (
+        <div className="notice" role="status">
+          {t('pwa.updateAvailable')}{' '}
+          <button type="button" onClick={() => void applyPwaUpdate()}>
+            {t('pwa.reload')}
+          </button>
+        </div>
       )}
       {error && (
         <div className="error" role="alert">

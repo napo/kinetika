@@ -157,6 +157,11 @@ export function LibraryView(props: LibraryProps) {
         <div>
           <h2>{t('library.title')}</h2>
           <p className="hint-text">{t('library.hint')}</p>
+          {!props.desktop && (
+            <p className="hint-text web-limits">
+              <strong>{t('web.limitsTitle')}:</strong> {t('web.limits')}
+            </p>
+          )}
         </div>
         <div className="group">
           <button type="button" className="primary" onClick={props.onOpenVideo}>

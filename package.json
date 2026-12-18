@@ -3,6 +3,8 @@
   "dependencies": {
     "@tauri-apps/api": "~2.11.0",
     "@tauri-apps/plugin-dialog": "~2.7.0",
+    "@tauri-apps/plugin-process": "2.3.1",
+    "@tauri-apps/plugin-updater": "2.10.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
   },
@@ -29,7 +31,9 @@
     "tauri": "tauri",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build:web": "tsc --noEmit -p tsconfig.json && vite build --mode web",
+    "test:scripts": "node --test \"scripts/*.test.mjs\""
   },
   "type": "module",
   "version": "0.9.0"

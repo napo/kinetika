@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
 import {
+  CALIBRATION_MARGIN,
   DEFAULT_VIEW,
+  calibrationView,
+  isOffFrame,
   clampView,
   contentSize,
   effectiveAspect,
@@ -162,5 +165,30 @@ describe('rotation helpers', () => {
     expect(isDefaultView(DEFAULT_VIEW)).toBe(true);
     expect(isDefaultView(view({ mirror: true }))).toBe(false);
     expect(isDefaultView(view({ brightness: 1.1 }))).toBe(false);
+  });
+
+  it('calibrationView zooms out to reveal the margin around the frame', () => {
+    const v = calibrationView(DEFAULT_VIEW);
+    expect(v.zoom).toBeCloseTo(1 / (1 + 2 * CALIBRATION_MARGIN), 12);
+    // Frame corners land inside the pane, margin points on the edge.
+    const corner = videoToPane(v, PANE, { x: 0, y: 0 });
+    expect(corner.x).toBeGreaterThan(0);
+    expect(corner.y).toBeGreaterThan(0);
+    const marginPoint = videoToPane(v, PANE, { x: -CALIBRATION_MARGIN, y: 0.5 });
+    expect(marginPoint.x).toBeCloseTo(0, 9);
+    // Round-trip keeps off-frame coordinates unclamped.
+    const off = { x: -0.18, y: 1.12 };
+    const back = paneToVideo(v, PANE, videoToPane(v, PANE, off));
+    expect(back.x).toBeCloseTo(off.x, 12);
+    expect(back.y).toBeCloseTo(off.y, 12);
+    expect(isOffFrame(off)).toBe(true);
+    expect(isOffFrame({ x: 0.5, y: 0.5 })).toBe(false);
+    // Composes with zoom/mirror/rotation.
+    const composed = calibrationView(view({ zoom: 2, mirror: true, rotation: 90 }));
+    const round = paneToVideo(
+      composed, PANE_PORTRAIT, videoToPane(composed, PANE_PORTRAIT, off),
+    );
+    expect(round.x).toBeCloseTo(off.x, 12);
+    expect(round.y).toBeCloseTo(off.y, 12);
   });
 });

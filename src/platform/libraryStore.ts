@@ -3,8 +3,8 @@
 
 /**
  * Local persistence for the phase 9a library: recent videos/projects,
- * favorite folders and the workspace session, all in localStorage
- * (same place as the project autosave and language choice).
+ * favorite folders and the workspace session, via the IndexedDB-backed
+ * storage layer (localStorage fallback + migration, packaging step).
  *
  * Bounds live in src/core/library.ts: capped lists, small thumbnails,
  * oldest thumbnails dropped past a total budget. Everything here is
@@ -23,6 +23,7 @@ import {
   type RecentVideo,
   type WorkspaceState,
 } from '../core/library';
+import { storageGet, storageSet } from './storage';
 
 const RECENT_VIDEOS_KEY = 'kinetika-library-recent-videos-v1';
 const RECENT_PROJECTS_KEY = 'kinetika-library-recent-projects-v1';
@@ -30,20 +31,11 @@ const FAVORITE_FOLDERS_KEY = 'kinetika-library-favorite-folders-v1';
 const WORKSPACE_KEY = 'kinetika-workspace-v1';
 
 function read(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
+  return storageGet(key);
 }
 
 function write(key: string, value: string | null): void {
-  try {
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
-  } catch {
-    // Best-effort: quota or private mode.
-  }
+  storageSet(key, value);
 }
 
 export function loadRecentVideos(): RecentVideo[] {

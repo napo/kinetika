@@ -74,7 +74,25 @@ export function AnnotationOverlay(props: OverlayProps) {
     return () => observer.disconnect();
   }, [props]);
 
-  return <canvas ref={canvasRef} className="annotation-overlay" aria-hidden="true" />;
+  const margin = Math.max(0, props.viewportMargin ?? 0);
+  return (
+    <canvas
+      ref={canvasRef}
+      className="annotation-overlay"
+      aria-hidden="true"
+      style={
+        margin > 0
+          ? {
+              inset: 'auto',
+              left: `${-margin * 100}%`,
+              top: `${-margin * 100}%`,
+              width: `${(1 + 2 * margin) * 100}%`,
+              height: `${(1 + 2 * margin) * 100}%`,
+            }
+          : undefined
+      }
+    />
+  );
 }
 
 export interface MiniPlaneProps {
