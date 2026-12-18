@@ -3,8 +3,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   createTracker,
+  DEFAULT_SEARCH_RADIUS,
+  DEFAULT_TEMPLATE_SIZE,
+  initialVelocity,
   interpolateGap,
   rgbaToColorFrame,
+  seedSelfSimilarity,
   stepTracker,
   type ColorFrame,
   type TrackerState,
@@ -204,5 +208,54 @@ describe('semi-automatic tracker', () => {
     );
     expect(tracked).toBeGreaterThanOrEqual(20);
     expect(fps).toBeGreaterThan(15);
+  });
+
+  it('tracks a fast ball at 60 px/frame with Kinovea-like defaults', () => {
+    const width = 854;
+    const height = 480;
+    const positions = Array.from({ length: 10 }, (_, i) => ({
+      x: 80 + i * 60,
+      y: 120 + i * 14,
+    }));
+    let state = createTracker(
+      frame(width, height, 80, 120, 11),
+      80, 120, DEFAULT_TEMPLATE_SIZE, { vx: 60, vy: 14 },
+    ) as TrackerState;
+    expect(DEFAULT_SEARCH_RADIUS).toBeGreaterThanOrEqual(100);
+    let tracked = 0;
+    for (let i = 1; i < positions.length; i++) {
+      const pos = positions[i] as (typeof positions)[number];
+      const step = stepTracker(state, frame(width, height, pos.x, pos.y, 11), {
+        searchRadius: DEFAULT_SEARCH_RADIUS,
+        threshold: 0.5,
+      });
+      state = step.state;
+      if (step.status === 'tracked' || step.status === 'reacquired') tracked++;
+      if (step.x !== null) expect(Math.abs(step.x - pos.x)).toBeLessThan(4);
+    }
+    expect(tracked).toBeGreaterThanOrEqual(8);
+  });
+
+  it('caps absurd initial velocity and ignores stale sample pairs', () => {
+    const capped = initialVelocity(
+      { time: 1 / 30, x: 0.9, y: 0.5 },
+      { time: 0, x: 0.1, y: 0.5 },
+      30, 854, 480, 1, 1,
+    );
+    expect(Math.hypot(capped.vx, capped.vy)).toBeLessThanOrEqual(0.09 * 854 + 1e-6);
+    const stale = initialVelocity(
+      { time: 10, x: 0.9, y: 0.5 },
+      { time: 0, x: 0.1, y: 0.5 },
+      30, 854, 480, 1, 1,
+    );
+    expect(stale).toEqual({ vx: 0, vy: 0 });
+  });
+
+  it('seed self-similarity is high on the ball and bounded by 1', () => {
+    const f = frame(854, 480, 300, 200, 11);
+    const state = createTracker(f, 300, 200, DEFAULT_TEMPLATE_SIZE) as TrackerState;
+    const sim = seedSelfSimilarity(state, f);
+    expect(sim).toBeGreaterThan(0.6);
+    expect(sim).toBeLessThanOrEqual(1);
   });
 });

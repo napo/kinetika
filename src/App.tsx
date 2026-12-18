@@ -137,6 +137,7 @@ import {
   planVideoExport,
 } from './core/videoExport';
 import {
+  askExportDestination,
   bytesToBase64,
   recordWebVideo,
   webVideoMimeType,
@@ -239,7 +240,16 @@ import {
   upsertSample,
   type Track,
 } from './core/tracks';
-import { createTracker, interpolateGap, stepTracker } from './core/tracker';
+import {
+  createTracker,
+  DEFAULT_SEARCH_RADIUS,
+  DEFAULT_TEMPLATE_SIZE,
+  initialVelocity,
+  interpolateGap,
+  seedSelfSimilarity,
+  stepTracker,
+  type AutoTrackStopReason,
+} from './core/tracker';
 import {
   DEFAULT_SYNC,
   clampedTimeAForB,
@@ -674,12 +684,26 @@ export default function App() {
   const [smoothingWindow, setSmoothingWindow] = useState(5);
   const [trailSeconds, setTrailSeconds] = useState(0);
   const [speedColor, setSpeedColor] = useState(false);
-  const [templateSize, setTemplateSize] = useState(25);
+  const [templateSize, setTemplateSize] = useState(DEFAULT_TEMPLATE_SIZE);
   const [matchThreshold, setMatchThreshold] = useState(0.5);
-  const [searchRadius, setSearchRadius] = useState(40);
+  const [searchRadius, setSearchRadius] = useState(DEFAULT_SEARCH_RADIUS);
   const [gravityFlight, setGravityFlight] = useState(false);
   const [autoTracking, setAutoTracking] = useState(false);
   const autoCancelRef = useRef(false);
+  // Synchronous run guard: seed capture can take a while on desktop,
+  // and a second click during that wait must not start a competing
+  // loop (which the user then cancels, seeing an instant "cancelled").
+  const autoRunRef = useRef(false);
+  const [trackDiagnostics, setTrackDiagnostics] = useState<{
+    frame: number;
+    similarity: number;
+    confidence: number;
+    radius: number;
+    searchX: number;
+    searchY: number;
+    status: string;
+  } | null>(null);
+  const [showTrackDiagnostics, setShowTrackDiagnostics] = useState(true);
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
   const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
 
@@ -693,6 +717,8 @@ export default function App() {
   const [exportFormat, setExportFormat] = useState<ImageFormat>('png');
   const [sequenceFpsCap, setSequenceFpsCap] = useState<string>('5');
   const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [exportDestination, setExportDestination] = useState<string | null>(null);
+  const lastCaptureErrorRef = useRef<string>('');
   const exportCancelRef = useRef(false);
   // Phase 7b annotated video export options.
   const [videoRange, setVideoRange] = useState<'loop' | 'full' | 'slideshow'>('loop');
@@ -2623,7 +2649,7 @@ export default function App() {
     const track = selectedTrack;
     const pane = activePane;
     const paneSource = pane === 'A' ? source : sourceB;
-    if (!track || !paneSource || autoTracking) return;
+    if (!track || !paneSource || autoRunRef.current) return;
     const paneVideoRef = pane === 'A' ? videoRef : videoRefB;
     const paneFps = pane === 'A' ? fps : fpsB;
     const paneDuration = pane === 'A' ? duration : durationB;
@@ -2634,6 +2660,10 @@ export default function App() {
       setNotice(t('tracks.needSeed'));
       return;
     }
+    autoRunRef.current = true;
+    autoCancelRef.current = false;
+    setAutoTracking(true);
+    setNotice(t('tracks.autoStarting'));
     const path =
       (pane === 'A' ? proxyPathRef.current : proxyPathBRef.current) ??
       paneSource.path ??
@@ -2642,6 +2672,8 @@ export default function App() {
       paneVideoRef.current, path, seed.time, perfModeRef.current,
     ).catch(() => null);
     if (!seedFrame) {
+      autoRunRef.current = false;
+      setAutoTracking(false);
       setNotice(t('tracks.captureFailed'));
       return;
     }
@@ -2650,15 +2682,17 @@ export default function App() {
       ? track.samples[track.samples.length - 2]
       : track.samples[1];
     const frameStep = Math.max(1, trackStep);
-    let velocity = { vx: 0, vy: 0 };
-    if (neighbour && Math.abs(seed.time - neighbour.time) > 1e-6) {
-      const dtFrames = Math.abs(seed.time - neighbour.time) * paneFps;
-      velocity = {
-        vx: ((seed.point.x - neighbour.point.x) * seedFrame.width) / dtFrames * frameStep,
-        vy: ((seed.point.y - neighbour.point.y) * seedFrame.height) / dtFrames * frameStep,
-      };
-      if (direction === -1) velocity = { vx: -velocity.vx, vy: -velocity.vy };
-    }
+    const velocity = initialVelocity(
+      { time: seed.time, x: seed.point.x, y: seed.point.y },
+      neighbour
+        ? { time: neighbour.time, x: neighbour.point.x, y: neighbour.point.y }
+        : null,
+      paneFps,
+      seedFrame.width,
+      seedFrame.height,
+      frameStep,
+      direction,
+    );
     let tracker = createTracker(
       seedFrame,
       seed.point.x * seedFrame.width,
@@ -2667,14 +2701,20 @@ export default function App() {
       velocity,
     );
     if (!tracker) {
+      autoRunRef.current = false;
+      setAutoTracking(false);
       setNotice(t('tracks.flatSeed'));
       return;
     }
+    // Seed sanity: template must match its own frame near-perfectly.
+    const seedSimilarity = seedSelfSimilarity(tracker, seedFrame);
+    if (seedSimilarity < 0.6) {
+      setNotice(t('tracks.seedWeak', { similarity: seedSimilarity.toFixed(2) }));
+    }
     pushHistory(pane);
-    autoCancelRef.current = false;
-    setAutoTracking(true);
     (pane === 'A' ? playerRef : playerRefB).current?.pause();
-    let reason: 'end' | 'lost' | 'cancelled' = 'end';
+    let reason: AutoTrackStopReason = 'end';
+    let lastScore = seedSimilarity;
     let currentTime = seed.time;
     let lastMeasured = { time: seed.time, x: seed.point.x, y: seed.point.y };
     const lostTimes: number[] = [];
@@ -2708,7 +2748,7 @@ export default function App() {
           paneVideoRef.current, path, nextTime, perfModeRef.current,
         ).catch(() => null);
         if (!frame) {
-          reason = 'lost';
+          reason = 'capture-failed';
           break;
         }
         const step = stepTracker(tracker, frame, {
@@ -2719,6 +2759,16 @@ export default function App() {
         });
         tracker = step.state;
         currentTime = nextTime;
+        lastScore = step.score;
+        setTrackDiagnostics({
+          frame: Math.round(nextTime * paneFps),
+          similarity: step.score,
+          confidence: step.confidence,
+          radius: step.radiusUsed,
+          searchX: step.predictedX / frame.width,
+          searchY: step.predictedY / frame.height,
+          status: step.status,
+        });
         if (step.status === 'gave-up') {
           reason = 'lost';
           break;
@@ -2771,17 +2821,22 @@ export default function App() {
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
     } finally {
+      autoRunRef.current = false;
       setAutoTracking(false);
       setNotice(
         t('tracks.autoDone', {
           time: formatTimecode(currentTime).slice(3),
-          reason: t(
+          reason:
             reason === 'end'
-              ? 'tracks.reasonEnd'
+              ? t('tracks.reasonEnd')
               : reason === 'lost'
-                ? 'tracks.reasonLost'
-                : 'tracks.reasonCancelled',
-          ),
+                ? t('tracks.reasonLostScore', {
+                    similarity: lastScore.toFixed(2),
+                    threshold: matchThreshold.toFixed(2),
+                  })
+                : reason === 'capture-failed'
+                  ? t('tracks.reasonCaptureFailed')
+                  : t('tracks.reasonCancelled'),
         }),
       );
     }
@@ -3732,31 +3787,45 @@ export default function App() {
       if (!paneSource) return null;
       const scene = exportScene(pane, atTime);
       if (paneSource.path && isTauri()) {
-        try {
-          const frame = await extractFrame(
-            paneSource.path,
-            atTime * 1000,
-            options.targetWidth ?? 3840,
-            perfModeRef.current,
-            deinterlaceRef.current[pane],
-          );
-          if (frame) {
-            const image = await loadImage(
-              `data:${frame.mimeType};base64,${frame.jpegBase64}`,
+        // Engine still on the original path, one retry: a single
+        // transient FFmpeg/seek failure must not kill a long export.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const frame = await extractFrame(
+              paneSource.path,
+              atTime * 1000,
+              options.targetWidth ?? 3840,
+              perfModeRef.current,
+              deinterlaceRef.current[pane],
             );
-            if (image) {
-              return renderAnnotatedFrame(
-                image, image.naturalWidth, image.naturalHeight, scene,
-                3840, options,
+            if (frame) {
+              const image = await loadImage(
+                `data:${frame.mimeType};base64,${frame.jpegBase64}`,
               );
+              if (image) {
+                lastCaptureErrorRef.current = '';
+                return renderAnnotatedFrame(
+                  image, image.naturalWidth, image.naturalHeight, scene,
+                  3840, options,
+                );
+              }
+              lastCaptureErrorRef.current = 'still image decode failed';
+            } else {
+              lastCaptureErrorRef.current = 'engine returned no frame';
             }
+          } catch (e) {
+            lastCaptureErrorRef.current = String(e);
           }
-        } catch {
-          // Fall through to the video element capture.
         }
+        // Fall through to the video element capture.
       }
       const video = pane === 'A' ? videoRef.current : videoRefB.current;
-      if (!video || video.videoWidth === 0) return null;
+      if (!video || video.videoWidth === 0) {
+        if (!lastCaptureErrorRef.current) {
+          lastCaptureErrorRef.current = 'video element has no frame';
+        }
+        return null;
+      }
       if (Math.abs(video.currentTime - atTime) > 0.002 || video.readyState < 2) {
         const seeked = new Promise<boolean>((resolve) => {
           const timer = window.setTimeout(() => resolve(false), 4000);
@@ -3770,7 +3839,10 @@ export default function App() {
           );
         });
         video.currentTime = atTime;
-        if (!(await seeked)) return null;
+        if (!(await seeked)) {
+          lastCaptureErrorRef.current = 'seek timed out';
+          return null;
+        }
         // Let the compositor present the seeked frame.
         await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
       }
@@ -4150,6 +4222,20 @@ export default function App() {
       setError(t('export.videoUnsupported'));
       return;
     }
+    // Destination first: ask where to save before any encoding.
+    let destination: string | null = null;
+    if (desktop) {
+      const defaultName = exportFilename(paneSource.name, 'annotated', 'mp4', new Date());
+      destination = await askExportDestination(defaultName).catch(() => null);
+      if (!destination) {
+        setNotice(t('export.cancelled'));
+        return;
+      }
+      setExportDestination(destination);
+    } else {
+      destination = exportFilename(paneSource.name, 'annotated', 'webm', new Date());
+      setExportDestination(destination);
+    }
     const frameOptions = (index: number) => {
       const ref = exportFrameAt(plan, index);
       if (!ref) return null;
@@ -4186,14 +4272,13 @@ export default function App() {
     };
 
     const ok = await runExport(plan.totalFrames, async (report) => {
-      if (desktop && paneSource.path) {
-        const filename = exportFilename(paneSource.name, 'annotated', 'mp4', new Date());
+      if (desktop && paneSource.path && destination) {
         const keepAudio =
           videoAudio && !plan.hasHolds &&
           Boolean((pane === 'A' ? probe : probeB)?.hasAudio);
         try {
           const begun = await exportVideoBegin(
-            filename,
+            destination,
             plan.outputFps,
             plan.outputDuration,
             keepAudio
@@ -4215,7 +4300,14 @@ export default function App() {
             const bytes = await frameBytes(index);
             if (!bytes) {
               await exportVideoCancel().catch(() => undefined);
-              return false;
+              const ref = exportFrameAt(plan, index);
+              setError(t('export.captureFailedAt', {
+                frame: index + 1,
+                total: plan.totalFrames,
+                time: formatTimecode(ref?.sourceTime ?? 0),
+                cause: lastCaptureErrorRef.current || 'unknown',
+              }));
+              return true; // error already reported precisely
             }
             await exportVideoWriteFrame(bytesToBase64(bytes));
             report(index + 1);
@@ -4258,7 +4350,8 @@ export default function App() {
         return true;
       }
       if (!blob) return false;
-      const name = exportFilename(paneSource.name, 'annotated', 'webm', new Date());
+      const name = destination ??
+        exportFilename(paneSource.name, 'annotated', 'webm', new Date());
       downloadBytes(name, new Uint8Array(await blob.arrayBuffer()), 'video/webm');
       setNotice(t('export.videoDone', { name }));
       return true;
@@ -6617,7 +6710,7 @@ export default function App() {
                   value={searchRadius}
                   onChange={(e) => setSearchRadius(Number(e.target.value))}
                 >
-                  {[25, 40, 60, 90].map((radius) => (
+                  {[60, 90, 100, 130, 170].map((radius) => (
                     <option key={radius} value={radius}>
                       {radius}px
                     </option>
@@ -6650,6 +6743,27 @@ export default function App() {
               >
                 {t('tracks.autoBackward')}
               </button>
+              <label className="field">
+                <input
+                  type="checkbox"
+                  checked={showTrackDiagnostics}
+                  onChange={(e) => setShowTrackDiagnostics(e.target.checked)}
+                />
+                {t('tracks.diagnostics')}
+              </label>
+              {showTrackDiagnostics && trackDiagnostics && (
+                <p className="hint-text" role="status">
+                  {t('tracks.diagnosticsLine', {
+                    frame: trackDiagnostics.frame,
+                    similarity: trackDiagnostics.similarity.toFixed(2),
+                    confidence: trackDiagnostics.confidence.toFixed(2),
+                    radius: trackDiagnostics.radius,
+                    x: trackDiagnostics.searchX.toFixed(3),
+                    y: trackDiagnostics.searchY.toFixed(3),
+                    status: trackDiagnostics.status,
+                  })}
+                </p>
+              )}
               <p className="hint-text">{t('tracks.keysHint')}</p>
             </div>
             {activeBundle.tracks.length === 0 ? (
@@ -7701,6 +7815,11 @@ export default function App() {
             </p>
             {exportProgress && (
               <>
+                {exportDestination && (
+                  <p className="hint-text">
+                    {t('export.destination', { path: exportDestination })}
+                  </p>
+                )}
                 <p className="hint-text" role="status">
                   {t('export.progress', {
                     done: exportProgress.done,

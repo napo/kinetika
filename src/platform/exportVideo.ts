@@ -115,3 +115,18 @@ export async function recordWebVideo(
   if (!ok || chunks.length === 0) return null;
   return new Blob(chunks, { type: 'video/webm' });
 }
+
+/**
+ * Ask where to save before encoding starts (desktop native dialog).
+ * Returns the chosen absolute path, or null when cancelled.
+ */
+export async function askExportDestination(
+  defaultFilename: string,
+): Promise<string | null> {
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const chosen = await save({
+    defaultPath: defaultFilename,
+    filters: [{ name: 'MP4 video', extensions: ['mp4'] }],
+  });
+  return chosen ?? null;
+}

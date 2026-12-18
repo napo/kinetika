@@ -288,7 +288,7 @@ export function matchMulti(
 
     // Coarse pass (step 2 when the window is large), collecting cells
     // for the second-peak estimate.
-    const step = radius > 44 ? 3 : radius > 20 ? 2 : 1;
+    const step = radius > 120 ? 6 : radius > 60 ? 4 : radius > 44 ? 3 : radius > 20 ? 2 : 1;
     const cells: { x: number; y: number; score: number }[] = [];
     let coarseBest = { x: minCx, y: minCy, score: -Infinity };
     for (let y = minCy; y <= maxCy; y += step) {
@@ -337,7 +337,7 @@ export function matchMulti(
     const candidate: MultiMatch = {
       x: bx + dx,
       y: by + dy,
-      score: bs,
+      score: Math.max(-1, Math.min(1, bs)),
       secondScore: second,
       scale,
       confidence,
@@ -391,6 +391,60 @@ export interface TrackerStep {
   radiusUsed: number;
 }
 
+
+/**
+ * Defaults at 854 px reference width, Kinovea-like: its tracker uses a
+ * 100x100 search window and a 20x20 template. A 40 px radius loses a
+ * fast ball between 30 fps frames before prediction can help.
+ */
+export const DEFAULT_SEARCH_RADIUS = 100;
+export const DEFAULT_TEMPLATE_SIZE = 21;
+
+/**
+ * Cap an initial velocity estimated from two manual samples. Two clicks
+ * a frame apart on a fast ball can imply an absurd velocity that throws
+ * the first prediction outside the search window; cap the magnitude
+ * (px per frame step at capture resolution) and ignore stale pairs.
+ */
+export function initialVelocity(
+  seed: { time: number; x: number; y: number },
+  neighbour: { time: number; x: number; y: number } | null,
+  fps: number,
+  frameWidth: number,
+  frameHeight: number,
+  frameStep: number,
+  direction: 1 | -1,
+): { vx: number; vy: number } {
+  if (!neighbour || fps <= 0) return { vx: 0, vy: 0 };
+  const dtFrames = Math.abs(seed.time - neighbour.time) * fps;
+  if (dtFrames < 0.5 || dtFrames > 10) return { vx: 0, vy: 0 };
+  let vx = (((seed.x - neighbour.x) * frameWidth) / dtFrames) * frameStep;
+  let vy = (((seed.y - neighbour.y) * frameHeight) / dtFrames) * frameStep;
+  if (direction === -1) {
+    vx = -vx;
+    vy = -vy;
+  }
+  const cap = 0.09 * frameWidth * frameStep;
+  const speed = Math.hypot(vx, vy);
+  if (speed > cap && speed > 0) {
+    vx = (vx / speed) * cap;
+    vy = (vy / speed) * cap;
+  }
+  return { vx, vy };
+}
+
+/**
+ * Self-similarity of the seed template on its own frame. Healthy seeds
+ * score well above the match threshold; a low value means the seed
+ * sits on flat background or coordinates are mismatched (zoom mapping).
+ */
+export function seedSelfSimilarity(state: TrackerState, frame: ColorFrame): number {
+  const match = matchMulti(frame, state.template, state.x, state.y, 2, [1]);
+  return match?.score ?? -1;
+}
+
+export type AutoTrackStopReason = 'end' | 'lost' | 'cancelled' | 'capture-failed';
+
 export function createTracker(
   frame: ColorFrame,
   x: number,
@@ -420,7 +474,9 @@ function adaptTemplate(
   y: number,
   score: number,
   threshold: number,
+  scale: number,
 ): MultiTemplate {
+  void scale;
   // Fair-match replacement (the policy Kinovea's tracker uses, adopted
   // here): a good match keeps the reference template, avoiding drift;
   // a poor match never updates; only a fair match — appearance has
@@ -502,7 +558,7 @@ export function stepTracker(
     y: nextY,
     vx: state.vx + (beta * residualX) / dt,
     vy: state.vy + gravity * dt + (beta * residualY) / dt,
-    template: adaptTemplate(state, frame, match.x, match.y, match.score, options.threshold),
+    template: adaptTemplate(state, frame, match.x, match.y, match.score, options.threshold, match.scale),
     scale: match.scale,
     lostFrames: 0,
     uncertainty: Math.max(4, state.uncertainty * 0.55),

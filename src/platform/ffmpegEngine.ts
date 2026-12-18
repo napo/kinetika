@@ -134,12 +134,12 @@ export interface ExportVideoResult {
 
 /** Begin a session; resolves to the final output path (Downloads). */
 export function exportVideoBegin(
-  filename: string,
+  outputPath: string,
   fps: number,
   durationSec: number,
   audio: ExportAudioSpec | null,
 ): Promise<string | null> {
-  return invoke<string>('export_video_begin', { filename, fps, durationSec, audio });
+  return invoke<string>('export_video_begin', { outputPath, fps, durationSec, audio });
 }
 
 export function exportVideoWriteFrame(jpegBase64: string): Promise<number | null> {

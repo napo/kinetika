@@ -1164,33 +1164,28 @@ fn validate_export_filename(filename: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn uniquify(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "kinetika".to_string());
-    for n in 1..1000 {
-        let candidate = path.with_file_name(format!("{stem}-{n}.mp4"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path
-}
-
 fn export_begin_blocking(
     app: &AppHandle,
     state: &ExportState,
-    filename: &str,
+    output_path: &str,
     fps: f64,
     duration_sec: f64,
     audio: Option<ExportAudioSpec>,
 ) -> Result<String, String> {
     let ffmpeg = require_tool("ffmpeg")?;
-    let filename = validate_export_filename(filename)?;
+    // Destination chosen by the user in the native save dialog.
+    let chosen = PathBuf::from(output_path);
+    let filename = chosen
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "invalid_filename".to_string())?;
+    validate_export_filename(&filename)?;
+    let parent = chosen
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| "invalid_filename".to_string())?
+        .to_path_buf();
+    let _ = app;
     if !(fps > 0.0 && fps <= 120.0) || !(duration_sec > 0.0 && duration_sec <= 4.0 * 3600.0) {
         return Err("invalid_export_plan".to_string());
     }
@@ -1203,17 +1198,12 @@ fn export_begin_blocking(
         }
         None => None,
     };
-    let downloads = app
-        .path()
-        .download_dir()
-        .map_err(|e| format!("cache_unavailable: {e}"))?;
-    fs::create_dir_all(&downloads).map_err(|e| format!("cache_unavailable: {e}"))?;
-    let final_file = uniquify(downloads.join(&filename));
+    let final_file = chosen;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_file = downloads.join(format!(".kinetika-export-{stamp}.tmp.mp4"));
+    let tmp_file = parent.join(format!(".kinetika-export-{stamp}.tmp.mp4"));
 
     let mut guard = state.0.lock().map_err(|_| "export_failed".to_string())?;
     if guard.is_some() {
@@ -1288,14 +1278,14 @@ fn take_session(state: &ExportState) -> Result<ExportSession, String> {
 pub async fn export_video_begin(
     app: AppHandle,
     state: State<'_, ExportState>,
-    filename: String,
+    output_path: String,
     fps: f64,
     duration_sec: f64,
     audio: Option<ExportAudioSpec>,
 ) -> Result<String, String> {
     // State is not 'static; run inline (spawning is fast) instead of
     // spawn_blocking. The heavy work is the frame streaming itself.
-    export_begin_blocking(&app, &state, &filename, fps, duration_sec, audio)
+    export_begin_blocking(&app, &state, &output_path, fps, duration_sec, audio)
 }
 
 #[tauri::command]
@@ -1336,6 +1326,7 @@ pub async fn export_video_finish(
         let _ = fs::remove_file(&session.tmp_file);
         return Err(format!("export_failed: {tail}"));
     }
+    let _ = fs::remove_file(&session.final_file);
     fs::rename(&session.tmp_file, &session.final_file)
         .map_err(|e| format!("export_failed: cannot store export: {e}"))?;
     Ok(ExportVideoResult {
