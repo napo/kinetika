@@ -3,6 +3,7 @@
 
 mod engine;
 mod model;
+mod remote;
 mod stream;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -30,7 +31,8 @@ pub fn run() {
             engine::export_video_cancel,
             engine::scan_folder,
             stream::register_video_url,
-            model::download_model
+            model::download_model,
+            remote::download_video_url
         ])
         .run(tauri::generate_context!())
         .expect("Kinetika could not start");

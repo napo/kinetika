@@ -36,6 +36,8 @@ export interface RecentVideo {
   name: string;
   /** Absolute path (desktop only; null on web, cannot reopen by path). */
   path: string | null;
+  /** Original http(s) URL when opened by URL; reopenable anywhere. */
+  url: string | null;
   durationSec: number | null;
   width: number | null;
   height: number | null;
@@ -72,7 +74,12 @@ export interface FolderVideoEntry {
 
 export type LibrarySort = 'date' | 'name';
 
-export function recentVideoKey(name: string, path: string | null): string {
+export function recentVideoKey(
+  name: string,
+  path: string | null,
+  url: string | null = null,
+): string {
+  if (url) return `url:${url}`;
   return path ? `path:${path}` : `name:${name.toLowerCase()}`;
 }
 
@@ -102,14 +109,15 @@ function boundList<T extends { thumbnail: string | null }>(list: T[]): T[] {
  */
 export function upsertRecentVideo(
   list: readonly RecentVideo[],
-  entry: Omit<RecentVideo, 'key'> & { key?: string },
+  entry: Omit<RecentVideo, 'key' | 'url'> & { key?: string; url?: string | null },
 ): RecentVideo[] {
-  const key = entry.key ?? recentVideoKey(entry.name, entry.path);
+  const key = entry.key ?? recentVideoKey(entry.name, entry.path, entry.url);
   const previous = list.find((item) => item.key === key);
   const merged: RecentVideo = {
     key,
     name: entry.name,
     path: entry.path,
+    url: entry.url ?? previous?.url ?? null,
     durationSec: entry.durationSec ?? previous?.durationSec ?? null,
     width: entry.width ?? previous?.width ?? null,
     height: entry.height ?? previous?.height ?? null,
@@ -228,10 +236,12 @@ export function parseRecentVideos(raw: string | null): RecentVideo[] {
       const name = record && asString(record.name);
       if (!record || !name) continue;
       const path = asString(record.path);
+      const url = asString(record.url);
       list.push({
-        key: asString(record.key) ?? recentVideoKey(name, path),
+        key: asString(record.key) ?? recentVideoKey(name, path, url),
         name,
         path,
+        url,
         durationSec: asNumber(record.durationSec),
         width: asNumber(record.width),
         height: asNumber(record.height),

@@ -42,6 +42,7 @@ export interface LibraryProps {
   sessionSecondName: string | null;
   onClose: () => void;
   onOpenVideo: () => void;
+  onOpenUrl?: () => void;
   onOpenRecentVideo: (video: RecentVideo) => void;
   onRemoveRecentVideo: (key: string) => void;
   onOpenRecentProject: (project: RecentProject) => void;
@@ -181,6 +182,11 @@ export function LibraryView(props: LibraryProps) {
           <button type="button" className="primary" onClick={props.onOpenVideo}>
             {t('openVideo')}
           </button>
+          {props.onOpenUrl && (
+            <button type="button" onClick={props.onOpenUrl}>
+              {t('openUrl.open')}
+            </button>
+          )}
           {props.hasVideo && (
             <button type="button" onClick={props.onClose}>
               {t('library.close')}
@@ -252,7 +258,7 @@ export function LibraryView(props: LibraryProps) {
             <div className="library-card-wrap" key={video.key}>
               <div
                 className={missing ? 'library-card library-card-missing' : 'library-card'}
-                title={video.path ?? video.name}
+                title={video.url ?? video.path ?? video.name}
               >
                 {video.thumbnail ? (
                   <img className="library-thumb" src={video.thumbnail} alt="" />
@@ -265,6 +271,7 @@ export function LibraryView(props: LibraryProps) {
                     formatDuration(video.durationSec),
                     video.width && video.height ? `${video.width}×${video.height}` : null,
                     video.hasProject ? t('library.hasProject') : null,
+                    video.url ? t('library.fromUrl') : null,
                   ]
                     .filter(Boolean)
                     .join(' · ')}
@@ -274,7 +281,10 @@ export function LibraryView(props: LibraryProps) {
                     date: dateFormat.format(video.lastOpenedAt),
                   })}
                 </span>
-                {!props.desktop && !missing && (
+                {video.url && !missing && (
+                  <span className="library-meta">{t('library.cardUrl')}</span>
+                )}
+                {!props.desktop && !video.url && !missing && (
                   <span className="library-meta">
                     {video.hasProject
                       ? t(props.fileAccess

@@ -741,3 +741,8 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
   text-decoration: none;
   color: inherit;
 }
+
+/* Open-by-URL dialog (reuses the About backdrop/dialog shell). */
+.open-url-dialog { max-width: 560px; }
+.open-url-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+.open-url-field input { width: 100%; box-sizing: border-box; padding: 9px 11px; }

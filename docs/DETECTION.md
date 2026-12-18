@@ -3,12 +3,25 @@ SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
 SPDX-License-Identifier: CC-BY-4.0
 -->
 
-# Automatic detection (YOLO / ONNX)
+# Automatic detection (YOLO / ONNX + moving ball)
 
 Kinetika can find people and the ball automatically and turn the
 detections into ordinary, editable tracks. This is the first feature
 beyond Kinovea parity; it is generic (any sport, COCO classes), local
 (no uploads), and CPU-first.
+
+Two methods, selectable in the panel (default: both):
+
+- **YOLO model** — people and sports ball from a curated ONNX model.
+- **Moving ball** — a dedicated classic-CV detector (below) for the
+  common case where the nano COCO model cannot see the ball at all.
+  Verified on the maintainer's real 854x480 volleyball video
+  (2026-12-18): YOLO11n at 960px input + 2x2 tiling, threshold 0.15
+  gave people 63 detections (max confidence 0.88) and ball **0**
+  (max confidence 0.00) over 5 sampled frames. A small, fast,
+  blurred ball is below what the nano model can represent; tiling
+  and thresholds do not fix that, so Kinetika does not pretend
+  they do — it offers a detector built for the physics instead.
 
 ## How it works
 
@@ -97,3 +110,48 @@ when detection is first used, never at app startup.
   long ranges, not inference.
 - Event markers are heuristics with declared thresholds, not
   sport-specific event recognition.
+
+## Moving-ball detector (no model)
+
+Classic computer vision on CPU (`src/core/ballMotion.ts`, pure and
+tested), no download and no GPU:
+
+1. **Background model.** Per-pixel median over the sampled frames
+   (analysis downscaled to at most 640px wide, at most 300 frames).
+   Foreground is `|frame - background|` above a sensitivity
+   threshold. When YOLO also runs, pixels inside its person boxes
+   are excluded so bodies and limbs do not compete.
+2. **Ball-like blobs.** Connected components filtered by diameter
+   (configurable, default 6-42px in original-frame pixels), aspect
+   (a fast ball is a short streak, up to ~3.5:1) and fill, scored
+   by compactness, size plausibility and contrast.
+3. **Parabolic linking.** A ball in flight follows x(t) linear and
+   y(t) quadratic with downward gravity. A deterministic RANSAC
+   over candidate triples finds flight segments; density, blob
+   quality, size-constancy and total-travel gates reject limb
+   motion and near-stationary arcs. Bounces/touches end one
+   segment and start the next (up to 3). Confidence combines blob
+   score and fit residuals; measured samples are `auto`, gaps are
+   flagged `interpolated`. Diagnostics (candidates, flights,
+   measured points) are always shown — zero is a reported result.
+
+Synthetic verification (854x480, 12px ball, cluttered background,
+two moving person rectangles): trajectory recovered with mean
+error under 2% of frame width and residual under 14px, with and
+without YOLO person boxes; static scene and persons-only scene
+produce no track.
+
+### Moving-ball limits, honestly
+
+- It finds **flights**, not balls: a held, carried or rolling ball
+  has no parabola and is not tracked. Use template tracking or
+  manual points there.
+- A mostly static camera is assumed; strong camera pan/zoom turns
+  the whole scene into foreground. Camera-motion compensation
+  helps annotations, not this detector yet.
+- Other small fast objects (a shoe, a hand detached from its
+  person box, another ball) can form a plausible parabola; tracks
+  stay editable and confidence is shown for exactly this reason.
+- Sampling matters: at 2 samples/s a 0.5s flight is 1-2 points and
+  cannot be linked; 8-15 samples/s on an A-B loop is the sweet
+  spot. The panel diagnostics say how many candidates were seen.

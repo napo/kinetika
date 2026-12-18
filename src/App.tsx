@@ -151,10 +151,17 @@ import {
   isTauri,
   looksLikeVideo,
   pickFolderNative,
+  downloadVideoUrlToCache,
   pickVideoNative,
   sourceFromFile,
   sourceFromPath,
+  sourceFromUrl,
 } from './platform/openVideo';
+import {
+  formatUrlSize,
+  probeVideoUrl,
+  validateVideoUrl,
+} from './core/openUrl';
 import {
   filterFolderEntries,
   recentVideoKey,
@@ -297,6 +304,11 @@ import {
   type ClassDiagnostics,
   type FrameDetections,
 } from './core/detection';
+import {
+  detectBallMotion,
+  motionSegmentsToTracks,
+  type MotionFrame,
+} from './core/ballMotion';
 import {
   cacheModel,
   clearCachedModel,
@@ -807,6 +819,15 @@ export default function App() {
   const [detectDiagnostics, setDetectDiagnostics] = useState<{
     classes: ClassDiagnostics[]; frames: number;
   } | null>(null);
+  // Dedicated motion ball detector: classic CV + parabolic flight,
+  // for balls the COCO model cannot see at all. No model needed.
+  const [detectMethod, setDetectMethod] = useState<'yolo' | 'motion' | 'both'>('both');
+  const [detectSensitivity, setDetectSensitivity] = useState(0.5);
+  const [detectMinBallPx, setDetectMinBallPx] = useState(6);
+  const [detectMaxBallPx, setDetectMaxBallPx] = useState(42);
+  const [motionDiagnostics, setMotionDiagnostics] = useState<{
+    candidates: number; frames: number; segments: number; inliers: number;
+  } | null>(null);
   const detectSessionRef = useRef<DetectionSession | null>(null);
   const detectCancelRef = useRef(false);
   const detectModelInputRef = useRef<HTMLInputElement | null>(null);
@@ -865,6 +886,14 @@ export default function App() {
   // Phase 9a library/workspace state. The library is the home view:
   // shown on launch and reachable anytime from rail/topbar/palette.
   const [libraryOpen, setLibraryOpen] = useState(true);
+  // Open-by-URL dialog (remote http(s) videos).
+  const [openUrlOpen, setOpenUrlOpen] = useState(false);
+  const [openUrlValue, setOpenUrlValue] = useState('');
+  const [openUrlBusy, setOpenUrlBusy] = useState(false);
+  const [openUrlError, setOpenUrlError] = useState<string | null>(null);
+  const [openUrlStreamAnyway, setOpenUrlStreamAnyway] = useState(false);
+  const [openUrlDownload, setOpenUrlDownload] = useState(false);
+  const [openUrlProgress, setOpenUrlProgress] = useState<number | null>(null);
   /** Recent videos whose file was not found on the last open attempt. */
   const [missingVideoKeys, setMissingVideoKeys] = useState<ReadonlySet<string>>(
     new Set(),
@@ -1508,11 +1537,12 @@ export default function App() {
       hasProject: boolean,
       pane: PaneId,
     ) => {
-      const key = recentVideoKey(videoSource.name, videoSource.path ?? null);
+      const key = recentVideoKey(videoSource.name, videoSource.path ?? null, videoSource.remoteUrl ?? null);
       setRecentVideos((prev) =>
         upsertRecentVideo(prev, {
           name: videoSource.name,
           path: videoSource.path ?? null,
+          url: videoSource.remoteUrl ?? null,
           durationSec: Number.isFinite(videoMeta.duration) ? videoMeta.duration : null,
           width: videoMeta.width || null,
           height: videoMeta.height || null,
@@ -1554,6 +1584,7 @@ export default function App() {
             upsertRecentVideo(prev, {
               name: videoSource.name,
               path: videoSource.path ?? null,
+              url: videoSource.remoteUrl ?? null,
               durationSec: null, width: null, height: null,
               thumbnail,
               lastOpenedAt:
@@ -1724,12 +1755,119 @@ export default function App() {
   );
 
   /** Analysis first; the video file only when truly needed. */
+  /**
+   * Open a remote http(s) video by URL. Probe first (CORS/range/
+   * content type) so failures are diagnosed precisely instead of a
+   * black player: CORS-open streams with capture; non-CORS can
+   * stream playback-only on web, or download to the desktop cache
+   * where the FFmpeg engine treats it like a local file.
+   */
+  const openFromUrl = useCallback(
+    async (rawUrl: string, options: { download?: boolean; streamAnyway?: boolean } = {}) => {
+      const validation = validateVideoUrl(rawUrl);
+      if (!validation.ok) {
+        setOpenUrlError(t(
+          validation.reason === 'empty'
+            ? 'openUrl.errorEmpty'
+            : validation.reason === 'scheme'
+              ? 'openUrl.errorScheme'
+              : 'openUrl.errorInvalid',
+        ));
+        setOpenUrlStreamAnyway(false);
+        return false;
+      }
+      const { url, name } = validation;
+      setOpenUrlBusy(true);
+      setOpenUrlError(null);
+      setOpenUrlStreamAnyway(false);
+      setOpenUrlProgress(null);
+      try {
+        if (options.download && isTauri()) {
+          const downloaded = await downloadVideoUrlToCache(
+            url,
+            name,
+            (fraction) => setOpenUrlProgress(
+              fraction === null ? null : Math.round(fraction * 100),
+            ),
+          );
+          const local = await sourceFromPath(downloaded.path, name);
+          loadSource({ ...local, remoteUrl: url });
+          setOpenUrlOpen(false);
+          setNotice(t('openUrl.downloaded', {
+            name,
+            size: formatUrlSize(downloaded.sizeBytes) ?? '',
+          }));
+          return true;
+        }
+        const probe = await probeVideoUrl(url);
+        if (!probe.ok) {
+          if (probe.code === 'cors_or_network' && options.streamAnyway) {
+            // Playback-only stream: no crossOrigin, capture limited.
+            loadSource(sourceFromUrl(url, name, false));
+            setOpenUrlOpen(false);
+            setNotice(t('openUrl.streamingLimited', { name }));
+            return true;
+          }
+          setOpenUrlError(t(
+            probe.code === 'http'
+              ? 'openUrl.errorHttp'
+              : probe.code === 'not_video'
+                ? 'openUrl.errorNotVideo'
+                : 'openUrl.errorCors',
+            { status: probe.httpStatus ?? '—', host: validation.host },
+          ));
+          setOpenUrlStreamAnyway(probe.code === 'cors_or_network');
+          return false;
+        }
+        loadSource(sourceFromUrl(url, name, probe.cors));
+        setOpenUrlOpen(false);
+        setNotice(t('openUrl.opened', {
+          name,
+          size: formatUrlSize(probe.contentLength) ?? '—',
+        }));
+        return true;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        setOpenUrlError(t(
+          message.startsWith('download_http')
+            ? 'openUrl.errorHttp'
+            : message === 'url_not_video'
+              ? 'openUrl.errorNotVideo'
+              : message === 'url_too_large'
+                ? 'openUrl.errorTooLarge'
+                : message === 'url_scheme'
+                  ? 'openUrl.errorScheme'
+                  : 'openUrl.errorCors',
+          { status: message.split(':')[1] ?? '—', host: validation.host },
+        ));
+        return false;
+      } finally {
+        setOpenUrlBusy(false);
+        setOpenUrlProgress(null);
+      }
+    },
+    [loadSource, t],
+  );
+
   const openRecentVideo = useCallback(
     (video: RecentVideo) => {
       const project = video.hasProject
         ? loadStoredAnalysis('video', video.key, video.name)
         : null;
       const analysisLoaded = Boolean(project);
+      if (video.url) {
+        // URL recents reopen anywhere: probe again (server/CORS may
+        // have changed), analysis snapshot already loaded above.
+        void openFromUrl(video.url).then((ok) => {
+          if (ok && analysisLoaded) {
+            setNotice(t('library.reopenMatched', { name: video.name }));
+          } else if (!ok) {
+            setOpenUrlValue(video.url as string);
+            setOpenUrlOpen(true);
+          }
+        });
+        return;
+      }
       void (async () => {
         const state = isTauri() ? 'unsupported' : await handleState(video.name);
         const plan = planReopen({
@@ -1786,7 +1924,7 @@ export default function App() {
         }
       })();
     },
-    [loadStoredAnalysis, openPathChecked, loadSource, t],
+    [loadStoredAnalysis, openPathChecked, loadSource, openFromUrl, t],
   );
 
   /** Recent project: stored snapshot first, video guided after. */
@@ -3334,7 +3472,10 @@ export default function App() {
     }
   }, [detectInputSize, detectErrorReason, t]);
 
-  const runDetection = useCallback(async (overrides?: { inputSize: number; threshold: number; tiling: boolean }) => {
+  const runDetection = useCallback(async (overrides?: {
+    inputSize?: number; threshold?: number; tiling?: boolean;
+    method?: 'yolo' | 'motion' | 'both';
+  }) => {
     const pane = activePane;
     const paneSource = pane === 'A' ? source : sourceB;
     if (!paneSource) {
@@ -3345,11 +3486,16 @@ export default function App() {
       detectCancelRef.current = true;
       return;
     }
+    const method = overrides?.method ?? detectMethod;
+    const useYolo = method !== 'motion';
+    const useMotion = method !== 'yolo';
     setDetectBusy(true);
     detectCancelRef.current = false;
     try {
-      const session = await ensureDetectSession(overrides?.inputSize ?? detectInputSize);
-      if (!session) {
+      const session = useYolo
+        ? await ensureDetectSession(overrides?.inputSize ?? detectInputSize)
+        : null;
+      if (useYolo && !session) {
         setNotice(t('detect.needModel'));
         return;
       }
@@ -3364,7 +3510,7 @@ export default function App() {
         return;
       }
       const classes: number[] = [
-        ...(detectPeople ? [PERSON_CLASS] : []),
+        ...(detectPeople || useMotion ? [PERSON_CLASS] : []),
         ...(detectBall ? [SPORTS_BALL_CLASS] : []),
       ];
       const path =
@@ -3374,6 +3520,10 @@ export default function App() {
       const videoEl = (pane === 'A' ? videoRef : videoRefB).current;
       (pane === 'A' ? playerRef : playerRefB).current?.pause();
       const frames: FrameDetections[] = [];
+      // Motion frames are kept for the background model, bounded:
+      // at most 300 evenly strided frames, whatever the range.
+      const motionFrames: MotionFrame[] = [];
+      const motionStride = Math.max(1, Math.ceil(times.length / 300));
       let totalMs = 0;
       for (let i = 0; i < times.length; i++) {
         if (detectCancelRef.current) break;
@@ -3391,66 +3541,136 @@ export default function App() {
           .catch(() => null);
         if (!frame) continue;
         const threshold = overrides?.threshold ?? detectThreshold;
-        let detections;
+        let detections: FrameDetections['detections'] = [];
         let ms = 0;
-        if (overrides?.tiling ?? detectTiling) {
-          const merged = [];
-          for (const tile of tileRects(frame.width, frame.height)) {
-            const crop = new Uint8ClampedArray(tile.width * tile.height * 4);
-            for (let y = 0; y < tile.height; y++) {
-              const src = ((tile.y + y) * frame.width + tile.x) * 4;
-              crop.set(frame.data.subarray(src, src + tile.width * 4), y * tile.width * 4);
+        if (session) {
+          if (overrides?.tiling ?? detectTiling) {
+            const merged = [];
+            for (const tile of tileRects(frame.width, frame.height)) {
+              const crop = new Uint8ClampedArray(tile.width * tile.height * 4);
+              for (let y = 0; y < tile.height; y++) {
+                const src = ((tile.y + y) * frame.width + tile.x) * 4;
+                crop.set(frame.data.subarray(src, src + tile.width * 4), y * tile.width * 4);
+              }
+              const part = await session.detect(crop, tile.width, tile.height, threshold, classes);
+              ms += part.ms;
+              merged.push(...offsetTileDetections(part.detections, tile, frame.width, frame.height));
             }
-            const part = await session.detect(crop, tile.width, tile.height, threshold, classes);
-            ms += part.ms;
-            merged.push(...offsetTileDetections(part.detections, tile, frame.width, frame.height));
+            detections = nonMaxSuppression(merged);
+          } else {
+            const part = await session.detect(
+              frame.data, frame.width, frame.height, threshold, classes,
+            );
+            detections = part.detections;
+            ms = part.ms;
           }
-          detections = nonMaxSuppression(merged);
-        } else {
-          const part = await session.detect(
-            frame.data, frame.width, frame.height, threshold, classes,
-          );
-          detections = part.detections;
-          ms = part.ms;
         }
         totalMs += ms;
         frames.push({ time: at, detections });
+        if (useMotion && i % motionStride === 0) {
+          motionFrames.push({
+            time: at,
+            data: new Uint8ClampedArray(frame.data),
+            width: frame.width,
+            height: frame.height,
+            personBoxes: detections.filter((d) => d.classId === PERSON_CLASS),
+          });
+        }
         setDetectProgress({ done: i + 1, total: times.length, ms: totalMs / (i + 1) });
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
-      setDetectDiagnostics({
-        classes: summarizeDetections(frames, [PERSON_CLASS, SPORTS_BALL_CLASS]),
-        frames: frames.length,
-      });
-      const associated = associateDetections(frames, paneFps, { minSamples: detectMinSamples });
-      if (associated.length === 0) {
-        setNotice(t('detect.none'));
-        return;
+      if (useYolo) {
+        setDetectDiagnostics({
+          classes: summarizeDetections(frames, [PERSON_CLASS, SPORTS_BALL_CLASS]),
+          frames: frames.length,
+        });
       }
+      const associated = useYolo
+        ? associateDetections(frames, paneFps, { minSamples: detectMinSamples })
+        : [];
       const className = (classId: number) =>
         classId === PERSON_CLASS
           ? t('detect.classNamePerson')
           : classId === SPORTS_BALL_CLASS
             ? t('detect.classNameBall')
             : `class ${classId}`;
-      const newTracks = detectionTracksToTracks(
+      const yoloTracks = detectionTracksToTracks(
         associated,
         (classId, index) => t('detect.trackName', { className: className(classId), index }),
         activeBundle.tracks.length,
       );
+      // Motion ball segments, deduplicated against a YOLO ball
+      // track that already follows the same flight.
+      let motionTracks: Track[] = [];
+      let motionMeasured = 0;
+      if (useMotion) {
+        const motion = detectBallMotion(motionFrames, paneFps, {
+          sensitivity: detectSensitivity,
+          minBallPx: detectMinBallPx,
+          maxBallPx: detectMaxBallPx,
+          minSamples: Math.max(4, detectMinSamples),
+        });
+        setMotionDiagnostics({
+          candidates: motion.diagnostics.candidates,
+          frames: motion.diagnostics.frames,
+          segments: motion.segments.length,
+          inliers: motion.diagnostics.inliers,
+        });
+        const yoloBall = associated.filter((entry) => entry.classId === SPORTS_BALL_CLASS);
+        const freshSegments = motion.segments.filter((segment) => {
+          const measured = segment.samples.filter((sample) => sample.source === 'auto');
+          return !yoloBall.some((entry) => {
+            const theirs = entry.samples.filter((sample) => sample.source === 'auto');
+            let compared = 0;
+            let distance = 0;
+            for (const sample of measured) {
+              const nearest = theirs.reduce((best, other) =>
+                Math.abs(other.time - sample.time) < Math.abs(best.time - sample.time) ? other : best,
+              theirs[0] as typeof theirs[number]);
+              if (nearest && Math.abs(nearest.time - sample.time) < 0.2) {
+                compared += 1;
+                distance += Math.hypot(
+                  nearest.point.x - sample.point.x,
+                  nearest.point.y - sample.point.y,
+                );
+              }
+            }
+            return compared >= 3 && distance / compared < 0.03;
+          });
+        });
+        motionTracks = motionSegmentsToTracks(
+          freshSegments,
+          (index) => t('detect.motionTrackName', { index }),
+          activeBundle.tracks.length + yoloTracks.length,
+        );
+        motionMeasured = freshSegments.reduce(
+          (sum, segment) => sum + segment.samples.filter((sample) => sample.source === 'auto').length,
+          0,
+        );
+      }
+      const newTracks = [...yoloTracks, ...motionTracks];
+      if (newTracks.length === 0) {
+        setNotice(t(useMotion && !useYolo ? 'detect.motionNone' : 'detect.none'));
+        return;
+      }
       pushHistory(pane);
       updateBundle(pane, (bundle) => ({
         ...bundle,
         tracks: [...bundle.tracks, ...newTracks],
         selectedTrackId: newTracks[0]?.id ?? bundle.selectedTrackId,
       }));
-      const events = heuristicEvents(
-        associated.map((entry, i) => ({
+      const events = heuristicEvents([
+        ...associated.map((entry, i) => ({
           classId: entry.classId,
-          name: newTracks[i]?.name ?? '',
+          name: yoloTracks[i]?.name ?? '',
           samples: entry.samples,
         })),
-      );
+        ...motionTracks.map((track) => ({
+          classId: SPORTS_BALL_CLASS,
+          name: track.name,
+          samples: track.samples,
+        })),
+      ]);
       if (pane === 'A' && events.length > 0) {
         setKeyframes((prev) => {
           let next = prev;
@@ -3470,7 +3690,7 @@ export default function App() {
       const measured = associated.reduce(
         (sum, entry) => sum + entry.samples.filter((s) => s.source === 'auto').length,
         0,
-      );
+      ) + motionMeasured;
       setNotice(t('detect.done', {
         tracks: newTracks.length,
         samples: measured,
@@ -3483,9 +3703,10 @@ export default function App() {
       setDetectProgress(null);
     }
   }, [
-    activePane, source, sourceB, detectBusy, ensureDetectSession, duration,
+    activePane, source, sourceB, detectBusy, detectMethod, ensureDetectSession, duration,
     durationB, fps, fpsB, detectLoopOnly, range, detectSampleFps,
-    detectPeople, detectBall, detectThreshold, detectTiling, detectMinSamples, detectInputSize, activeBundle.tracks.length,
+    detectPeople, detectBall, detectThreshold, detectTiling, detectMinSamples, detectInputSize,
+    detectSensitivity, detectMinBallPx, detectMaxBallPx, activeBundle.tracks.length,
     pushHistory, updateBundle, detectErrorReason, t,
   ]);
 
@@ -6108,6 +6329,11 @@ export default function App() {
   const commands: PaletteCommand[] = [
     { id: 'open', label: t('command.openVideo'), run: () => void openPicker() },
     {
+      id: 'open-url',
+      label: t('command.openUrl'),
+      run: () => { setOpenUrlError(null); setOpenUrlOpen(true); },
+    },
+    {
       id: 'theme-kinetika',
       label: t('command.themeKinetika'),
       run: () => patchA11y({ theme: 'kinetika' }),
@@ -6614,6 +6840,12 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => { setOpenUrlError(null); setOpenUrlOpen(true); }}
+          >
+            {t('openUrl.open')}
+          </button>
+          <button
+            type="button"
             className={libraryOpen ? 'active' : ''}
             onClick={() => setLibraryOpen((open) => !open)}
             aria-pressed={libraryOpen}
@@ -6744,6 +6976,7 @@ export default function App() {
               sessionSecondName={savedSession?.videoB?.name ?? null}
               onClose={() => setLibraryOpen(false)}
               onOpenVideo={() => void openPicker()}
+              onOpenUrl={() => { setOpenUrlError(null); setOpenUrlOpen(true); }}
               onOpenRecentVideo={openRecentVideo}
               onRemoveRecentVideo={(key) => {
                 dropAnalysisSnapshot('video', key);
@@ -8573,6 +8806,47 @@ export default function App() {
               <div className="detect-panel">
                 <h4>{t('detect.title')}</h4>
                 <p className="hint-text">{t('detect.hint')}</p>
+                <label className="field">
+                  {t('detect.method')}
+                  <select
+                    value={detectMethod}
+                    onChange={(e) => setDetectMethod(e.target.value as 'yolo' | 'motion' | 'both')}
+                  >
+                    <option value="both">{t('detect.methodBoth')}</option>
+                    <option value="yolo">{t('detect.methodYolo')}</option>
+                    <option value="motion">{t('detect.methodMotion')}</option>
+                  </select>
+                </label>
+                {detectMethod !== 'yolo' && (
+                  <>
+                    <p className="hint-text">{t('detect.motionHint')}</p>
+                    <label className="field">
+                      {t('detect.motionSensitivity')}
+                      <select value={detectSensitivity} onChange={(e) => setDetectSensitivity(Number(e.target.value))}>
+                        <option value={0.3}>{t('detect.sensitivityLow')}</option>
+                        <option value={0.5}>{t('detect.sensitivityMedium')}</option>
+                        <option value={0.7}>{t('detect.sensitivityHigh')}</option>
+                        <option value={0.9}>{t('detect.sensitivityMax')}</option>
+                      </select>
+                    </label>
+                    <label className="field">
+                      {t('detect.motionMinPx')}
+                      <select value={detectMinBallPx} onChange={(e) => setDetectMinBallPx(Number(e.target.value))}>
+                        {[4, 6, 8, 12].map((v) => (
+                          <option key={v} value={v}>{v}px</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      {t('detect.motionMaxPx')}
+                      <select value={detectMaxBallPx} onChange={(e) => setDetectMaxBallPx(Number(e.target.value))}>
+                        {[24, 32, 42, 60, 90].map((v) => (
+                          <option key={v} value={v}>{v}px</option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
                 {detectModelName ? (
                   <p className="hint-text" role="status">
                     {detectProvider
@@ -8768,9 +9042,30 @@ export default function App() {
                           >
                             {t('detect.retrySmallBall')}
                           </button>
+                          <button
+                            type="button"
+                            disabled={detectBusy}
+                            onClick={() => {
+                              setDetectMethod('both');
+                              void runDetection({ method: 'both' });
+                            }}
+                          >
+                            {t('detect.retryMotion')}
+                          </button>
                         </>
                       )}
                   </>
+                )}
+                {motionDiagnostics && (
+                  <p className="hint-text" role="status">
+                    {t('detect.motionDiagnostics', {
+                      candidates: motionDiagnostics.candidates,
+                      frames: motionDiagnostics.frames,
+                      segments: motionDiagnostics.segments,
+                      inliers: motionDiagnostics.inliers,
+                    })}
+                    {motionDiagnostics.segments === 0 && ` ${t('detect.motionNoneHint')}`}
+                  </p>
                 )}
               </div>
             </div>
@@ -10419,6 +10714,85 @@ export default function App() {
       </section>
       )}
 
+      {openUrlOpen && (
+        <div className="about-backdrop" role="presentation">
+          <div
+            className="about-dialog open-url-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('openUrl.title')}
+          >
+            <div className="about-header">
+              <h2>{t('openUrl.title')}</h2>
+              <button
+                type="button"
+                aria-label={t('openUrl.cancel')}
+                onClick={() => setOpenUrlOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="hint-text">{t('openUrl.hint')}</p>
+            <label className="field open-url-field">
+              {t('openUrl.label')}
+              <input
+                type="url"
+                value={openUrlValue}
+                placeholder={t('openUrl.placeholder')}
+                autoFocus
+                onChange={(e) => setOpenUrlValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !openUrlBusy) {
+                    void openFromUrl(openUrlValue, { download: openUrlDownload });
+                  }
+                  if (e.key === 'Escape') setOpenUrlOpen(false);
+                }}
+              />
+            </label>
+            {isTauri() && (
+              <label className="field">
+                <input
+                  type="checkbox"
+                  checked={openUrlDownload}
+                  onChange={(e) => setOpenUrlDownload(e.target.checked)}
+                />
+                {t('openUrl.downloadCache')}
+              </label>
+            )}
+            <p className="hint-text">{t('openUrl.limits')}</p>
+            {openUrlError && (
+              <p className="error" role="alert">{openUrlError}</p>
+            )}
+            {openUrlProgress !== null && (
+              <p className="hint-text" role="status">
+                {t('openUrl.downloading', { percent: openUrlProgress })}
+              </p>
+            )}
+            <div className="group">
+              <button
+                type="button"
+                className="primary"
+                disabled={openUrlBusy}
+                onClick={() => void openFromUrl(openUrlValue, { download: openUrlDownload })}
+              >
+                {openUrlBusy ? t('openUrl.checking') : t('openUrl.submit')}
+              </button>
+              {openUrlStreamAnyway && (
+                <button
+                  type="button"
+                  disabled={openUrlBusy}
+                  onClick={() => void openFromUrl(openUrlValue, { streamAnyway: true })}
+                >
+                  {t('openUrl.streamAnyway')}
+                </button>
+              )}
+              <button type="button" onClick={() => setOpenUrlOpen(false)}>
+                {t('openUrl.cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {aboutOpen && <AboutView onClose={() => setAboutOpen(false)} />}
       {paletteOpen && (
         <CommandPalette

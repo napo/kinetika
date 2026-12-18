@@ -476,6 +476,15 @@ Phase 8 is complete; version 0.8.0.
   web the browser cannot reopen files by path, so the card keeps
   metadata/thumbnail and asks to pick the file again — stated in
   the UI. Recent projects reopen through the project file picker.
+- **Open from URL**: a direct http(s) video link (topbar, library,
+  command palette) streams in place and lands in recents with its
+  URL, reopenable anywhere. The link is probed first (HEAD/range)
+  so HTTP errors, HTML share pages and CORS blocks are diagnosed
+  precisely instead of a black player. CORS-open servers allow
+  frame capture while streaming; without CORS playback still
+  works but capture is limited, and on desktop the video can be
+  downloaded to the app-data cache (bounded, URL-keyed) where the
+  FFmpeg engine treats it like a local file.
 - **Favorite folders** (desktop): add/remove folders; video files
   are listed by a bounded Rust scan (two levels deep, at most 500
   entries, hidden files and symlinks skipped, only user-chosen

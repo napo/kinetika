@@ -28,6 +28,7 @@ function video(name: string, at: number, extra: Partial<RecentVideo> = {}): Rece
     key: `name:${name.toLowerCase()}`,
     name,
     path: null,
+    url: null,
     durationSec: 10,
     width: 1280,
     height: 720,
@@ -39,6 +40,26 @@ function video(name: string, at: number, extra: Partial<RecentVideo> = {}): Rece
 }
 
 describe('recent videos store logic', () => {
+  it('URL recents dedupe by URL and survive serialization', () => {
+    let list = upsertRecentVideo([], {
+      name: 'rallies1.mp4', path: null,
+      url: 'https://napo.github.io/volleyreplay3d/rallies1.mp4',
+      durationSec: 60, width: 1280, height: 720,
+      thumbnail: null, lastOpenedAt: 1, hasProject: false,
+    });
+    list = upsertRecentVideo(list, {
+      name: 'rallies1.mp4', path: null,
+      url: 'https://napo.github.io/volleyreplay3d/rallies1.mp4',
+      durationSec: null, width: null, height: null,
+      thumbnail: null, lastOpenedAt: 2, hasProject: true,
+    });
+    expect(list).toHaveLength(1);
+    expect(list[0]?.key).toBe('url:https://napo.github.io/volleyreplay3d/rallies1.mp4');
+    expect(list[0]?.durationSec).toBe(60);
+    const parsed = parseRecentVideos(JSON.stringify(list));
+    expect(parsed[0]?.url).toBe('https://napo.github.io/volleyreplay3d/rallies1.mp4');
+  });
+
   it('dedupes by path, newest first, keeping thumbnail and project flag', () => {
     const thumb = 'data:image/jpeg;base64,abc';
     let list = upsertRecentVideo([], {

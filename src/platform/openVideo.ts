@@ -74,3 +74,47 @@ export async function sourceFromPath(path: string, name?: string): Promise<Video
   }
   return { name: displayName, url: await assetUrlForPath(path), path };
 }
+
+/** Playable source for a remote http(s) video URL. */
+export function sourceFromUrl(
+  url: string,
+  name: string,
+  corsCapture: boolean,
+): VideoSource {
+  return { name, url, remoteUrl: url, corsCapture };
+}
+
+export interface DownloadedVideo {
+  path: string;
+  sizeBytes: number;
+  fromCache: boolean;
+}
+
+/**
+ * Desktop only: download a remote video into the app-data cache
+ * (Rust, no CORS) so FFmpeg capture/proxy/export work like a local
+ * file. Progress via `video-download-progress` events. Throws
+ * stable codes for i18n mapping.
+ */
+export async function downloadVideoUrlToCache(
+  url: string,
+  name: string,
+  onProgress: (fraction: number | null) => void,
+): Promise<DownloadedVideo> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<{ received: number; total: number | null }>(
+    'video-download-progress',
+    (event) => {
+      const { received, total } = event.payload;
+      onProgress(total && total > 0 ? received / total : null);
+    },
+  ).catch(() => null);
+  try {
+    return await invoke<DownloadedVideo>('download_video_url', { url, name });
+  } catch (error) {
+    throw new Error(typeof error === 'string' ? error : 'download_unknown');
+  } finally {
+    unlisten?.();
+  }
+}

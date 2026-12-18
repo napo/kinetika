@@ -22,6 +22,11 @@ export class Html5Player implements VideoPlayer {
   load(source: VideoSource): void {
     this.revoke();
     if (source.url.startsWith('blob:')) this.objectUrl = source.url;
+    // CORS-open remote videos load anonymously so canvas capture
+    // can read frames; non-CORS streams must NOT set crossOrigin
+    // or the load itself would be blocked (playback-only instead).
+    if (source.corsCapture) this.el.crossOrigin = 'anonymous';
+    else this.el.removeAttribute('crossorigin');
     this.el.src = source.url;
     this.el.load();
   }

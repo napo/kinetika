@@ -17,6 +17,15 @@ export interface VideoSource {
   url: string;
   /** Absolute path when known (Tauri desktop), for the future FFmpeg engine. */
   path?: string;
+  /** Original http(s) URL when opened by URL (library reopen). */
+  remoteUrl?: string;
+  /**
+   * True when the remote server allows CORS reads, so the media
+   * element loads with crossOrigin=anonymous and canvas capture
+   * (tracking/detection/thumbnails) can read pixels. False/absent
+   * for local sources and non-CORS streams (playback only).
+   */
+  corsCapture?: boolean;
 }
 
 export interface VideoMetadata {
