@@ -27,19 +27,19 @@ Kinovea is functional inspiration only; no Kinovea code is copied
   (template matching today, detection tomorrow), the UI says so and
   keeps the human in control.
 
-## Where we are (phases 1-5, done)
+## Where we are (phases 1-7, done)
 
 | Area | Kinovea | Kinetika today |
 | --- | --- | --- |
-| Playback | slow motion, frame step, loop, deinterlace | slow motion, frame step, A-B loop, frame-accurate FFmpeg stills, 720p proxy |
-| Observation | zoom, pan, mirror, rotate, image adjust | missing |
-| Drawings | line, arrow, cross, angle, circle, rectangle, polygon, pencil, text, grid, stopwatch, counter, custom tools | marker, measured line, angle, freehand, text |
-| Keyframes | key images with comments, thumbnails, slideshow | annotation visibility windows only |
+| Playback | slow motion, frame step, loop, deinterlace | slow motion, frame step, A-B loop, frame-accurate FFmpeg stills, 720p proxy; per-pane yadif deinterlace in stills/proxy/export (7b, desktop) |
+| Observation | zoom, pan, mirror, rotate, image adjust | done in phase 6a |
+| Drawings | line, arrow, cross, angle, circle, rectangle, polygon, pencil, text, grid, stopwatch, counter, custom tools | all but custom tools (phase 9) and grid-as-drawing (calibration grid exists) |
+| Keyframes | key images with comments, thumbnails, slideshow | key images with comments + thumbnails (6b); contact sheet + PDF report (7a); slideshow video + pause-on-keyframe captions (7b) |
 | Calibration | line calibration, plane calibration, perspective grid | plane calibration (homography, sport presets), projected grid, top-down view |
 | Tracking | manual and semi-automatic point tracking, trajectories | manual + template-matching tracking, trajectories, speed chart |
 | Kinematics | linear and angular kinematics, graphs | linear velocity/acceleration, speed chart |
 | Comparison | dual screen, synchronization, overlay | two videos, anchor sync, rate ratio, overlay/difference layouts |
-| Export | annotated video, images, image sequences, spreadsheets, project file | project JSON, CSV |
+| Export | annotated video, images, image sequences, spreadsheets, project file | frame/keyframe/sequence images, contact sheet, PDF report, XLSX, project JSON, CSV (7a); annotated MP4/WebM with baked speed and keyframe pauses (7b); compare composite deferred |
 | Library | file explorer, recent files, workspaces | missing |
 | Capture | camera capture, delayed replay | missing |
 
@@ -71,24 +71,50 @@ screenshots, CI on the three platforms), like phases 1-5.
 
 ### Phase 6 — new shell, observation, keyframes, missing tools
 
-- UX shell: tool rail, modes, contextual inspector, timeline lanes,
-  command palette, focus mode.
-- Observation: zoom/pan with minimap, mirror, rotate, brightness /
-  contrast, deinterlace option through the FFmpeg engine.
-- Keyframes: mark key images with comment and thumbnail, jump
-  between them, timeline lane.
-- Drawing tools: arrow, cross, circle/ellipse, rectangle, polygon,
-  stopwatch, counter; per-annotation style (color, width, opacity,
-  label) edited in the inspector.
+- **6a (done)**: UX shell — tool rail, modes (Observe, Annotate,
+  Measure, Compare, Export), contextual inspector, timeline lanes
+  (annotations, tracks), command palette (Ctrl/Cmd+K), focus mode.
+- **6a (done)**: observation per pane — zoom 1x-8x at the cursor,
+  pan (hand tool / Alt+drag / middle mouse), minimap, mirror, rotate
+  in 90-degree steps, brightness/contrast, exact inverse pointer
+  mapping for drawing/tracking/calibration.
+- **6b (done, v0.6.0)**: keyframes — mark key images (`K`) with
+  editable comment and bounded thumbnail, inspector strip, `[` / `]`
+  navigation, timeline lane, project JSON + CSV. Keyframes live on
+  the pane A timeline.
+- **6b (done)**: drawing tools — arrow, cross, circle/ellipse,
+  rectangle (measured dimensions), polygon, stopwatch (live elapsed,
+  start/stop from playhead), counter (+/- shortcuts); per-annotation
+  style (color, width, opacity, label) in the inspector, applied to
+  the selection and as defaults.
+- **Deinterlace** shipped in phase 7b as an FFmpeg-engine option
+  (see below), not as a display-only toggle.
 
 ### Phase 7 — export
 
-- Annotated video export (MP4, chosen range, slow motion baked in or
-  real-time, annotations/trajectories rendered), through FFmpeg.
-- Frame PNG export, image sequence export, keyframe slideshow
-  (images and a printable PDF report).
-- Spreadsheet export (XLSX) alongside CSV; project file kept as the
-  single source of truth.
+- **7a (done)**: frame PNG/JPEG export at native resolution with the
+  overlay composited by the same drawing code as the stage;
+  keyframe images ZIP, contact sheet PNG and printable PDF report
+  (UI language); image sequence ZIP over the A-B loop or full video
+  with progress/cancel and a 600-frame bound; XLSX spreadsheet
+  alongside CSV. Hand-rolled ZIP/PDF/XLSX writers in `src/core/`,
+  no new dependencies. View transform and brightness/contrast are
+  deliberately not baked in.
+- **7b (done, v0.7.0)**: annotated video export — A-B loop / full
+  range / keyframe slideshow, speed 0.25x-2x baked in, optional
+  1.5 s keyframe freezes with comment captions, max 1080p/720p,
+  source fps capped at 60, 36,000-frame bound, progress/cancel.
+  Desktop streams composited JPEG frames from the frontend into a
+  Rust engine session piping to FFmpeg (CPU x264 MP4 in Downloads,
+  temp file renamed on success); audio kept only for plain range
+  exports (trimmed + atempo), dropped with pauses/slideshow. Web
+  records real-time WebM via MediaRecorder, no audio, limits
+  stated in the UI. Compare composite export deferred (active
+  pane is exported). Deinterlace: per-pane yadif in stills, proxy
+  and video export, field order from probe, cache keys include
+  the flag, stored in the project JSON; playback unchanged, web
+  toggle disabled honestly. Project file stays the single source
+  of truth.
 
 ### Phase 8 — advanced measurement
 

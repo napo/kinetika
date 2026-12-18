@@ -14,6 +14,13 @@ import {
 } from './annotations';
 import type { Track, TrackSample } from './tracks';
 import {
+  MAX_COMMENT_CHARS,
+  MAX_THUMBNAIL_CHARS,
+  boundKeyframes,
+  sortKeyframes,
+  type Keyframe,
+} from './keyframes';
+import {
   isCompareLayout,
   normalizeSync,
   type CompareLayout,
@@ -49,6 +56,8 @@ export interface PaneProject {
   calibration: CalibrationPoint[];
   plane: PlaneSettings;
   tracks: Track[];
+  /** Deinterlace this video in the FFmpeg engine (phase 7b). */
+  deinterlace: boolean;
 }
 
 /** Two-video comparison state (phase 5); absent in older project files. */
@@ -75,6 +84,10 @@ export interface ProjectFile {
   tracks: Track[];
   /** Comparison state (phase 5); null in single-video projects. */
   compare: CompareProject | null;
+  /** Key images on the pane A timeline (phase 6b); absent in older files. */
+  keyframes: Keyframe[];
+  /** Deinterlace video A in the FFmpeg engine (phase 7b); absent = off. */
+  deinterlace: boolean;
 }
 
 export function emptyPaneProject(
@@ -87,6 +100,7 @@ export function emptyPaneProject(
     calibration: [],
     plane: { presetId: 'volleyball', width: 18, height: 9 },
     tracks: [],
+    deinterlace: false,
   };
 }
 
@@ -100,6 +114,8 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     plane: { presetId: 'volleyball', width: 18, height: 9 },
     tracks: [],
     compare: null,
+    keyframes: [],
+    deinterlace: false,
   };
 }
 
@@ -120,12 +136,21 @@ function parsePoint(value: unknown): Point | null {
 }
 
 const ANNOTATION_TYPES: readonly AnnotationType[] = [
-  'marker', 'line', 'angle', 'freehand', 'text',
+  'marker', 'line', 'arrow', 'cross', 'angle', 'ellipse', 'rectangle',
+  'polygon', 'freehand', 'text', 'stopwatch', 'counter',
 ];
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
 
 function parseAnnotation(value: unknown): Annotation | null {
   if (!isRecord(value)) return null;
   const { id, type, points, time, endTime, color, text } = value;
+  const lineWidth = optionalNumber(value.lineWidth);
+  const opacity = optionalNumber(value.opacity);
+  const stopwatchStart = optionalNumber(value.stopwatchStart);
+  const counterValue = optionalNumber(value.counterValue);
   if (typeof id !== 'string' || id.length === 0) return null;
   if (typeof type !== 'string' || !ANNOTATION_TYPES.includes(type as AnnotationType)) {
     return null;
@@ -145,6 +170,37 @@ function parseAnnotation(value: unknown): Annotation | null {
     endTime: endTime as number | null,
     color: typeof color === 'string' ? color : '#f5a623',
     ...(typeof text === 'string' ? { text } : {}),
+    ...(lineWidth !== undefined ? { lineWidth } : {}),
+    ...(opacity !== undefined ? { opacity } : {}),
+    ...(stopwatchStart !== undefined ? { stopwatchStart } : {}),
+    ...(value.stopwatchEnd === null ||
+    optionalNumber(value.stopwatchEnd) !== undefined
+      ? { stopwatchEnd: optionalNumber(value.stopwatchEnd) ?? null }
+      : {}),
+    ...(counterValue !== undefined ? { counterValue } : {}),
+  };
+}
+
+function parseKeyframe(value: unknown): Keyframe | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== 'string' || value.id.length === 0) return null;
+  if (typeof value.time !== 'number' || !Number.isFinite(value.time) || value.time < 0) {
+    return null;
+  }
+  const thumbnail =
+    typeof value.thumbnail === 'string' &&
+    value.thumbnail.startsWith('data:image/') &&
+    value.thumbnail.length <= MAX_THUMBNAIL_CHARS
+      ? value.thumbnail
+      : undefined;
+  return {
+    id: value.id,
+    time: value.time,
+    comment:
+      typeof value.comment === 'string'
+        ? value.comment.slice(0, MAX_COMMENT_CHARS)
+        : '',
+    ...(thumbnail ? { thumbnail } : {}),
   };
 }
 
@@ -232,6 +288,7 @@ function parsePane(value: unknown): PaneProject | null {
     tracks: Array.isArray(value.tracks)
       ? value.tracks.map(parseTrack).filter((t): t is Track => t !== null)
       : [],
+    deinterlace: value.deinterlace === true,
   };
 }
 
@@ -284,6 +341,16 @@ export function parseProject(json: string): ProjectFile | null {
     calibration,
     tracks,
     compare: parseCompare(data.compare),
+    deinterlace: data.deinterlace === true,
+    keyframes: boundKeyframes(
+      sortKeyframes(
+        Array.isArray(data.keyframes)
+          ? data.keyframes
+              .map(parseKeyframe)
+              .filter((k): k is Keyframe => k !== null)
+          : [],
+      ),
+    ),
   };
 }
 
@@ -309,17 +376,21 @@ function fmt(value: number, digits = 4): string {
 
 /**
  * CSV export: one row per annotation point, with image coordinates,
- * plane meters (when calibrated) and the annotation measurement.
+ * plane meters (when calibrated) and the annotation measurement, plus
+ * one row per keyframe (type `keyframe`, comment in the label column).
+ * Phase 6b columns are appended so existing column positions are stable.
  */
 export function annotationsToCsv(
   annotations: Annotation[],
   homography: Homography | null,
   imageWidth: number,
   imageHeight: number,
+  keyframes: Keyframe[] = [],
 ): string {
   const header = [
     'time_s', 'end_time_s', 'type', 'id', 'label', 'point_index',
     'image_x', 'image_y', 'plane_x_m', 'plane_y_m', 'measure', 'unit',
+    'measure2', 'stopwatch_start_s', 'stopwatch_end_s', 'counter_value',
   ];
   const lines = [header.join(',')];
   const sorted = [...annotations].sort((a, b) => a.time - b.time);
@@ -341,9 +412,35 @@ export function annotationsToCsv(
           plane ? fmt(plane.y, 3) : '',
           index === 0 && measurement ? fmt(measurement.value, 3) : '',
           index === 0 && measurement ? measurement.unit : '',
+          index === 0 && measurement?.secondaryValue !== undefined
+            ? fmt(measurement.secondaryValue, 3)
+            : '',
+          index === 0 && annotation.stopwatchStart !== undefined
+            ? fmt(annotation.stopwatchStart, 3)
+            : '',
+          index === 0 &&
+          annotation.stopwatchEnd !== null &&
+          annotation.stopwatchEnd !== undefined
+            ? fmt(annotation.stopwatchEnd, 3)
+            : '',
+          index === 0 && annotation.counterValue !== undefined
+            ? annotation.counterValue
+            : '',
         ].join(','),
       );
     });
+  }
+  for (const keyframe of sortKeyframes(keyframes)) {
+    lines.push(
+      [
+        fmt(keyframe.time, 3),
+        '',
+        'keyframe',
+        csvCell(keyframe.id),
+        csvCell(keyframe.comment),
+        '', '', '', '', '', '', '', '', '', '', '',
+      ].join(','),
+    );
   }
   return lines.join('\n') + '\n';
 }

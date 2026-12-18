@@ -149,7 +149,7 @@ rotation, motion blur or a similar-looking background will make it drift
 or lose the target. It is an aid, not autopilot: watch the confidence,
 correct manually, re-seed. Manual tracking remains the reference.
 
-### Phase 5 — two-video comparison and synchronization (this)
+### Phase 5 — two-video comparison and synchronization
 
 - **Second video slot**: open video B (button or drop onto its pane),
   with its own metadata, fps, proxy and frame-accurate stills through
@@ -181,11 +181,163 @@ as the frames you picked. Overlay alignment is manual (opacity and
 blend help the eye); there is no automatic registration between the
 two views yet.
 
+### Phase 6 — new UX shell, observation, keyframes, drawing tools
+
+Kinovea parity phase (see docs/ROADMAP.md): the long sidebar is gone,
+replaced by a video-first shell, and the annotation toolset is complete.
+
+- **Work modes**: Observe, Annotate, Measure, Compare, Export on a slim
+  left tool rail (icon + label, tooltips). The right inspector shows
+  only the panels of the current mode: observation + view tools;
+  annotation tools + annotation list; calibration, mini plane, tracks
+  and kinematics; comparison/sync; project save/load and CSV export
+  (export delivers images, report, spreadsheet and annotated
+  video since phase 7). Picking a tool
+  jumps to its home mode; switching modes keeps the tool when possible.
+- **Command palette** (Ctrl/Cmd+K): every action searchable (open,
+  transport, loop, modes, tools, undo/redo, view, tracks, sync,
+  project, CSV, language, performance), arrow keys + Enter, Esc closes.
+- **Focus mode** (F, or the topbar/rail buttons): hides rail and
+  inspector so the stage takes the window; Esc exits.
+- **Timeline lanes**: under the transport timeline, clickable lanes for
+  annotations (markers) and tracks (spans) of the active pane, plus the
+  existing A-B loop region and compare markers.
+- **Observation, per pane**: zoom 1x-8x (mouse wheel at the cursor in
+  any mode, buttons, slider), pan (hand tool, Alt+drag or middle
+  mouse), minimap of the visible rectangle, horizontal mirror, rotate
+  in 90-degree steps (pane aspect follows), brightness/contrast
+  sliders, reset view/adjustments. The whole stage content (video,
+  frame still, annotation overlay) transforms as one element and
+  pointer positions map back through the inverse transform
+  (`src/core/viewTransform.ts`, unit-tested), so drawing, tracking and
+  calibration clicks stay exact at any view. Views are independent for
+  panes A/B, reset when a new video loads, and are not stored in the
+  project file (older projects load unchanged).
+
+- **Keyframes (key images)**: mark a moment with the button or `K`;
+  each keyframe carries an editable multi-line comment and a small
+  thumbnail (max 320 px JPEG, captured from the desktop FFmpeg still
+  when on screen, else from the video element; per-thumbnail and total
+  size bounded so project files stay sane). Inspector strip with
+  thumbnails, click to jump, `[` / `]` for previous/next, timeline
+  lane markers, stored in the project JSON and autosave, exported in
+  the annotations CSV. Keyframes belong to the **pane A timeline**: in
+  compare mode they follow video A (B keeps its own annotations and
+  tracks), and swapping A/B does not move them.
+- **Drawing tools completed**: arrow, cross, circle/ellipse and
+  rectangle (drag bounding box; width x depth / diameters shown in
+  plane meters when calibrated, pixels otherwise), polygon (click
+  vertices, double-click / Enter / button / click first vertex to
+  close; perimeter measured), stopwatch and counter. All integrate
+  with selection, move, eraser, undo/redo, visibility window and
+  color. Measurement labels are drawn on the overlay.
+- **Stopwatch**: placed on the video, starts at the placement time,
+  shows elapsed time live during playback and freezes at the stop
+  time; inspector buttons set start/stop from the playhead, resume or
+  restart. **Counter**: placed value chip, inspector +/-/reset/value
+  and `+` / `-` shortcuts on the selected counter.
+- **Per-annotation style**: color, line width and opacity in the
+  inspector apply to the selected annotation and become the defaults
+  for new ones; label text editable the same way.
+
+Honest limits: brightness/contrast are display filters on the
+image only; they do not change measurements or exports. Rotation is
+in 90-degree steps, not free-angle. Stopwatch/counter chips are
+screen-space labels anchored at a point; they do not scale with zoom.
+
 Honest limits: playback still uses the webview HTML5 player (codec support
 varies by platform: WebKitGTK on Linux, WebView2 on Windows, WKWebView on
 macOS; H.264 MP4 is the safe choice — the proxy exists exactly for the
 rest). FFmpeg is not bundled yet and must be installed (below). The Rust
 side is compiled by the desktop build; the web build does not need it.
+
+### Phase 7a — image, document and spreadsheet export
+
+Export mode now delivers what analysis produces, all rendered with
+the same overlay drawing code as the stage (`src/ui/overlayDraw.ts`),
+so exported frames match what you see at that instant:
+
+- **Current frame** as PNG or JPEG at native resolution (active
+  pane), annotations/tracks/grid composited, visibility windows
+  honored. On desktop the frame comes from the FFmpeg engine still
+  of the original file; on the web from the video element.
+- **Keyframe images** as a ZIP of PNG/JPEG (one per keyframe, named
+  with timecodes), a **contact sheet** PNG (grid with timecode and
+  comment captions), and a printable **PDF report** (A4: title,
+  video, date, keyframe images with comments, annotations/
+  measurements summary, track kinematics summary) in the UI language.
+- **Image sequence** ZIP over the A-B loop (or the whole video) at a
+  chosen rate (every frame / 10 / 5 / 2 / 1 fps), with progress and
+  cancel; bounded at 600 frames — the rate is lowered and the UI
+  says so when the request would exceed the bound.
+- **Spreadsheet XLSX** with Annotations / Keyframes / Tracks sheets
+  mirroring the CSV columns, numbers as numbers. CSV export stays.
+- Filenames derive from the video name plus kind and timestamp;
+  every export is also a command-palette action.
+
+No new runtime dependencies: the ZIP (store-only), PDF (Helvetica,
+WinAnsi, embedded JPEG) and XLSX (minimal OOXML) writers are
+hand-rolled in `src/core/` and unit-tested; sample exports were
+verified by reopening them (unzip + sheet XML, LibreOffice
+conversion, PDF rendering).
+
+Honest limits: the observation view (zoom/pan/mirror/rotate) and
+brightness/contrast are **not** baked into exports — the full native
+frame is exported, as the Export panel states. Selection handles,
+draft, cursor and calibration handles are omitted; the projected
+grid follows the show-grid setting. Frame/sequence/XLSX act on the
+active pane; keyframes, contact sheet and report use video A.
+Web exports capture through the HTML5 player, so seek precision is
+the webview's (desktop stills are frame-accurate); with a proxy
+active on the web the exported resolution is the proxy's. ZIP
+entries are stored uncompressed (PNG/JPEG already are).
+
+### Phase 7b — annotated video export and deinterlace (this, v0.7.0)
+
+- **Annotated video**: range = A-B loop, whole video, or a keyframe
+  slideshow (2.5 s per key image, comment caption burned in);
+  speed 0.25x / 0.5x / 1x / 2x baked in; optional 1.5 s freeze on
+  each keyframe inside the range with its comment as a caption
+  band; max height 1080p or 720p, never upscaled, source fps
+  capped at 60. Annotations (visibility windows), tracks,
+  calibration grid and live stopwatch/counter values are rendered
+  per frame with the same drawing code as the stage. The plan
+  (frames, duration, size) is shown before exporting and bounded
+  at 36,000 output frames; progress and cancel throughout, hold
+  frames reuse the encoded image.
+- **Desktop pipeline**: the frontend composites each frame and
+  streams JPEGs to a Rust engine session that pipes them into
+  FFmpeg (`image2pipe` -> CPU x264 veryfast, CRF 21, yuv420p,
+  faststart), saving the MP4 in the Downloads folder via a temp
+  file renamed on success. Memory stays bounded (frames are
+  written through, never buffered whole). **Audio** is kept only
+  for plain range exports: trimmed from the original and
+  tempo-adjusted (`atempo` chain); with keyframe pauses or a
+  slideshow it is dropped, because it could not stay in sync.
+- **Web pipeline**: MediaRecorder over a canvas stream produces
+  WebM (VP9/VP8), recorded in real time — a 0.25x export takes
+  four times the clip duration — with no audio; if rendering
+  falls behind, held frames stretch the timing. Browsers without
+  MediaRecorder get an honest explanation instead of a fake
+  button. The Export panel states which pipeline applies.
+- **Deinterlace** (desktop): per-pane toggle in Observe mode,
+  field order from ffprobe shown next to it. It applies
+  `yadif=mode=send_frame:parity=auto:deint=all` in the engine to
+  frame stills, newly created proxies (the proxy button reappears
+  when the setting differs from the existing proxy) and annotated
+  video export; still/proxy cache keys include the flag. The
+  setting is stored per pane in the project JSON (older files
+  load with it off). Playback itself is not deinterlaced — the
+  webview player is unchanged — and on the web the toggle is
+  disabled with an explanation.
+
+Honest limits: compare-mode composite export (both panes in one
+video) is deferred; the active pane is exported, and keyframe
+pauses/slideshow use pane A keyframes. Desktop frame capture goes
+through the frame-accurate still path per output frame, so long
+exports take a while (progress + cancel; the 36,000-frame bound
+keeps them sane). View transform and brightness/contrast are not
+baked in, as in phase 7a.
 
 ## FFmpeg requirement (desktop)
 
@@ -264,12 +416,19 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
    tracking, trajectories, kinematics, speed chart, track CSV export.
 5. **Phase 5 (done)**: two-video comparison and synchronization
    (anchor sync, rate ratio, layouts, per-pane analysis).
-6. **Phase 6**: new UX shell (tool rail, modes, contextual inspector,
-   timeline lanes, command palette), observation tools (zoom/pan,
-   mirror, rotate), keyframes with comments, missing drawing tools
-   (arrow, circle, rectangle, stopwatch, counter, ...).
-7. **Phase 7**: export — annotated video, frame/sequence images,
-   keyframe slideshow and PDF report, spreadsheet export.
+6. **Phase 6 (done, v0.6.0)**: new UX shell (tool rail, modes,
+   contextual inspector, timeline lanes, command palette, focus mode),
+   observation tools (zoom/pan with minimap, mirror, rotate,
+   brightness/contrast) with exact pointer mapping, keyframes with
+   comments and thumbnails, complete drawing tools (arrow, cross,
+   ellipse, rectangle, polygon, stopwatch, counter) and
+   per-annotation style.
+7. **Phase 7 (done, v0.7.0)**: export — frame PNG/JPEG, keyframe
+   ZIP + contact sheet, PDF report, image sequence ZIP, XLSX (7a);
+   annotated video MP4 via the FFmpeg engine (range/slideshow,
+   baked slow motion, keyframe pauses with captions, tempo audio)
+   or WebM on the web, and per-pane yadif deinterlace in stills,
+   proxy and video export (7b).
 8. **Phase 8**: advanced measurement — angular kinematics, segment
    (stick figure) model, multi-series graphs, line calibration.
 9. **Phase 9**: library (recent files, video browser, workspace

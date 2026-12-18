@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! FFmpeg engine (phase 2): probing, frame-accurate extraction and proxy
-//! creation, driven through the `ffmpeg` / `ffprobe` command-line tools.
+//! FFmpeg engine (phase 2, extended in 7b): probing, frame-accurate
+//! extraction, proxy creation, deinterlacing and annotated video export,
+//! driven through the `ffmpeg` / `ffprobe` command-line tools.
 //!
 //! CPU-first by design: software decode is the default path that must always
 //! work. In "auto" performance mode we first try `-hwaccel auto` and fall
@@ -18,14 +19,14 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "mts", "m2ts", "wmv",
@@ -37,6 +38,22 @@ const PROXY_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const EXPORT_FINISH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Largest single composited frame accepted from the frontend.
+const EXPORT_FRAME_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Deinterlace filter (phase 7b), mirrored in src/core/videoExport.ts:
+/// yadif send_frame keeps one progressive frame per input frame (timing
+/// preserved), parity from stream metadata, applied to every frame
+/// because the user explicitly enabled it. CPU-only.
+const DEINTERLACE_FILTER: &str = "yadif=mode=send_frame:parity=auto:deint=all";
+
+fn video_filter(deinterlace: bool, scale: String) -> String {
+    if deinterlace {
+        format!("{DEINTERLACE_FILTER},{scale}")
+    } else {
+        scale
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Types returned to the frontend (camelCase JSON)
@@ -68,6 +85,8 @@ pub struct VideoProbe {
     /// Display rotation in degrees (0, 90, 180, 270) when present.
     pub rotation_deg: i64,
     pub has_audio: bool,
+    /// ffprobe field_order: "progressive", "tt", "bb", "tb", "bt", ...
+    pub field_order: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -453,6 +472,11 @@ fn probe_blocking(path: &Path) -> Result<VideoProbe, String> {
         file_size_bytes: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
         rotation_deg,
         has_audio,
+        field_order: video
+            .get("field_order")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
     })
 }
 
@@ -466,6 +490,7 @@ fn extract_frame_once(
     timestamp_ms: u64,
     max_width: u32,
     hardware: bool,
+    deinterlace: bool,
 ) -> Result<Vec<u8>, String> {
     // Input seeking (-ss before -i): ffmpeg seeks to the nearest keyframe and
     // decodes/discards up to the exact timestamp, so the single output frame
@@ -482,7 +507,13 @@ fn extract_frame_once(
     args.push("-frames:v".into());
     args.push("1".into());
     args.push("-vf".into());
-    args.push(format!("scale=w='min({max_width},iw)':h=-2").into());
+    args.push(
+        video_filter(
+            deinterlace,
+            format!("scale=w='min({max_width},iw)':h=-2"),
+        )
+        .into(),
+    );
     args.push("-q:v".into());
     args.push("3".into());
     args.push("-f".into());
@@ -507,15 +538,17 @@ fn extract_frame_blocking(
     timestamp_ms: u64,
     max_width: u32,
     mode: &str,
+    deinterlace: bool,
 ) -> Result<ExtractedFrame, String> {
     let ffmpeg = require_tool("ffmpeg")?;
     let max_width = max_width.clamp(160, 3840);
     let dir = cache_dir(app, "frames")?;
     let key = fnv1a64(&format!(
-        "{}|frame|{}|{}",
+        "{}|frame|{}|{}|{}",
         file_fingerprint(path)?,
         timestamp_ms,
-        max_width
+        max_width,
+        deinterlace
     ));
     let cache_file = dir.join(format!("{key}.jpg"));
 
@@ -534,16 +567,16 @@ fn extract_frame_blocking(
 
     // Auto mode: hardware decode is a bonus; any failure retries in software.
     let (bytes, hardware_decode) = if is_auto(mode) {
-        match extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, true) {
+        match extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, true, deinterlace) {
             Ok(bytes) => (bytes, true),
             Err(_) => (
-                extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, false)?,
+                extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, false, deinterlace)?,
                 false,
             ),
         }
     } else {
         (
-            extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, false)?,
+            extract_frame_once(&ffmpeg, path, timestamp_ms, max_width, false, deinterlace)?,
             false,
         )
     };
@@ -574,6 +607,7 @@ fn run_proxy_once(
     gop_frames: u32,
     hardware: bool,
     duration_sec: f64,
+    deinterlace: bool,
 ) -> Result<(), String> {
     let mut args: Vec<OsString> = vec![
         "-v".into(),
@@ -591,7 +625,13 @@ fn run_proxy_once(
     args.push(path.as_os_str().to_os_string());
     // Downscale only, keep aspect, even dimensions for H.264.
     args.push("-vf".into());
-    args.push(format!("scale=w=-2:h='min({target_height},ih)'").into());
+    args.push(
+        video_filter(
+            deinterlace,
+            format!("scale=w=-2:h='min({target_height},ih)'"),
+        )
+        .into(),
+    );
     // CPU x264 always: encoding must work without any GPU.
     for arg in [
         "-c:v",
@@ -702,14 +742,16 @@ fn make_proxy_blocking(
     path: &Path,
     target_height: u32,
     mode: &str,
+    deinterlace: bool,
 ) -> Result<ProxyResult, String> {
     let ffmpeg = require_tool("ffmpeg")?;
     let target_height = target_height.clamp(240, 1080);
     let dir = cache_dir(app, "proxies")?;
     let key = fnv1a64(&format!(
-        "{}|proxy|{}",
+        "{}|proxy|{}|{}",
         file_fingerprint(path)?,
-        target_height
+        target_height,
+        deinterlace
     ));
     let proxy_file = dir.join(format!("{key}.mp4"));
 
@@ -738,6 +780,7 @@ fn make_proxy_blocking(
         file_size_bytes: 0,
         rotation_deg: 0,
         has_audio: false,
+        field_order: "unknown".to_string(),
     });
     let gop_frames = if probe.fps > 0.0 {
         probe.fps.round().clamp(1.0, 240.0) as u32
@@ -758,6 +801,7 @@ fn make_proxy_blocking(
             gop_frames,
             true,
             probe.duration_sec,
+            deinterlace,
         ) {
             Ok(()) => true,
             Err(_) => {
@@ -772,6 +816,7 @@ fn make_proxy_blocking(
                     gop_frames,
                     false,
                     probe.duration_sec,
+                    deinterlace,
                 )?;
                 false
             }
@@ -786,6 +831,7 @@ fn make_proxy_blocking(
             gop_frames,
             false,
             probe.duration_sec,
+            deinterlace,
         )?;
         false
     };
@@ -842,10 +888,18 @@ pub async fn extract_frame(
     timestamp_ms: u64,
     max_width: u32,
     performance_mode: String,
+    deinterlace: bool,
 ) -> Result<ExtractedFrame, String> {
     let path = validate_video_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        extract_frame_blocking(&app, &path, timestamp_ms, max_width, &performance_mode)
+        extract_frame_blocking(
+            &app,
+            &path,
+            timestamp_ms,
+            max_width,
+            &performance_mode,
+            deinterlace,
+        )
     })
     .await
     .map_err(|e| format!("process_failed: {e}"))?
@@ -857,11 +911,393 @@ pub async fn make_proxy(
     path: String,
     target_height: u32,
     performance_mode: String,
+    deinterlace: bool,
 ) -> Result<ProxyResult, String> {
     let path = validate_video_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        make_proxy_blocking(&app, &path, target_height, &performance_mode)
+        make_proxy_blocking(&app, &path, target_height, &performance_mode, deinterlace)
     })
     .await
     .map_err(|e| format!("process_failed: {e}"))?
+}
+
+// ---------------------------------------------------------------------------
+// Annotated video export (phase 7b)
+//
+// The frontend composites each output frame (video + overlay, same
+// drawing code as the stage) and streams JPEG frames here; this
+// session pipes them into FFmpeg (image2pipe -> CPU x264 MP4).
+// Audio, when requested, comes from the original file trimmed to the
+// exported range and tempo-adjusted; the frontend drops audio for
+// keyframe-pause/slideshow exports, where it could not stay in sync.
+// One session at a time; frames are written through, never buffered
+// whole, so memory stays bounded. Output lands in the user's
+// Downloads folder via a temp file renamed on success.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAudioSpec {
+    pub source_path: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub speed: f64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportVideoResult {
+    pub output_path: String,
+    pub file_size_bytes: u64,
+    pub frames_written: u64,
+}
+
+struct ExportSession {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    tmp_file: PathBuf,
+    final_file: PathBuf,
+    frames_written: u64,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+/// Tauri-managed state: at most one annotated export at a time.
+#[derive(Default)]
+pub struct ExportState(Mutex<Option<ExportSession>>);
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Result<u32, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a' + 26)),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0' + 52)),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid_frame_data".to_string()),
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return Err("invalid_frame_data".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 2 {
+            return Err("invalid_frame_data".to_string());
+        }
+        let mut acc: u32 = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            let v = if byte == b'=' { 0 } else { value(byte)? };
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// atempo chain mirrored from src/core/videoExport.ts.
+fn atempo_chain(speed: f64) -> String {
+    if !(speed > 0.0) || speed == 1.0 {
+        return "atempo=1.0".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut remaining = speed;
+    while remaining < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        remaining /= 0.5;
+    }
+    while remaining > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        remaining /= 2.0;
+    }
+    let tail = format!("{remaining:.4}");
+    let tail = tail.trim_end_matches('0').trim_end_matches('.');
+    parts.push(format!("atempo={}", if tail.is_empty() { "1.0" } else { tail }));
+    parts.join(",")
+}
+
+fn format_fps(fps: f64) -> String {
+    if fps.fract() == 0.0 {
+        format!("{}", fps as i64)
+    } else {
+        format!("{fps:.3}")
+    }
+}
+
+/// FFmpeg arguments mirrored from annotatedVideoFfmpegArgs in
+/// src/core/videoExport.ts; keep the two in sync.
+fn annotated_video_args(
+    fps: f64,
+    duration_sec: f64,
+    audio: Option<(&Path, &ExportAudioSpec)>,
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-framerate".into(),
+        format_fps(fps).into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    if let Some((source, spec)) = audio {
+        args.push("-ss".into());
+        args.push(format!("{:.3}", spec.start_sec).into());
+        args.push("-to".into());
+        args.push(format!("{:.3}", spec.end_sec).into());
+        args.push("-i".into());
+        args.push(source.as_os_str().to_os_string());
+    }
+    args.push("-map".into());
+    args.push("0:v:0".into());
+    if let Some((_, spec)) = audio {
+        args.push("-map".into());
+        args.push("1:a:0".into());
+        args.push("-af".into());
+        args.push(format!("{},apad", atempo_chain(spec.speed)).into());
+        args.push("-c:a".into());
+        args.push("aac".into());
+        args.push("-b:a".into());
+        args.push("160k".into());
+    }
+    for arg in [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "21",
+        "-pix_fmt",
+        "yuv420p",
+    ] {
+        args.push(arg.into());
+    }
+    args.push("-r".into());
+    args.push(format_fps(fps).into());
+    args.push("-t".into());
+    args.push(format!("{duration_sec:.3}").into());
+    args.push("-movflags".into());
+    args.push("+faststart".into());
+    args.push("-f".into());
+    args.push("mp4".into());
+    args.push(output.as_os_str().to_os_string());
+    args
+}
+
+/// A plain MP4 basename: no separators, no traversal, bounded length.
+fn validate_export_filename(filename: &str) -> Result<String, String> {
+    let name = filename.trim();
+    if name.is_empty()
+        || name.len() > 180
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.to_ascii_lowercase().ends_with(".mp4")
+    {
+        return Err("invalid_filename".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn uniquify(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "kinetika".to_string());
+    for n in 1..1000 {
+        let candidate = path.with_file_name(format!("{stem}-{n}.mp4"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+fn export_begin_blocking(
+    app: &AppHandle,
+    state: &ExportState,
+    filename: &str,
+    fps: f64,
+    duration_sec: f64,
+    audio: Option<ExportAudioSpec>,
+) -> Result<String, String> {
+    let ffmpeg = require_tool("ffmpeg")?;
+    let filename = validate_export_filename(filename)?;
+    if !(fps > 0.0 && fps <= 120.0) || !(duration_sec > 0.0 && duration_sec <= 4.0 * 3600.0) {
+        return Err("invalid_export_plan".to_string());
+    }
+    let audio_path = match &audio {
+        Some(spec) => {
+            if !(spec.end_sec > spec.start_sec && spec.start_sec >= 0.0 && spec.speed > 0.0) {
+                return Err("invalid_export_plan".to_string());
+            }
+            Some(validate_video_path(&spec.source_path)?)
+        }
+        None => None,
+    };
+    let downloads = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("cache_unavailable: {e}"))?;
+    fs::create_dir_all(&downloads).map_err(|e| format!("cache_unavailable: {e}"))?;
+    let final_file = uniquify(downloads.join(&filename));
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_file = downloads.join(format!(".kinetika-export-{stamp}.tmp.mp4"));
+
+    let mut guard = state.0.lock().map_err(|_| "export_failed".to_string())?;
+    if guard.is_some() {
+        return Err("export_in_progress".to_string());
+    }
+
+    let args = annotated_video_args(
+        fps,
+        duration_sec,
+        audio_path
+            .as_deref()
+            .zip(audio.as_ref())
+            .map(|(path, spec)| (path, spec)),
+        &tmp_file,
+    );
+    let mut command = base_command(&ffmpeg);
+    command.stdin(Stdio::piped());
+    let mut child = command
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("process_failed: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "export_failed".to_string())?;
+    // Drain stdout (progress/errors go to stderr; stdout unused) and
+    // keep the last stderr lines for honest error reporting.
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut sink = stdout;
+            let mut buf = [0u8; 4096];
+            while sink.read(&mut buf).map(|n| n > 0).unwrap_or(false) {}
+        });
+    }
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                if let Ok(line) = line {
+                    if let Ok(mut guard) = tail.lock() {
+                        guard.push_str(&line);
+                        guard.push('\n');
+                        if guard.len() > 4096 {
+                            let cut = guard.len() - 4096;
+                            guard.drain(..cut);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    *guard = Some(ExportSession {
+        child,
+        stdin,
+        tmp_file,
+        final_file: final_file.clone(),
+        frames_written: 0,
+        stderr_tail,
+    });
+    Ok(final_file.to_string_lossy().into_owned())
+}
+
+fn take_session(state: &ExportState) -> Result<ExportSession, String> {
+    let mut guard = state.0.lock().map_err(|_| "export_failed".to_string())?;
+    guard.take().ok_or_else(|| "export_not_started".to_string())
+}
+
+#[tauri::command]
+pub async fn export_video_begin(
+    app: AppHandle,
+    state: State<'_, ExportState>,
+    filename: String,
+    fps: f64,
+    duration_sec: f64,
+    audio: Option<ExportAudioSpec>,
+) -> Result<String, String> {
+    // State is not 'static; run inline (spawning is fast) instead of
+    // spawn_blocking. The heavy work is the frame streaming itself.
+    export_begin_blocking(&app, &state, &filename, fps, duration_sec, audio)
+}
+
+#[tauri::command]
+pub async fn export_video_write_frame(
+    state: State<'_, ExportState>,
+    jpeg_base64: String,
+) -> Result<u64, String> {
+    let bytes = base64_decode(&jpeg_base64)?;
+    if bytes.len() < 4 || bytes.len() > EXPORT_FRAME_MAX_BYTES {
+        return Err("invalid_frame_data".to_string());
+    }
+    let mut guard = state.0.lock().map_err(|_| "export_failed".to_string())?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| "export_not_started".to_string())?;
+    session
+        .stdin
+        .write_all(&bytes)
+        .map_err(|e| format!("export_failed: {e}"))?;
+    session.frames_written += 1;
+    Ok(session.frames_written)
+}
+
+#[tauri::command]
+pub async fn export_video_finish(
+    state: State<'_, ExportState>,
+) -> Result<ExportVideoResult, String> {
+    let mut session = take_session(&state)?;
+    // Closing stdin signals end of the image stream to FFmpeg.
+    drop(session.stdin);
+    let success = wait_with_timeout(&mut session.child, EXPORT_FINISH_TIMEOUT)?;
+    if !success || session.frames_written == 0 {
+        let tail = session
+            .stderr_tail
+            .lock()
+            .map(|guard| stderr_tail(&guard))
+            .unwrap_or_default();
+        let _ = fs::remove_file(&session.tmp_file);
+        return Err(format!("export_failed: {tail}"));
+    }
+    fs::rename(&session.tmp_file, &session.final_file)
+        .map_err(|e| format!("export_failed: cannot store export: {e}"))?;
+    Ok(ExportVideoResult {
+        file_size_bytes: fs::metadata(&session.final_file)
+            .map(|m| m.len())
+            .unwrap_or(0),
+        output_path: session.final_file.to_string_lossy().into_owned(),
+        frames_written: session.frames_written,
+    })
+}
+
+#[tauri::command]
+pub async fn export_video_cancel(state: State<'_, ExportState>) -> Result<(), String> {
+    if let Ok(mut session) = take_session(&state) {
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        let _ = fs::remove_file(&session.tmp_file);
+    }
+    Ok(())
 }

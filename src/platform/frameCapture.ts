@@ -69,3 +69,62 @@ export async function captureFrameGray(
   }
   return video ? captureVideoGray(video, maxWidth) : null;
 }
+
+/**
+ * Capture a small JPEG thumbnail data URL for a keyframe (phase 6b).
+ * Prefers the desktop FFmpeg still when one is on screen (frame
+ * accurate), otherwise draws the video element. Width is capped at
+ * 320 px and quality stepped down until the data URL fits the
+ * per-thumbnail budget, so project files stay bounded.
+ */
+export async function captureThumbnail(
+  video: HTMLVideoElement | null,
+  stillDataUrl: string | null,
+  maxWidth = 320,
+  maxChars = 60_000,
+): Promise<string | undefined> {
+  const draw = (
+    drawable: CanvasImageSource,
+    sourceWidth: number,
+    sourceHeight: number,
+  ): string | undefined => {
+    if (sourceWidth <= 0 || sourceHeight <= 0) return undefined;
+    for (const widthCap of [maxWidth, 240, 160]) {
+      const scale = Math.min(1, widthCap / sourceWidth);
+      const width = Math.max(2, Math.round(sourceWidth * scale));
+      const height = Math.max(2, Math.round(sourceHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+      ctx.drawImage(drawable, 0, 0, width, height);
+      for (const quality of [0.72, 0.55, 0.4]) {
+        const url = canvas.toDataURL('image/jpeg', quality);
+        if (url.length <= maxChars) return url;
+      }
+    }
+    return undefined;
+  };
+  if (stillDataUrl) {
+    const image = new Image();
+    const loaded = new Promise<boolean>((resolve) => {
+      image.onload = () => resolve(true);
+      image.onerror = () => resolve(false);
+    });
+    image.src = stillDataUrl;
+    if (await loaded) {
+      const thumb = draw(image, image.naturalWidth, image.naturalHeight);
+      if (thumb) return thumb;
+    }
+  }
+  if (video && video.readyState >= 2) {
+    try {
+      return draw(video, video.videoWidth, video.videoHeight);
+    } catch {
+      // Tainted canvas or no frame yet: keyframe without thumbnail.
+      return undefined;
+    }
+  }
+  return undefined;
+}

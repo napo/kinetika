@@ -26,6 +26,8 @@ import {
 import { formatFileSize, formatFps, proxyDecision } from './core/engine';
 import {
   ANNOTATION_COLORS,
+  DEFAULT_LINE_WIDTH,
+  DEFAULT_OPACITY,
   TOOL_POINT_COUNT,
   hitTestAnnotation,
   measureAnnotation,
@@ -59,12 +61,28 @@ import {
 } from './core/project';
 import {
   engineErrorKey,
+  exportVideoBegin,
+  exportVideoCancel,
+  exportVideoFinish,
+  exportVideoWriteFrame,
   extractFrame,
   makeProxy,
   onProxyProgress,
   probeVideo,
   type VideoProbe,
 } from './platform/ffmpegEngine';
+import {
+  MAX_VIDEO_EXPORT_FRAMES,
+  exportFrameAt,
+  exportVideoSize,
+  isInterlaced,
+  planVideoExport,
+} from './core/videoExport';
+import {
+  bytesToBase64,
+  recordWebVideo,
+  webVideoMimeType,
+} from './platform/exportVideo';
 import {
   isTauri,
   looksLikeVideo,
@@ -99,23 +117,115 @@ import {
   type CompareLayout,
   type SyncModel,
 } from './core/sync';
-import { captureFrameGray } from './platform/frameCapture';
+import { captureFrameGray, captureThumbnail } from './platform/frameCapture';
+import {
+  adjacentKeyframeTime,
+  boundKeyframes,
+  newKeyframeId,
+  sortKeyframes,
+  upsertKeyframe,
+  type Keyframe,
+} from './core/keyframes';
+import {
+  DEFAULT_VIEW,
+  clampView,
+  contentSize,
+  effectiveAspect,
+  panBy,
+  paneToVideo,
+  paneToVideoClamped,
+  rotateView,
+  viewCssFilter,
+  viewCssTransform,
+  zoomAt,
+  type ViewState,
+} from './core/viewTransform';
+import {
+  CommandPalette,
+  MODES,
+  ObservationPanel,
+  Rail,
+  type Mode,
+  type PaletteCommand,
+} from './ui/shell';
+import {
+  MAX_SEQUENCE_FRAMES,
+  buildSpreadsheetSheets,
+  exportFilename,
+  filenameTimecode,
+  planSequence,
+  summarizeTracks,
+} from './core/exportPlan';
+import { buildPdf } from './core/pdf';
+import { layoutReport, type ReportKeyframe } from './core/report';
+import { buildXlsx } from './core/xlsx';
+import { buildZip } from './core/zip';
+import {
+  canvasToBytes,
+  downloadBytes,
+  loadImage,
+  renderAnnotatedFrame,
+  renderContactSheet,
+  type ImageFormat,
+} from './platform/exportImage';
+import type { OverlayScene } from './ui/overlayDraw';
 
 declare const __APP_VERSION__: string;
 
-type Tool = 'select' | AnnotationType | 'eraser' | 'calibrate' | 'track';
+type Tool = 'select' | 'pan' | AnnotationType | 'eraser' | 'calibrate' | 'track';
 
 const TOOLS: readonly { id: Tool; labelKey: TranslationKey; hintKey: TranslationKey }[] = [
   { id: 'select', labelKey: 'tools.select', hintKey: 'tools.hintSelect' },
+  { id: 'pan', labelKey: 'tools.pan', hintKey: 'tools.hintPan' },
   { id: 'marker', labelKey: 'tools.marker', hintKey: 'tools.hintMarker' },
   { id: 'line', labelKey: 'tools.line', hintKey: 'tools.hintLine' },
+  { id: 'arrow', labelKey: 'tools.arrow', hintKey: 'tools.hintArrow' },
+  { id: 'cross', labelKey: 'tools.cross', hintKey: 'tools.hintCross' },
   { id: 'angle', labelKey: 'tools.angle', hintKey: 'tools.hintAngle' },
+  { id: 'ellipse', labelKey: 'tools.ellipse', hintKey: 'tools.hintEllipse' },
+  { id: 'rectangle', labelKey: 'tools.rectangle', hintKey: 'tools.hintRectangle' },
+  { id: 'polygon', labelKey: 'tools.polygon', hintKey: 'tools.hintPolygon' },
   { id: 'freehand', labelKey: 'tools.freehand', hintKey: 'tools.hintFreehand' },
   { id: 'text', labelKey: 'tools.text', hintKey: 'tools.hintText' },
+  { id: 'stopwatch', labelKey: 'tools.stopwatch', hintKey: 'tools.hintStopwatch' },
+  { id: 'counter', labelKey: 'tools.counter', hintKey: 'tools.hintCounter' },
   { id: 'eraser', labelKey: 'tools.eraser', hintKey: 'tools.hintEraser' },
   { id: 'calibrate', labelKey: 'tools.calibrate', hintKey: 'calibration.dragHint' },
   { id: 'track', labelKey: 'tools.track', hintKey: 'tools.hintTrack' },
 ];
+
+/** Which tools each work mode offers (phase 6a shell). */
+const MODE_TOOLS: Record<Mode, readonly Tool[]> = {
+  observe: ['pan', 'select'],
+  annotate: [
+    'select', 'marker', 'line', 'arrow', 'cross', 'angle', 'ellipse',
+    'rectangle', 'polygon', 'freehand', 'text', 'stopwatch', 'counter',
+    'eraser',
+  ],
+  measure: ['select', 'calibrate', 'track'],
+  compare: ['select', 'pan'],
+  export: ['select'],
+};
+
+/** Home mode of a tool, used when a tool is picked from the palette. */
+const TOOL_MODE: Partial<Record<Tool, Mode>> = {
+  pan: 'observe',
+  marker: 'annotate',
+  line: 'annotate',
+  arrow: 'annotate',
+  cross: 'annotate',
+  angle: 'annotate',
+  ellipse: 'annotate',
+  rectangle: 'annotate',
+  polygon: 'annotate',
+  freehand: 'annotate',
+  text: 'annotate',
+  stopwatch: 'annotate',
+  counter: 'annotate',
+  eraser: 'annotate',
+  calibrate: 'measure',
+  track: 'measure',
+};
 
 const AUTOSAVE_KEY = 'kinetika-project-autosave-v1';
 const DURATION_OPTIONS = ['1', '3', '5', '10', 'always'] as const;
@@ -147,6 +257,8 @@ const EMPTY_BUNDLE: PaneBundle = {
 
 interface Snapshot extends PaneBundle {
   pane: PaneId;
+  /** Keyframes ride along in pane A snapshots (phase 6b). */
+  keyframes?: Keyframe[];
 }
 
 const PANE_TINT: Record<PaneId, string> = { A: '#37c8d9', B: '#f5a623' };
@@ -186,6 +298,9 @@ export default function App() {
   const [proxyPercent, setProxyPercent] = useState(0);
   const [frameOverlay, setFrameOverlay] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  // Phase 7b: deinterlace per pane (desktop engine; saved in project).
+  const [deinterlaceA, setDeinterlaceA] = useState(false);
+  const [proxyDeinterlaceA, setProxyDeinterlaceA] = useState(false);
 
   // Phase 5: second video slot and comparison state.
   const videoRefB = useRef<HTMLVideoElement>(null);
@@ -200,6 +315,8 @@ export default function App() {
   const [proxyBusyB, setProxyBusyB] = useState(false);
   const [proxyPercentB, setProxyPercentB] = useState(0);
   const [frameOverlayB, setFrameOverlayB] = useState<string | null>(null);
+  const [deinterlaceB, setDeinterlaceB] = useState(false);
+  const [proxyDeinterlaceB, setProxyDeinterlaceB] = useState(false);
   const [paneB, setPaneB] = useState<PaneBundle>(EMPTY_BUNDLE);
   const [activePane, setActivePane] = useState<PaneId>('A');
   const [layout, setLayout] = useState<CompareLayout>('side');
@@ -223,6 +340,12 @@ export default function App() {
   // Phase 3 state.
   const [tool, setTool] = useState<Tool>('select');
   const [color, setColor] = useState<string>(ANNOTATION_COLORS[0]);
+  // Phase 6b: style defaults for new annotations, key images (pane A).
+  const [lineWidth, setLineWidth] = useState<number>(DEFAULT_LINE_WIDTH);
+  const [opacity, setOpacity] = useState<number>(DEFAULT_OPACITY);
+  const [keyframes, setKeyframes] = useState<Keyframe[]>([]);
+  const [selectedKeyframeId, setSelectedKeyframeId] = useState<string | null>(null);
+  const styleHistoryRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const [durationOption, setDurationOption] = useState<string>('3');
   const [textInput, setTextInput] = useState('');
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
@@ -248,6 +371,56 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
   const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
 
+  // Phase 6a shell + observation state. View state is per pane and
+  // deliberately not part of the project file (backward compatible).
+  const [mode, setMode] = useState<Mode>('observe');
+  const [focusMode, setFocusMode] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  // Phase 7a export state.
+  const [exportFormat, setExportFormat] = useState<ImageFormat>('png');
+  const [sequenceFpsCap, setSequenceFpsCap] = useState<string>('5');
+  const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(null);
+  const exportCancelRef = useRef(false);
+  // Phase 7b annotated video export options.
+  const [videoRange, setVideoRange] = useState<'loop' | 'full' | 'slideshow'>('loop');
+  const [videoSpeed, setVideoSpeed] = useState<string>('1');
+  const [videoPauseKeyframes, setVideoPauseKeyframes] = useState(true);
+  const [videoMaxHeight, setVideoMaxHeight] = useState<string>('1080');
+  const [videoAudio, setVideoAudio] = useState(true);
+  const [viewA, setViewA] = useState<ViewState>(DEFAULT_VIEW);
+  const [viewB, setViewB] = useState<ViewState>(DEFAULT_VIEW);
+  const viewRef = useRef<Record<PaneId, ViewState>>({ A: DEFAULT_VIEW, B: DEFAULT_VIEW });
+  viewRef.current = { A: viewA, B: viewB };
+  const panDragRef = useRef<{ pane: PaneId; lastX: number; lastY: number } | null>(null);
+
+  const updateView = useCallback(
+    (pane: PaneId, update: (view: ViewState) => ViewState) => {
+      if (pane === 'A') setViewA((prev) => clampView(update(prev)));
+      else setViewB((prev) => clampView(update(prev)));
+    },
+    [],
+  );
+
+  /** Switch work mode, keeping the tool when the mode offers it. */
+  const switchMode = useCallback(
+    (next: Mode) => {
+      setMode(next);
+      setDraftPoints([]);
+      setTool((current) =>
+        MODE_TOOLS[next].includes(current) ? current : (MODE_TOOLS[next][0] as Tool),
+      );
+    },
+    [],
+  );
+
+  /** Pick a tool, jumping to its home mode when it has one. */
+  const selectTool = useCallback((next: Tool) => {
+    setTool(next);
+    setDraftPoints([]);
+    const home = TOOL_MODE[next];
+    if (home) setMode(home);
+  }, []);
+
   const loadTokenRef = useRef(0);
   const overlayTokenRef = useRef(0);
   const overlayTimerRef = useRef<number | null>(null);
@@ -256,11 +429,14 @@ export default function App() {
   const sourceRef = useRef<VideoSource | null>(null);
   const proxyPathRef = useRef<string | null>(null);
   const perfModeRef = useRef<PerformanceMode>(DEFAULT_PERFORMANCE_MODE);
+  const deinterlaceRef = useRef<Record<PaneId, boolean>>({ A: false, B: false });
+  deinterlaceRef.current = { A: deinterlaceA, B: deinterlaceB };
   const dragRef = useRef<
     | { kind: 'annotation'; id: string; last: Point; pane: PaneId }
     | { kind: 'point'; id: string; index: number; pane: PaneId }
     | { kind: 'calibration'; index: number; pane: PaneId }
     | { kind: 'freehand'; pane: PaneId }
+    | { kind: 'shape'; tool: 'ellipse' | 'rectangle'; start: Point; pane: PaneId }
     | null
   >(null);
   const bundleARef = useRef<PaneBundle>(EMPTY_BUNDLE);
@@ -369,24 +545,28 @@ export default function App() {
     };
     const innerW = Math.max(0, stageSize.width - 36);
     const innerH = Math.max(0, stageSize.height - 36);
+    // Rotation swaps the displayed aspect (phase 6a observation).
+    const effA = effectiveAspect(aspectA, viewA.rotation);
+    const effB = effectiveAspect(aspectB, viewB.rotation);
     if (!sourceB || layout === 'overlay') {
-      const box = fit(innerW, innerH, aspectA);
+      const box = fit(innerW, innerH, effA);
       return { A: box, B: box };
     }
     if (layout === 'side') {
       const maxW = (innerW - 12) / 2;
-      return { A: fit(maxW, innerH, aspectA), B: fit(maxW, innerH, aspectB) };
+      return { A: fit(maxW, innerH, effA), B: fit(maxW, innerH, effB) };
     }
     const maxH = (innerH - 12) / 2;
-    return { A: fit(innerW, maxH, aspectA), B: fit(innerW, maxH, aspectB) };
-  }, [stageSize, sourceB, layout, aspectA, aspectB]);
+    return { A: fit(innerW, maxH, effA), B: fit(innerW, maxH, effB) };
+  }, [stageSize, sourceB, layout, aspectA, aspectB, viewA.rotation, viewB.rotation]);
 
   const snapshot = useCallback(
     (pane: PaneId): Snapshot => ({
       pane,
       ...(pane === 'A' ? bundleARef.current : paneB),
+      ...(pane === 'A' ? { keyframes } : {}),
     }),
-    [paneB],
+    [paneB, keyframes],
   );
 
   const pushHistory = useCallback(
@@ -399,8 +579,9 @@ export default function App() {
 
   const applySnapshot = useCallback(
     (snap: Snapshot) => {
-      const { pane, ...bundle } = snap;
+      const { pane, keyframes: snapKeyframes, ...bundle } = snap;
       updateBundle(pane, () => ({ ...bundle, tracks: bundle.tracks ?? [] }));
+      if (pane === 'A' && snapKeyframes) setKeyframes(snapKeyframes);
       setDraftPoints([]);
     },
     [updateBundle],
@@ -437,13 +618,15 @@ export default function App() {
   // Frame-accurate still from the FFmpeg engine, shown while paused/stepping.
   const showEngineFrame = useCallback(
     (tSec: number, pane: PaneId = 'A') => {
-      const path =
-        pane === 'A'
+      const deinterlace = deinterlaceRef.current[pane];
+      const path = deinterlace
+        ? (pane === 'A' ? sourceRef.current?.path : sourceBRef.current?.path)
+        : pane === 'A'
           ? (proxyPathRef.current ?? sourceRef.current?.path)
           : (proxyPathBRef.current ?? sourceBRef.current?.path);
       if (!path || !isTauri()) return;
       const token = ++overlayTokenRef.current;
-      extractFrame(path, tSec * 1000, 1280, perfModeRef.current)
+      extractFrame(path, tSec * 1000, 1280, perfModeRef.current, deinterlace)
         .then((frame) => {
           if (frame && token === overlayTokenRef.current) {
             const url = `data:${frame.mimeType};base64,${frame.jpegBase64}`;
@@ -494,8 +677,11 @@ export default function App() {
       setProxyPath(null);
       setProxyBusy(false);
       setFrameOverlay(null);
+      setDeinterlaceA(false);
+      setProxyDeinterlaceA(false);
       setLoop(EMPTY_LOOP);
       setLoopOn(false);
+      setViewA(DEFAULT_VIEW);
       setTime(0);
       setPlaying(false);
       setMeta({ duration: Number.NaN, width: 0, height: 0 });
@@ -532,6 +718,9 @@ export default function App() {
       setProxyPathB(null);
       setProxyBusyB(false);
       setFrameOverlayB(null);
+      setDeinterlaceB(false);
+      setProxyDeinterlaceB(false);
+      setViewB(DEFAULT_VIEW);
       setMetaB({ duration: Number.NaN, width: 0, height: 0 });
       setSourceB(next);
       sourceBRef.current = next;
@@ -572,7 +761,10 @@ export default function App() {
     probeBRef.current = null;
     setProxyPathB(null);
     setFrameOverlayB(null);
+    setDeinterlaceB(false);
+    setProxyDeinterlaceB(false);
     setMetaB({ duration: Number.NaN, width: 0, height: 0 });
+    setViewB(DEFAULT_VIEW);
     setTimeB(0);
     setActivePane('A');
   }, []);
@@ -685,6 +877,9 @@ export default function App() {
 
   const applyProject = useCallback(
     (project: ProjectFile) => {
+      setDeinterlaceA(project.deinterlace);
+      setKeyframes(project.keyframes);
+      setSelectedKeyframeId(null);
       setAnnotations(project.annotations);
       setTracks(project.tracks);
       setSelectedTrackId(project.tracks[0]?.id ?? null);
@@ -699,6 +894,7 @@ export default function App() {
         setBlend(project.compare.blend);
         const second = project.compare.second;
         if (second) {
+          setDeinterlaceB(second.deinterlace);
           setPaneB({
             annotations: second.annotations,
             tracks: second.tracks,
@@ -739,6 +935,8 @@ export default function App() {
   const currentProject = useCallback((): ProjectFile => {
     const project = emptyProject(source?.name ?? '', source?.path ?? null);
     project.annotations = annotations;
+    project.deinterlace = deinterlaceA;
+    project.keyframes = keyframes;
     project.tracks = tracks;
     project.calibration = calibration;
     project.plane = { presetId, width: planeWidth, height: planeHeight };
@@ -758,11 +956,12 @@ export default function App() {
             height: paneB.planeHeight,
           },
           tracks: paneB.tracks,
+          deinterlace: deinterlaceB,
         },
       };
     }
     return project;
-  }, [source, annotations, tracks, calibration, presetId, planeWidth, planeHeight, sourceB, paneB, layout, sync, overlayOpacity, blend]);
+  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, calibration, presetId, planeWidth, planeHeight, sourceB, paneB, layout, sync, overlayOpacity, blend]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
@@ -871,7 +1070,10 @@ export default function App() {
         if (progress.path === original.path) setPercent(Math.max(0, progress.percent));
       });
       try {
-        const result = await makeProxy(original.path, 720, perfModeRef.current);
+        const deinterlace = deinterlaceRef.current[pane];
+        const result = await makeProxy(original.path, 720, perfModeRef.current, deinterlace);
+        if (pane === 'A') setProxyDeinterlaceA(deinterlace);
+        else setProxyDeinterlaceB(deinterlace);
         if (!result) return;
         const proxySource = await sourceFromPath(result.proxyPath, original.name);
         const player = pane === 'A' ? playerRef.current : playerRefB.current;
@@ -962,6 +1164,12 @@ export default function App() {
     setTimeB(time);
     setFrameOverlay(frameOverlayB);
     setFrameOverlayB(frameOverlay);
+    setViewA(viewB);
+    setViewB(viewA);
+    setDeinterlaceA(deinterlaceB);
+    setDeinterlaceB(deinterlaceA);
+    setProxyDeinterlaceA(proxyDeinterlaceB);
+    setProxyDeinterlaceB(proxyDeinterlaceA);
     setSync((prev) => swappedSync(prev));
     setLoop(EMPTY_LOOP);
     setLoopOn(false);
@@ -978,7 +1186,7 @@ export default function App() {
     };
     await loadInto(playerRef.current, bSource, proxyPathB, timeB);
     await loadInto(playerRefB.current, aSource, proxyPath, time);
-  }, [paneB, updateBundle, metaB, meta, fpsB, fps, probeB, probe, proxyPathB, proxyPath, timeB, time, frameOverlayB, frameOverlay]);
+  }, [paneB, updateBundle, metaB, meta, fpsB, fps, probeB, probe, proxyPathB, proxyPath, timeB, time, frameOverlayB, frameOverlay, viewA, viewB, deinterlaceA, deinterlaceB, proxyDeinterlaceA, proxyDeinterlaceB]);
 
   // --- Phase 3 interactions -------------------------------------------------
 
@@ -991,15 +1199,24 @@ export default function App() {
     (type: AnnotationType, points: Point[], pane: PaneId = activePane) => {
       pushHistory(pane);
       const paneTime = timeOf(pane);
+      const persistent = type === 'stopwatch' || type === 'counter';
       const annotation: Annotation = {
         id: newAnnotationId(),
         type,
         points,
         time: paneTime,
         endTime:
-          durationOption === 'always' ? null : paneTime + Number(durationOption),
+          persistent || durationOption === 'always'
+            ? null
+            : paneTime + Number(durationOption),
         color,
-        ...(type === 'text' ? { text: textInput.trim() } : {}),
+        lineWidth,
+        opacity,
+        ...(textInput.trim() ? { text: textInput.trim() } : {}),
+        ...(type === 'stopwatch'
+          ? { stopwatchStart: paneTime, stopwatchEnd: null }
+          : {}),
+        ...(type === 'counter' ? { counterValue: 0 } : {}),
       };
       updateBundle(pane, (bundle) => ({
         ...bundle,
@@ -1008,7 +1225,46 @@ export default function App() {
       }));
       setDraftPoints([]);
     },
-    [pushHistory, timeOf, durationOption, color, textInput, activePane, updateBundle],
+    [pushHistory, timeOf, durationOption, color, lineWidth, opacity, textInput, activePane, updateBundle],
+  );
+
+  /** Close the polygon being drafted (double-click / Enter / button). */
+  const closePolygon = useCallback(() => {
+    if (tool !== 'polygon' || draftPoints.length < 3) return;
+    // Drop a trailing duplicate vertex from the double-click.
+    const points = [...draftPoints];
+    const last = points[points.length - 1] as Point;
+    const prev = points[points.length - 2] as Point;
+    if (Math.hypot(last.x - prev.x, last.y - prev.y) < 0.01) points.pop();
+    if (points.length >= 3) finishAnnotation('polygon', points, activePane);
+    else setDraftPoints([]);
+  }, [tool, draftPoints, finishAnnotation, activePane]);
+
+  /** Patch one annotation in a pane (style, stopwatch, counter). */
+  const updateAnnotation = useCallback(
+    (id: string, patch: Partial<Annotation>, pane: PaneId = activePane) => {
+      updateBundle(pane, (bundle) => ({
+        ...bundle,
+        annotations: bundle.annotations.map((a) =>
+          a.id === id ? { ...a, ...patch } : a,
+        ),
+      }));
+    },
+    [activePane, updateBundle],
+  );
+
+  /** Push undo history at most once per burst of slider/input changes. */
+  const pushHistoryCoalesced = useCallback(
+    (key: string) => {
+      const now = Date.now();
+      if (styleHistoryRef.current.key === key && now - styleHistoryRef.current.at < 1000) {
+        styleHistoryRef.current.at = now;
+        return;
+      }
+      styleHistoryRef.current = { key, at: now };
+      pushHistory(activePane);
+    },
+    [pushHistory, activePane],
   );
 
   const deleteAnnotation = useCallback(
@@ -1021,6 +1277,46 @@ export default function App() {
       }));
     },
     [pushHistory, activePane, updateBundle],
+  );
+
+  // --- Phase 6b: keyframes (key images on the pane A timeline) -------------
+
+  const addKeyframe = useCallback(async () => {
+    if (!sourceRef.current) return;
+    const at = playerRef.current?.getState().time ?? time;
+    const thumbnail = await captureThumbnail(videoRef.current, frameOverlay);
+    pushHistory('A');
+    const keyframe: Keyframe = {
+      id: newKeyframeId(),
+      time: at,
+      comment: '',
+      ...(thumbnail ? { thumbnail } : {}),
+    };
+    setKeyframes((prev) => boundKeyframes(upsertKeyframe(prev, keyframe)));
+    const existing = keyframes.find((k) => Math.abs(k.time - at) <= 0.01);
+    setSelectedKeyframeId(existing?.id ?? keyframe.id);
+    setMode('annotate');
+  }, [time, frameOverlay, pushHistory, keyframes]);
+
+  const jumpKeyframe = useCallback(
+    (direction: 1 | -1) => {
+      const at = playerRef.current?.getState().time ?? time;
+      const target = adjacentKeyframeTime(keyframes, at, direction);
+      if (target === null) return;
+      seekTo(target);
+      const hit = keyframes.find((k) => Math.abs(k.time - target) <= 0.001);
+      setSelectedKeyframeId(hit?.id ?? null);
+    },
+    [keyframes, time, seekTo],
+  );
+
+  const deleteKeyframe = useCallback(
+    (id: string) => {
+      pushHistory('A');
+      setKeyframes((prev) => prev.filter((k) => k.id !== id));
+      setSelectedKeyframeId((current) => (current === id ? null : current));
+    },
+    [pushHistory],
   );
 
   // --- Phase 4: tracking ----------------------------------------------------
@@ -1040,9 +1336,9 @@ export default function App() {
       tracks: [...bundle.tracks, track],
       selectedTrackId: track.id,
     }));
-    setTool('track');
+    selectTool('track');
     return track;
-  }, [pushHistory, t, activeBundle.tracks.length, activePane, updateBundle]);
+  }, [pushHistory, t, activeBundle.tracks.length, activePane, updateBundle, selectTool]);
 
   const updateTrack = useCallback(
     (id: string, update: (track: Track) => Track, pane: PaneId = activePane) => {
@@ -1236,6 +1532,7 @@ export default function App() {
       const paneAspect = pane === 'A' ? aspectA : aspectB;
       const paneVisible = pane === 'A' ? visibleA : visibleB;
       const paneTargets = calibrationTargets(planeOf(bundle));
+      if (tool === 'pan') return;
       if (tool === 'track') {
         recordTrackSample(point, pane);
         return;
@@ -1268,7 +1565,7 @@ export default function App() {
           pushHistory(pane);
           const pointIndex = nearestPointIndex(hit, point, 0.025, paneAspect);
           dragRef.current =
-            pointIndex >= 0 && hit.type !== 'freehand'
+            pointIndex >= 0 && hit.type !== 'freehand' && hit.type !== 'polygon'
               ? { kind: 'point', id: hit.id, index: pointIndex, pane }
               : { kind: 'annotation', id: hit.id, last: point, pane };
         }
@@ -1282,6 +1579,23 @@ export default function App() {
       if (tool === 'freehand') {
         dragRef.current = { kind: 'freehand', pane };
         setDraftPoints([point]);
+        return;
+      }
+      if (tool === 'ellipse' || tool === 'rectangle') {
+        dragRef.current = { kind: 'shape', tool, start: point, pane };
+        setDraftPoints([point]);
+        return;
+      }
+      if (tool === 'polygon') {
+        const first = draftPoints[0];
+        if (
+          first && draftPoints.length >= 3 &&
+          Math.hypot(point.x - first.x, (point.y - first.y) / paneAspect) < 0.02
+        ) {
+          finishAnnotation('polygon', draftPoints, pane);
+          return;
+        }
+        setDraftPoints([...draftPoints, point]);
         return;
       }
       const next = [...draftPoints, point];
@@ -1325,6 +1639,8 @@ export default function App() {
             a.id === drag.id ? translateAnnotation(a, dx, dy) : a,
           ),
         }));
+      } else if (drag.kind === 'shape') {
+        setDraftPoints([drag.start, point]);
       } else if (drag.kind === 'freehand') {
         setDraftPoints((prev) => {
           const last = prev[prev.length - 1];
@@ -1337,6 +1653,18 @@ export default function App() {
   );
 
   const onOverlayUp = useCallback(() => {
+    if (dragRef.current?.kind === 'shape') {
+      const { tool: shapeTool, start, pane } = dragRef.current;
+      const end = draftPoints[1];
+      if (
+        end &&
+        (Math.abs(end.x - start.x) > 0.005 || Math.abs(end.y - start.y) > 0.005)
+      ) {
+        finishAnnotation(shapeTool, [start, end], pane);
+      } else {
+        setDraftPoints([]);
+      }
+    }
     if (dragRef.current?.kind === 'freehand') {
       if (draftPoints.length >= 2) {
         finishAnnotation('freehand', draftPoints, dragRef.current.pane);
@@ -1344,6 +1672,85 @@ export default function App() {
     }
     dragRef.current = null;
   }, [draftPoints, finishAnnotation]);
+
+  // --- Phase 6a: pane pointer input through the view transform -----------
+  // The pane element receives pointer events; screen positions map back
+  // to normalized video coordinates with the inverse transform, so
+  // drawing/tracking/calibration stay exact under zoom/pan/mirror/rotate.
+  const paneVideoPoint = useCallback(
+    (pane: PaneId, e: React.PointerEvent<HTMLElement>): Point => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      return paneToVideoClamped(
+        viewRef.current[pane],
+        { width: rect.width, height: rect.height },
+        { x: e.clientX - rect.left, y: e.clientY - rect.top },
+      );
+    },
+    [],
+  );
+
+  const onPanePointerDown = (pane: PaneId) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('.pane-label')) return;
+    const paneSource = pane === 'A' ? source : sourceB;
+    if (!paneSource) return;
+    if (pane !== activePane) setActivePane(pane);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (tool === 'pan' || e.altKey || e.button === 1) {
+      e.preventDefault();
+      panDragRef.current = { pane, lastX: e.clientX, lastY: e.clientY };
+      return;
+    }
+    if (e.button !== 0) return;
+    onOverlayDown(pane, paneVideoPoint(pane, e));
+  };
+
+  const onPanePointerMove = (pane: PaneId) => (e: React.PointerEvent<HTMLDivElement>) => {
+    const panDrag = panDragRef.current;
+    if (panDrag && panDrag.pane === pane) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const dx = e.clientX - panDrag.lastX;
+      const dy = e.clientY - panDrag.lastY;
+      panDrag.lastX = e.clientX;
+      panDrag.lastY = e.clientY;
+      updateView(pane, (view) =>
+        panBy(view, { width: rect.width, height: rect.height }, dx, dy),
+      );
+      return;
+    }
+    onOverlayMove(pane, paneVideoPoint(pane, e), e.buttons);
+  };
+
+  const onPanePointerUp = (pane: PaneId) => () => {
+    if (panDragRef.current?.pane === pane) {
+      panDragRef.current = null;
+      return;
+    }
+    onOverlayUp();
+  };
+
+  // Mouse wheel zooms at the cursor (non-passive so the page never
+  // scrolls); works in every mode without stealing drawing clicks.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (e: WheelEvent) => {
+      const paneEl = (e.target as HTMLElement).closest<HTMLElement>('[data-pane]');
+      if (!paneEl) return;
+      const pane = paneEl.dataset.pane as PaneId;
+      if (pane === 'B' && !sourceBRef.current) return;
+      if (pane === 'A' && !sourceRef.current) return;
+      e.preventDefault();
+      if (sourceBRef.current) setActivePane(pane);
+      const rect = paneEl.getBoundingClientRect();
+      const anchor = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      const factor = Math.exp(-e.deltaY * 0.0016);
+      updateView(pane, (view) =>
+        zoomAt(view, { width: rect.width, height: rect.height }, anchor, factor),
+      );
+    };
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
+  }, [updateView]);
 
   const changePreset = useCallback(
     (id: string) => {
@@ -1394,10 +1801,627 @@ export default function App() {
         homography,
         activeMeta.width || 1920,
         activeMeta.height || 1080,
+        activePane === 'A' ? keyframes : [],
       ),
       'text/csv',
     );
-  }, [source, sourceB, activeBundle.annotations, homography, meta, metaB, activePane]);
+  }, [source, sourceB, activeBundle.annotations, homography, meta, metaB, activePane, keyframes]);
+
+  const exportTracksCsv = useCallback(() => {
+    const base = ((activePane === 'A' ? source : sourceB)?.name ?? 'kinetika').replace(
+      /\.[^.]+$/,
+      '',
+    );
+    downloadText(
+      `${base}-tracks.csv`,
+      tracksToCsv(
+        activeBundle.tracks,
+        homography,
+        activePane === 'A' ? fps : fpsB,
+        smoothingWindow,
+      ),
+      'text/csv',
+    );
+  }, [source, sourceB, activeBundle.tracks, homography, fps, fpsB, smoothingWindow, activePane]);
+
+
+  // --- Phase 7a: image / document / spreadsheet export ---------------------
+  // Frame and sequence act on the active pane; keyframes, contact sheet
+  // and report use video A (keyframes live on its timeline). The view
+  // transform and brightness/contrast are not baked in (see
+  // platform/exportImage.ts).
+
+  /** Overlay scene for one pane at one instant, export-flavored. */
+  const exportScene = useCallback(
+    (pane: PaneId, atTime: number): OverlayScene => {
+      const bundle = bundleOf(pane);
+      const paneMeta = pane === 'A' ? meta : metaB;
+      const paneHomography = pane === 'A' ? homographyA : homographyB;
+      const labelFor = (annotation: Annotation): string => {
+        const measurement = measureAnnotation(
+          annotation, paneHomography, paneMeta.width || 1920, paneMeta.height || 1080,
+        );
+        if (!measurement) return '';
+        const digits = measurement.unit === 'px' ? 0 : 2;
+        return measurement.secondaryValue !== undefined
+          ? `${measurement.value.toFixed(digits)} x ${measurement.secondaryValue.toFixed(digits)} ${measurement.unit}`
+          : `${measurement.value.toFixed(digits)} ${measurement.unit}`;
+      };
+      return {
+        annotations: visibleAnnotations(bundle.annotations, atTime).map((a) => ({
+          ...a,
+          displayLabel: labelFor(a) || undefined,
+        })),
+        draft: null,
+        selectedId: null,
+        calibration: [],
+        calibrating: false,
+        showGrid,
+        plane: planeOf(bundle),
+        preset: planePreset(bundle.presetId),
+        planeToImage: paneHomography ? invertHomography(paneHomography) : null,
+        cursor: null,
+        tracks: bundle.tracks,
+        selectedTrackId: null,
+        time: atTime,
+        trailSeconds,
+        speedColor,
+        smoothingWindow,
+        homography: paneHomography,
+      };
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bundleOf, meta, metaB, homographyA, homographyB, showGrid, trailSeconds, speedColor, smoothingWindow],
+  );
+
+  /**
+   * Capture one annotated frame canvas. Desktop: frame-accurate
+   * FFmpeg still from the original file at native resolution. Web:
+   * seek the video element (the caller restores the playhead).
+   */
+  const captureExportFrame = useCallback(
+    async (
+      pane: PaneId,
+      atTime: number,
+      options: {
+        targetWidth?: number;
+        targetHeight?: number;
+        caption?: string;
+        captionTimecode?: string;
+      } = {},
+    ): Promise<HTMLCanvasElement | null> => {
+      const paneSource = pane === 'A' ? sourceRef.current : sourceBRef.current;
+      if (!paneSource) return null;
+      const scene = exportScene(pane, atTime);
+      if (paneSource.path && isTauri()) {
+        try {
+          const frame = await extractFrame(
+            paneSource.path,
+            atTime * 1000,
+            options.targetWidth ?? 3840,
+            perfModeRef.current,
+            deinterlaceRef.current[pane],
+          );
+          if (frame) {
+            const image = await loadImage(
+              `data:${frame.mimeType};base64,${frame.jpegBase64}`,
+            );
+            if (image) {
+              return renderAnnotatedFrame(
+                image, image.naturalWidth, image.naturalHeight, scene,
+                3840, options,
+              );
+            }
+          }
+        } catch {
+          // Fall through to the video element capture.
+        }
+      }
+      const video = pane === 'A' ? videoRef.current : videoRefB.current;
+      if (!video || video.videoWidth === 0) return null;
+      if (Math.abs(video.currentTime - atTime) > 0.002 || video.readyState < 2) {
+        const seeked = new Promise<boolean>((resolve) => {
+          const timer = window.setTimeout(() => resolve(false), 4000);
+          video.addEventListener(
+            'seeked',
+            () => {
+              window.clearTimeout(timer);
+              resolve(true);
+            },
+            { once: true },
+          );
+        });
+        video.currentTime = atTime;
+        if (!(await seeked)) return null;
+        // Let the compositor present the seeked frame.
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      }
+      try {
+        return renderAnnotatedFrame(
+          video, video.videoWidth, video.videoHeight, scene, 3840, options,
+        );
+      } catch {
+        return null; // tainted canvas / no frame
+      }
+    },
+    [exportScene],
+  );
+
+  /**
+   * Run a multi-frame export: pause playback, report progress, honor
+   * cancellation between frames, restore the playhead afterwards.
+   */
+  const runExport = useCallback(
+    async (
+      total: number,
+      job: (report: (done: number) => void) => Promise<boolean>,
+    ): Promise<boolean> => {
+      const wasPlaying = playerRef.current?.getState().playing ?? false;
+      const restoreTime = playerRef.current?.getState().time ?? time;
+      const restoreTimeB = playerRefB.current?.getState().time ?? timeB;
+      playerRef.current?.pause();
+      playerRefB.current?.pause();
+      setPlaying(false);
+      exportCancelRef.current = false;
+      setExportProgress({ done: 0, total });
+      setError(null);
+      try {
+        return await job((done) => setExportProgress({ done, total }));
+      } finally {
+        setExportProgress(null);
+        seekTo(restoreTime);
+        if (!linkedRef.current && sourceBRef.current) seekB(restoreTimeB);
+        if (wasPlaying) void playerRef.current?.play().catch(() => undefined);
+      }
+    },
+    [time, timeB, seekTo, seekB],
+  );
+
+  const exportFrame = useCallback(async () => {
+    const pane = activePane;
+    const paneSource = pane === 'A' ? source : sourceB;
+    if (!paneSource || exportProgress) return;
+    const atTime = pane === 'A' ? time : timeB;
+    const ok = await runExport(1, async (report) => {
+      const canvas = await captureExportFrame(pane, atTime);
+      if (!canvas) return false;
+      const bytes = await canvasToBytes(canvas, exportFormat);
+      if (!bytes) return false;
+      const name = exportFilename(
+        paneSource.name, `frame-${filenameTimecode(atTime)}`,
+        exportFormat === 'png' ? 'png' : 'jpg', new Date(),
+      );
+      downloadBytes(name, bytes, exportFormat === 'png' ? 'image/png' : 'image/jpeg');
+      report(1);
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [activePane, source, sourceB, time, timeB, exportProgress, runExport, captureExportFrame, exportFormat, t]);
+
+  /** Annotated canvases for every keyframe (pane A), in time order. */
+  const captureKeyframeCanvases = useCallback(
+    async (
+      report: (done: number) => void,
+    ): Promise<{ keyframe: Keyframe; canvas: HTMLCanvasElement | null }[]> => {
+      const sorted = sortKeyframes(keyframes);
+      const results: { keyframe: Keyframe; canvas: HTMLCanvasElement | null }[] = [];
+      for (const [index, keyframe] of sorted.entries()) {
+        if (exportCancelRef.current) break;
+        let canvas = await captureExportFrame('A', keyframe.time);
+        if (!canvas && keyframe.thumbnail) {
+          const image = await loadImage(keyframe.thumbnail);
+          if (image) {
+            canvas = renderAnnotatedFrame(
+              image, image.naturalWidth, image.naturalHeight,
+              exportScene('A', keyframe.time),
+            );
+          }
+        }
+        results.push({ keyframe, canvas });
+        report(index + 1);
+      }
+      return results;
+    },
+    [keyframes, captureExportFrame, exportScene],
+  );
+
+  const exportKeyframesZip = useCallback(async () => {
+    if (!source || keyframes.length === 0 || exportProgress) return;
+    const ok = await runExport(keyframes.length, async (report) => {
+      const captured = await captureKeyframeCanvases(report);
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      const entries: { name: string; data: Uint8Array }[] = [];
+      for (const [index, { keyframe, canvas }] of captured.entries()) {
+        if (!canvas) continue;
+        const bytes = await canvasToBytes(canvas, exportFormat);
+        if (!bytes) continue;
+        entries.push({
+          name:
+            `keyframe-${String(index + 1).padStart(3, '0')}` +
+            `-${filenameTimecode(keyframe.time)}.${exportFormat === 'png' ? 'png' : 'jpg'}`,
+          data: bytes,
+        });
+      }
+      if (entries.length === 0) return false;
+      const name = exportFilename(source.name, 'keyframes', 'zip', new Date());
+      downloadBytes(name, buildZip(entries), 'application/zip');
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [source, keyframes, exportProgress, runExport, captureKeyframeCanvases, exportFormat, t]);
+
+  const exportContactSheet = useCallback(async () => {
+    if (!source || keyframes.length === 0 || exportProgress) return;
+    const ok = await runExport(keyframes.length, async (report) => {
+      const captured = await captureKeyframeCanvases(report);
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      const sheet = renderContactSheet(
+        `${t('export.reportTitle')} - ${source.name}`,
+        captured.map(({ keyframe, canvas }) => ({
+          frame: canvas,
+          timecode: formatTimecode(keyframe.time),
+          comment: keyframe.comment,
+        })),
+        aspectA,
+      );
+      if (!sheet) return false;
+      const bytes = await canvasToBytes(sheet, 'png');
+      if (!bytes) return false;
+      const name = exportFilename(source.name, 'contact-sheet', 'png', new Date());
+      downloadBytes(name, bytes, 'image/png');
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [source, keyframes, exportProgress, runExport, captureKeyframeCanvases, aspectA, t]);
+
+  const exportReport = useCallback(async () => {
+    if (!source || exportProgress) return;
+    const ok = await runExport(Math.max(1, keyframes.length), async (report) => {
+      const captured = await captureKeyframeCanvases(report);
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      const reportKeyframes: ReportKeyframe[] = [];
+      for (const { keyframe, canvas } of captured) {
+        // Report images are JPEG at most 1024 px wide (bounded PDF).
+        let jpeg: Uint8Array | null = null;
+        let pixelWidth = 0;
+        let pixelHeight = 0;
+        if (canvas) {
+          const scale = Math.min(1, 1024 / canvas.width);
+          const small = document.createElement('canvas');
+          small.width = Math.max(2, Math.round(canvas.width * scale));
+          small.height = Math.max(2, Math.round(canvas.height * scale));
+          small.getContext('2d')?.drawImage(canvas, 0, 0, small.width, small.height);
+          jpeg = await canvasToBytes(small, 'jpeg', 0.82);
+          pixelWidth = small.width;
+          pixelHeight = small.height;
+        }
+        reportKeyframes.push({
+          timecode: formatTimecode(keyframe.time),
+          comment: keyframe.comment,
+          jpeg,
+          pixelWidth,
+          pixelHeight,
+        });
+      }
+      const bundle = bundleOf('A');
+      const annotationRows = [...bundle.annotations]
+        .sort((a, b) => a.time - b.time)
+        .map((annotation) => {
+          const measurement = measureAnnotation(
+            annotation, homographyA, meta.width || 1920, meta.height || 1080,
+          );
+          const digits = measurement?.unit === 'px' ? 0 : 2;
+          return {
+            timecode: formatTimecode(annotation.time),
+            typeLabel: t(`annotations.type.${annotation.type}` as TranslationKey),
+            label: annotation.text ?? '',
+            measurement: measurement
+              ? measurement.secondaryValue !== undefined
+                ? `${measurement.value.toFixed(digits)} x ${measurement.secondaryValue.toFixed(digits)} ${measurement.unit}`
+                : `${measurement.value.toFixed(digits)} ${measurement.unit}`
+              : '',
+          };
+        });
+      const now = new Date();
+      const pages = layoutReport({
+        videoName: source.name,
+        dateText: now.toLocaleString(language === 'it' ? 'it-IT' : 'en-GB'),
+        metaText:
+          meta.width > 0
+            ? `${meta.width}x${meta.height} - ${formatDuration(duration)} - ${formatFps(fps)} fps`
+            : '',
+        keyframes: reportKeyframes,
+        annotations: annotationRows,
+        tracks: summarizeTracks(bundle.tracks, homographyA, smoothingWindow),
+        labels: {
+          title: t('export.reportTitle'),
+          video: t('export.reportVideo'),
+          date: t('export.reportDate'),
+          keyframesTitle: t('export.reportKeyframes'),
+          noKeyframes: t('export.reportNoKeyframes'),
+          imageUnavailable: t('export.reportImageUnavailable'),
+          annotationsTitle: t('export.reportAnnotations'),
+          noAnnotations: t('export.reportNoAnnotations'),
+          tracksTitle: t('export.reportTracks'),
+          noTracks: t('export.reportNoTracks'),
+          trackLine: (summary) =>
+            t('export.reportTrackLine', {
+              name: summary.name,
+              samples: summary.samples,
+              duration: summary.durationSec.toFixed(2),
+              path: summary.pathLength.toFixed(2),
+              lengthUnit: summary.lengthUnit,
+              maxSpeed: summary.maxSpeed.toFixed(2),
+              meanSpeed: summary.meanSpeed.toFixed(2),
+              speedUnit: summary.speedUnit,
+            }),
+          footer: t('export.reportTitle'),
+        },
+      });
+      const name = exportFilename(source.name, 'report', 'pdf', now);
+      downloadBytes(name, buildPdf(pages, `${t('export.reportTitle')} - ${source.name}`), 'application/pdf');
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [source, exportProgress, runExport, captureKeyframeCanvases, bundleOf, homographyA, meta, duration, fps, smoothingWindow, language, t]);
+
+  /** Sequence sampling plan for the active pane (A-B loop on A). */
+  const sequencePlan = useMemo(() => {
+    const paneDuration = activePane === 'A' ? duration : durationB;
+    const paneFps = activePane === 'A' ? fps : fpsB;
+    const useLoop = activePane === 'A' && range !== null;
+    const start = useLoop ? (range as { start: number }).start : 0;
+    const end = useLoop ? (range as { end: number }).end : paneDuration;
+    const cap = sequenceFpsCap === 'full' ? paneFps : Number(sequenceFpsCap);
+    return {
+      ...planSequence(start, end, paneFps, cap),
+      useLoop,
+      paneDuration,
+    };
+  }, [activePane, duration, durationB, fps, fpsB, range, sequenceFpsCap]);
+
+  const exportSequence = useCallback(async () => {
+    const pane = activePane;
+    const paneSource = pane === 'A' ? source : sourceB;
+    if (!paneSource || exportProgress || sequencePlan.paneDuration <= 0) return;
+    const times = sequencePlan.times;
+    const ok = await runExport(times.length, async (report) => {
+      const entries: { name: string; data: Uint8Array }[] = [];
+      for (const [index, atTime] of times.entries()) {
+        if (exportCancelRef.current) break;
+        const canvas = await captureExportFrame(pane, atTime);
+        if (canvas) {
+          const bytes = await canvasToBytes(canvas, exportFormat);
+          if (bytes) {
+            entries.push({
+              name:
+                `frame-${String(index + 1).padStart(4, '0')}` +
+                `-${filenameTimecode(atTime)}.${exportFormat === 'png' ? 'png' : 'jpg'}`,
+              data: bytes,
+            });
+          }
+        }
+        report(index + 1);
+      }
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      if (entries.length === 0) return false;
+      const name = exportFilename(paneSource.name, 'sequence', 'zip', new Date());
+      downloadBytes(name, buildZip(entries), 'application/zip');
+      setNotice(t('export.done', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [activePane, source, sourceB, exportProgress, sequencePlan, runExport, captureExportFrame, exportFormat, t]);
+
+  const exportXlsx = useCallback(() => {
+    const paneSource = activePane === 'A' ? source : sourceB;
+    if (!paneSource) return;
+    const activeMeta = activePane === 'A' ? meta : metaB;
+    const sheets = buildSpreadsheetSheets({
+      annotations: activeBundle.annotations,
+      keyframes: activePane === 'A' ? keyframes : [],
+      tracks: activeBundle.tracks,
+      homography,
+      imageWidth: activeMeta.width || 1920,
+      imageHeight: activeMeta.height || 1080,
+      fps: activePane === 'A' ? fps : fpsB,
+      smoothingWindow,
+      sheetNames: {
+        annotations: t('export.sheetAnnotations'),
+        keyframes: t('export.sheetKeyframes'),
+        tracks: t('export.sheetTracks'),
+      },
+    });
+    const name = exportFilename(paneSource.name, 'data', 'xlsx', new Date());
+    downloadBytes(
+      name,
+      buildXlsx(sheets),
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    setNotice(t('export.done', { name }));
+  }, [activePane, source, sourceB, meta, metaB, activeBundle, keyframes, homography, fps, fpsB, smoothingWindow, t]);
+
+  // --- Phase 7b: annotated video export ----------------------------------
+  // Active pane; keyframe pauses/slideshow use pane A keyframes.
+  // Desktop streams composited JPEG frames to the FFmpeg engine
+  // (MP4 in Downloads); web records WebM in real time. Audio is kept
+  // only for plain range exports on desktop (see UI hints).
+
+  const videoPlan = useMemo(() => {
+    const paneDuration = activePane === 'A' ? duration : durationB;
+    const paneFps = activePane === 'A' ? fps : fpsB;
+    const paneMeta = activePane === 'A' ? meta : metaB;
+    const slideshow = videoRange === 'slideshow' && activePane === 'A';
+    const useLoop = videoRange === 'loop' && activePane === 'A' && range !== null;
+    const start = useLoop ? (range as { start: number }).start : 0;
+    const end = useLoop ? (range as { end: number }).end : paneDuration;
+    const plan = planVideoExport({
+      mode: slideshow ? 'slideshow' : 'range',
+      start,
+      end,
+      speed: Number(videoSpeed),
+      pauseOnKeyframes:
+        videoPauseKeyframes && activePane === 'A' && !slideshow,
+      keyframes: activePane === 'A' ? keyframes : [],
+      sourceFps: paneFps,
+    });
+    const size = exportVideoSize(
+      paneMeta.width, paneMeta.height, Number(videoMaxHeight),
+    );
+    return { plan, size, start, end, slideshow, paneDuration };
+  }, [activePane, duration, durationB, fps, fpsB, meta, metaB, videoRange, range, videoSpeed, videoPauseKeyframes, keyframes, videoMaxHeight]);
+
+  const exportVideo = useCallback(async () => {
+    const pane = activePane;
+    const paneSource = pane === 'A' ? source : sourceB;
+    const { plan, size, start, end } = videoPlan;
+    if (!paneSource || exportProgress || plan.totalFrames === 0 || plan.tooLong) return;
+    const desktop = Boolean(paneSource.path) && isTauri();
+    if (!desktop && !webVideoMimeType()) {
+      setError(t('export.videoUnsupported'));
+      return;
+    }
+    const frameOptions = (index: number) => {
+      const ref = exportFrameAt(plan, index);
+      if (!ref) return null;
+      return {
+        ref,
+        options: {
+          targetWidth: size.width,
+          targetHeight: size.height,
+          ...(ref.hold
+            ? {
+                caption: ref.caption ?? '',
+                captionTimecode: formatTimecode(ref.captionTime ?? ref.sourceTime),
+              }
+            : {}),
+        },
+      };
+    };
+    // Hold frames repeat identically: reuse the encoded bytes.
+    let cachedKey = '';
+    let cachedBytes: Uint8Array | null = null;
+    const frameBytes = async (index: number): Promise<Uint8Array | null> => {
+      const item = frameOptions(index);
+      if (!item) return null;
+      const key = `${item.ref.sourceTime}|${item.ref.caption ?? ''}|${item.ref.hold}`;
+      if (item.ref.hold && key === cachedKey && cachedBytes) return cachedBytes;
+      const canvas = await captureExportFrame(pane, item.ref.sourceTime, item.options);
+      if (!canvas) return null;
+      const bytes = await canvasToBytes(canvas, 'jpeg', 0.88);
+      if (bytes && item.ref.hold) {
+        cachedKey = key;
+        cachedBytes = bytes;
+      }
+      return bytes;
+    };
+
+    const ok = await runExport(plan.totalFrames, async (report) => {
+      if (desktop && paneSource.path) {
+        const filename = exportFilename(paneSource.name, 'annotated', 'mp4', new Date());
+        const keepAudio =
+          videoAudio && !plan.hasHolds &&
+          Boolean((pane === 'A' ? probe : probeB)?.hasAudio);
+        try {
+          const begun = await exportVideoBegin(
+            filename,
+            plan.outputFps,
+            plan.outputDuration,
+            keepAudio
+              ? {
+                  sourcePath: paneSource.path,
+                  startSec: start,
+                  endSec: end,
+                  speed: plan.speed,
+                }
+              : null,
+          );
+          if (!begun) return false;
+          for (let index = 0; index < plan.totalFrames; index++) {
+            if (exportCancelRef.current) {
+              await exportVideoCancel().catch(() => undefined);
+              setNotice(t('export.cancelled'));
+              return true;
+            }
+            const bytes = await frameBytes(index);
+            if (!bytes) {
+              await exportVideoCancel().catch(() => undefined);
+              return false;
+            }
+            await exportVideoWriteFrame(bytesToBase64(bytes));
+            report(index + 1);
+          }
+          const result = await exportVideoFinish();
+          if (!result) return false;
+          setNotice(t('export.videoDone', { name: result.outputPath }));
+          return true;
+        } catch (e) {
+          await exportVideoCancel().catch(() => undefined);
+          engineNotice(e);
+          return true; // error already reported with its engine code
+        }
+      }
+      // Web: real-time WebM recording of the composited canvas.
+      const canvas = document.createElement('canvas');
+      canvas.width = size.width;
+      canvas.height = size.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+      const blob = await recordWebVideo({
+        canvas,
+        fps: plan.outputFps,
+        totalFrames: plan.totalFrames,
+        isCancelled: () => exportCancelRef.current,
+        onProgress: report,
+        renderFrame: async (index) => {
+          const item = frameOptions(index);
+          if (!item) return false;
+          const frame = await captureExportFrame(
+            pane, item.ref.sourceTime, item.options,
+          );
+          if (!frame) return false;
+          ctx.drawImage(frame, 0, 0, size.width, size.height);
+          return true;
+        },
+      });
+      if (exportCancelRef.current) {
+        setNotice(t('export.cancelled'));
+        return true;
+      }
+      if (!blob) return false;
+      const name = exportFilename(paneSource.name, 'annotated', 'webm', new Date());
+      downloadBytes(name, new Uint8Array(await blob.arrayBuffer()), 'video/webm');
+      setNotice(t('export.videoDone', { name }));
+      return true;
+    });
+    if (!ok) setError(t('export.failed'));
+  }, [activePane, source, sourceB, videoPlan, exportProgress, runExport, captureExportFrame, videoAudio, probe, probeB, engineNotice, t]);
+
+  const syncHere = useCallback(() => {
+    const next = {
+      ...sync,
+      anchorA: playerRef.current?.getState().time ?? time,
+      anchorB: playerRefB.current?.getState().time ?? timeB,
+    };
+    setSync(next);
+    syncRef.current = next;
+  }, [sync, time, timeB]);
 
   const loadProjectFile = useCallback(
     async (file: File) => {
@@ -1420,8 +2444,28 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
       const target = e.target as HTMLElement | null;
-      if (target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
+      // Text-entry fields keep their keys; range/checkbox/color inputs
+      // (e.g. the timeline after scrubbing) must not swallow shortcuts.
+      if (target && (target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target?.tagName === 'INPUT' &&
+        ['text', 'number', 'search', 'password', 'email', 'url', 'tel'].includes(
+          (target as HTMLInputElement).type,
+        )
+      ) {
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFocusMode((focus) => !focus);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -1451,6 +2495,24 @@ export default function App() {
         deleteAnnotation(activeBundle.selectedId);
         return;
       }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter' && tool === 'polygon') {
+        e.preventDefault();
+        closePolygon();
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '+' || e.key === '=' || e.key === '-')) {
+        const selected = activeBundle.annotations.find(
+          (a) => a.id === activeBundle.selectedId && a.type === 'counter',
+        );
+        if (selected) {
+          e.preventDefault();
+          pushHistory(activePane);
+          updateAnnotation(selected.id, {
+            counterValue: (selected.counterValue ?? 0) + (e.key === '-' ? -1 : 1),
+          });
+          return;
+        }
+      }
       if (!source) return;
       if (e.code === 'Space') {
         e.preventDefault();
@@ -1465,14 +2527,21 @@ export default function App() {
         setLoop((prev) => ({ ...prev, a: playerRef.current?.getState().time ?? 0 }));
       } else if (e.key.toLowerCase() === 'o') {
         setLoop((prev) => ({ ...prev, b: playerRef.current?.getState().time ?? 0 }));
+      } else if (e.key.toLowerCase() === 'k') {
+        void addKeyframe();
+      } else if (e.key === '[') {
+        jumpKeyframe(-1);
+      } else if (e.key === ']') {
+        jumpKeyframe(1);
       } else if (e.key === 'Escape') {
         setDraftPoints([]);
+        setFocusMode(false);
         updateBundle(activePane, (bundle) => ({ ...bundle, selectedId: null }));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane]);
+  }, [source, togglePlay, step, undo, redo, activeBundle.selectedId, activeBundle.selectedTrackId, activeBundle.annotations, deleteAnnotation, tool, updateTrack, pushHistory, updateBundle, activePane, closePolygon, updateAnnotation, addKeyframe, jumpKeyframe]);
 
   const onDropPane = (pane: PaneId) => (e: React.DragEvent) => {
     e.preventDefault();
@@ -1492,7 +2561,6 @@ export default function App() {
 
   const calibrating = tool === 'calibrate';
   const activeSource = activePane === 'A' ? source : sourceB;
-  const activeFps = activePane === 'A' ? fps : fpsB;
   const seekActive = (tSec: number) => {
     if (activePane === 'A') seekTo(tSec);
     else if (linked) seekTo(clampedTimeAForB(sync, tSec, duration));
@@ -1541,22 +2609,308 @@ export default function App() {
     [selectedTrack, homography, smoothingWindow],
   );
 
-  const measureLabel = useCallback(
-    (annotation: Annotation): string => {
-      const activeMeta = activePane === 'A' ? meta : metaB;
+  const measureLabelFor = useCallback(
+    (annotation: Annotation, pane: PaneId): string => {
+      const paneMeta = pane === 'A' ? meta : metaB;
+      const paneHomography = pane === 'A' ? homographyA : homographyB;
       const measurement = measureAnnotation(
-        annotation, homography, activeMeta.width || 1920, activeMeta.height || 1080,
+        annotation, paneHomography, paneMeta.width || 1920, paneMeta.height || 1080,
       );
       if (!measurement) return '';
       const digits = measurement.unit === 'px' ? 0 : 2;
+      if (measurement.secondaryValue !== undefined) {
+        return `${measurement.value.toFixed(digits)} x ${measurement.secondaryValue.toFixed(digits)} ${measurement.unit}`;
+      }
       return `${measurement.value.toFixed(digits)} ${measurement.unit}`;
     },
-    [homography, meta, metaB, activePane],
+    [homographyA, homographyB, meta, metaB],
   );
+  const measureLabel = useCallback(
+    (annotation: Annotation): string => measureLabelFor(annotation, activePane),
+    [measureLabelFor, activePane],
+  );
+
+  const selectedAnnotation =
+    activeBundle.annotations.find((a) => a.id === activeBundle.selectedId) ?? null;
+
+  const activeView = activePane === 'A' ? viewA : viewB;
+  const zoomActiveStep = (factor: number) => {
+    const box = paneBoxes[activePane];
+    updateView(activePane, (view) =>
+      zoomAt(view, box, { x: box.width / 2, y: box.height / 2 }, factor),
+    );
+  };
+
+  /** Every shell action, searchable in the command palette (Ctrl/Cmd+K). */
+  const activeProbe = activePane === 'A' ? probe : probeB;
+  const activeDeinterlace = activePane === 'A' ? deinterlaceA : deinterlaceB;
+  const toggleDeinterlace = useCallback(() => {
+    const pane = activePane;
+    const next = !deinterlaceRef.current[pane];
+    if (pane === 'A') {
+      setDeinterlaceA(next);
+      setFrameOverlay(null);
+    } else {
+      setDeinterlaceB(next);
+      setFrameOverlayB(null);
+    }
+    deinterlaceRef.current = { ...deinterlaceRef.current, [pane]: next };
+    showEngineFrame(pane === 'A' ? time : timeB, pane);
+  }, [activePane, showEngineFrame, time, timeB]);
+
+  const commands: PaletteCommand[] = [
+    { id: 'open', label: t('command.openVideo'), run: () => void openPicker() },
+    {
+      id: 'open-b',
+      label: t('command.openSecond'),
+      disabled: !source,
+      run: () => {
+        switchMode('compare');
+        void openPickerB();
+      },
+    },
+    { id: 'play', label: t('command.playPause'), hint: 'Space', disabled: !source, run: togglePlay },
+    { id: 'step-fwd', label: t('command.stepForward'), hint: '→', disabled: !source, run: () => step(1) },
+    { id: 'step-back', label: t('command.stepBack'), hint: '←', disabled: !source, run: () => step(-1) },
+    { id: 'step-fwd10', label: t('command.stepForward10'), disabled: !source, run: () => step(10) },
+    { id: 'step-back10', label: t('command.stepBack10'), disabled: !source, run: () => step(-10) },
+    {
+      id: 'loop-a',
+      label: t('command.loopA'),
+      hint: 'I',
+      disabled: !source,
+      run: () => setLoop((p) => ({ ...p, a: playerRef.current?.getState().time ?? 0 })),
+    },
+    {
+      id: 'loop-b',
+      label: t('command.loopB'),
+      hint: 'O',
+      disabled: !source,
+      run: () => setLoop((p) => ({ ...p, b: playerRef.current?.getState().time ?? 0 })),
+    },
+    { id: 'loop-toggle', label: t('command.loopToggle'), disabled: !range, run: () => setLoopOn((v) => !v) },
+    {
+      id: 'loop-clear',
+      label: t('command.loopClear'),
+      disabled: loop.a === null && loop.b === null,
+      run: () => {
+        setLoop(EMPTY_LOOP);
+        setLoopOn(false);
+      },
+    },
+    ...MODES.map((item) => ({
+      id: `mode-${item.id}`,
+      label: t('command.mode', { mode: t(item.labelKey) }),
+      run: () => switchMode(item.id),
+    })),
+    ...TOOLS.map((item) => ({
+      id: `tool-${item.id}`,
+      label: t('command.tool', { tool: t(item.labelKey) }),
+      disabled: !activeSource,
+      run: () => selectTool(item.id),
+    })),
+    { id: 'undo', label: t('command.undo'), hint: 'Ctrl+Z', disabled: undoStack.length === 0, run: undo },
+    { id: 'redo', label: t('command.redo'), hint: 'Ctrl+Shift+Z', disabled: redoStack.length === 0, run: redo },
+    { id: 'zoom-in', label: t('command.zoomIn'), disabled: !activeSource, run: () => zoomActiveStep(1.5) },
+    { id: 'zoom-out', label: t('command.zoomOut'), disabled: !activeSource, run: () => zoomActiveStep(1 / 1.5) },
+    {
+      id: 'reset-view',
+      label: t('command.resetView'),
+      disabled: !activeSource,
+      run: () => updateView(activePane, () => DEFAULT_VIEW),
+    },
+    {
+      id: 'mirror',
+      label: t('command.mirror'),
+      disabled: !activeSource,
+      run: () => updateView(activePane, (view) => ({ ...view, mirror: !view.mirror })),
+    },
+    {
+      id: 'rotate',
+      label: t('command.rotate'),
+      disabled: !activeSource,
+      run: () => updateView(activePane, (view) => rotateView(view, 1)),
+    },
+    { id: 'focus', label: t('command.focus'), hint: 'F', run: () => setFocusMode((f) => !f) },
+    { id: 'new-track', label: t('command.newTrack'), disabled: !activeSource, run: () => createTrack() },
+    {
+      id: 'auto-track',
+      label: t('command.autoTrack'),
+      disabled: !activeSource || !selectedTrack,
+      run: () => {
+        switchMode('measure');
+        if (autoTracking) autoCancelRef.current = true;
+        else void runAutoTrack();
+      },
+    },
+    { id: 'sync-here', label: t('command.syncHere'), disabled: !sourceB, run: syncHere },
+    { id: 'swap', label: t('command.swap'), disabled: !sourceB, run: () => void swapPanes() },
+    { id: 'close-b', label: t('command.closeSecond'), disabled: !sourceB, run: closeB },
+    {
+      id: 'proxy',
+      label: t('command.createProxy'),
+      disabled:
+        !source?.path || proxyBusy ||
+        (Boolean(proxyPath) && proxyDeinterlaceA === deinterlaceA),
+      run: () => void createProxy(),
+    },
+    { id: 'save', label: t('command.saveProject'), run: saveProject },
+    { id: 'load', label: t('command.loadProject'), run: () => projectInputRef.current?.click() },
+    {
+      id: 'csv-annotations',
+      label: t('command.exportAnnotationsCsv'),
+      disabled:
+        activeBundle.annotations.length === 0 &&
+        (activePane !== 'A' || keyframes.length === 0),
+      run: exportCsv,
+    },
+    {
+      id: 'csv-tracks',
+      label: t('command.exportTracksCsv'),
+      disabled: activeBundle.tracks.every((track) => track.samples.length === 0),
+      run: exportTracksCsv,
+    },
+    {
+      id: 'export-frame',
+      label: t('command.exportFrame'),
+      disabled: !activeSource || !!exportProgress,
+      run: () => void exportFrame(),
+    },
+    {
+      id: 'export-keyframes',
+      label: t('command.exportKeyframes'),
+      disabled: !source || keyframes.length === 0 || !!exportProgress,
+      run: () => void exportKeyframesZip(),
+    },
+    {
+      id: 'export-contact-sheet',
+      label: t('command.exportContactSheet'),
+      disabled: !source || keyframes.length === 0 || !!exportProgress,
+      run: () => void exportContactSheet(),
+    },
+    {
+      id: 'export-report',
+      label: t('command.exportReport'),
+      disabled: !source || !!exportProgress,
+      run: () => void exportReport(),
+    },
+    {
+      id: 'export-sequence',
+      label: t('command.exportSequence'),
+      disabled: !activeSource || !!exportProgress,
+      run: () => void exportSequence(),
+    },
+    {
+      id: 'export-xlsx',
+      label: t('command.exportXlsx'),
+      disabled: !activeSource,
+      run: exportXlsx,
+    },
+    {
+      id: 'export-video',
+      label: t('command.exportVideo'),
+      disabled:
+        !activeSource || !!exportProgress || videoPlan.plan.totalFrames === 0 ||
+        videoPlan.plan.tooLong,
+      run: () => {
+        switchMode('export');
+        void exportVideo();
+      },
+    },
+    {
+      id: 'toggle-deinterlace',
+      label: t('command.toggleDeinterlace'),
+      disabled: !activeSource?.path || !isTauri(),
+      run: toggleDeinterlace,
+    },
+    {
+      id: 'add-keyframe',
+      label: t('command.addKeyframe'),
+      hint: 'K',
+      disabled: !source,
+      run: () => void addKeyframe(),
+    },
+    {
+      id: 'prev-keyframe',
+      label: t('command.prevKeyframe'),
+      hint: '[',
+      disabled: keyframes.length === 0,
+      run: () => jumpKeyframe(-1),
+    },
+    {
+      id: 'next-keyframe',
+      label: t('command.nextKeyframe'),
+      hint: ']',
+      disabled: keyframes.length === 0,
+      run: () => jumpKeyframe(1),
+    },
+    {
+      id: 'counter-inc',
+      label: t('command.counterIncrement'),
+      hint: '+',
+      disabled: selectedAnnotation?.type !== 'counter',
+      run: () => {
+        if (!selectedAnnotation) return;
+        pushHistory(activePane);
+        updateAnnotation(selectedAnnotation.id, {
+          counterValue: (selectedAnnotation.counterValue ?? 0) + 1,
+        });
+      },
+    },
+    {
+      id: 'counter-dec',
+      label: t('command.counterDecrement'),
+      hint: '-',
+      disabled: selectedAnnotation?.type !== 'counter',
+      run: () => {
+        if (!selectedAnnotation) return;
+        pushHistory(activePane);
+        updateAnnotation(selectedAnnotation.id, {
+          counterValue: (selectedAnnotation.counterValue ?? 0) - 1,
+        });
+      },
+    },
+    {
+      id: 'stopwatch-start',
+      label: t('command.stopwatchStart'),
+      disabled: selectedAnnotation?.type !== 'stopwatch',
+      run: () => {
+        if (!selectedAnnotation) return;
+        pushHistory(activePane);
+        const at = timeOf(activePane);
+        updateAnnotation(selectedAnnotation.id, {
+          stopwatchStart: at,
+          time: Math.min(selectedAnnotation.time, at),
+        });
+      },
+    },
+    {
+      id: 'stopwatch-end',
+      label: t('command.stopwatchEnd'),
+      disabled: selectedAnnotation?.type !== 'stopwatch',
+      run: () => {
+        if (!selectedAnnotation) return;
+        pushHistory(activePane);
+        updateAnnotation(selectedAnnotation.id, {
+          stopwatchEnd: timeOf(activePane),
+        });
+      },
+    },
+    {
+      id: 'language',
+      label: t('command.language'),
+      run: () => setLanguage(language === 'it' ? 'en' : 'it'),
+    },
+    {
+      id: 'performance',
+      label: t('command.performance'),
+      run: () => setPerfMode((current) => (current === 'auto' ? 'cpu' : 'auto')),
+    },
+  ];
 
   return (
     <div
-      className={`app${dragging ? ' dragging' : ''}`}
+      className={`app${dragging ? ' dragging' : ''}${focusMode ? ' focus' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -1604,6 +2958,22 @@ export default function App() {
               ))}
             </select>
           </label>
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            title={t('shell.paletteTitle')}
+          >
+            {t('shell.palette')} ⌘K
+          </button>
+          <button
+            type="button"
+            className={focusMode ? 'active' : ''}
+            onClick={() => setFocusMode((focus) => !focus)}
+            title={t('shell.focusTitle')}
+            aria-pressed={focusMode}
+          >
+            {t('shell.focus')}
+          </button>
           <button type="button" className="primary" onClick={() => void openPicker()}>
             {t('openVideo')}
           </button>
@@ -1618,10 +2988,41 @@ export default function App() {
               e.target.value = '';
             }}
           />
+          <input
+            ref={fileInputRefB}
+            type="file"
+            accept="video/*,.mkv,.ts"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) loadSourceB(sourceFromFile(file));
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={projectInputRef}
+            type="file"
+            accept="application/json,.json"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void loadProjectFile(file);
+              e.target.value = '';
+            }}
+          />
         </div>
       </header>
 
       <div className="workspace">
+        {!focusMode && (
+          <Rail
+            mode={mode}
+            onMode={switchMode}
+            onPalette={() => setPaletteOpen(true)}
+            onFocus={() => setFocusMode(true)}
+            t={t}
+          />
+        )}
         <main className="stage" ref={stageRef}>
           <div className={`panes layout-${sourceB ? layout : 'single'}`}>
             {(['A', 'B'] as PaneId[]).map((pane) => {
@@ -1632,20 +3033,47 @@ export default function App() {
                 const paneHomography = pane === 'A' ? homographyA : homographyB;
                 const panePlane = pane === 'A' ? planeA : planeB;
                 const tinted = tint && layout === 'overlay' && sourceB;
-                const overlayAnnotations = tinted
-                  ? paneVisible.map((a) => ({ ...a, color: PANE_TINT[pane] }))
-                  : paneVisible;
+                const overlayAnnotations = paneVisible.map((a) => ({
+                  ...a,
+                  ...(tinted ? { color: PANE_TINT[pane] } : {}),
+                  displayLabel: measureLabelFor(a, pane) || undefined,
+                }));
                 const overlayTracks = tinted
                   ? bundle.tracks.map((track) => ({ ...track, color: PANE_TINT[pane] }))
                   : bundle.tracks;
                 const isOverlayB = layout === 'overlay' && pane === 'B' && sourceB;
+                const paneView = pane === 'A' ? viewA : viewB;
+                const paneBox = paneBoxes[pane];
+                const content = contentSize(paneBox, paneView.rotation);
+                // Visible video rectangle for the zoom minimap.
+                const visibleRect = (() => {
+                  if (paneView.zoom <= 1.01 || paneBox.width === 0) return null;
+                  const corners = [
+                    paneToVideo(paneView, paneBox, { x: 0, y: 0 }),
+                    paneToVideo(paneView, paneBox, { x: paneBox.width, y: 0 }),
+                    paneToVideo(paneView, paneBox, { x: 0, y: paneBox.height }),
+                    paneToVideo(paneView, paneBox, {
+                      x: paneBox.width,
+                      y: paneBox.height,
+                    }),
+                  ];
+                  const xs = corners.map((c) => Math.min(1, Math.max(0, c.x)));
+                  const ys = corners.map((c) => Math.min(1, Math.max(0, c.y)));
+                  return {
+                    left: Math.min(...xs) * 100,
+                    top: Math.min(...ys) * 100,
+                    width: (Math.max(...xs) - Math.min(...xs)) * 100,
+                    height: (Math.max(...ys) - Math.min(...ys)) * 100,
+                  };
+                })();
                 return (
                   <div
                     key={pane}
-                    className={`pane${activePane === pane && sourceB ? ' pane-active' : ''}${isOverlayB ? ' pane-overlay' : ''}${pane === 'B' && !sourceB ? ' pane-hidden' : ''}`}
+                    data-pane={pane}
+                    className={`pane${activePane === pane && sourceB ? ' pane-active' : ''}${isOverlayB ? ' pane-overlay' : ''}${pane === 'B' && !sourceB ? ' pane-hidden' : ''}${tool === 'pan' ? ' pane-pan' : ''}`}
                     style={{
-                      width: paneBoxes[pane].width,
-                      height: paneBoxes[pane].height,
+                      width: paneBox.width,
+                      height: paneBox.height,
                       ...(isOverlayB
                         ? {
                             opacity: overlayOpacity,
@@ -1655,6 +3083,11 @@ export default function App() {
                     }}
                     onDrop={onDropPane(pane)}
                     onDragOver={(e) => e.preventDefault()}
+                    onPointerDown={onPanePointerDown(pane)}
+                    onPointerMove={onPanePointerMove(pane)}
+                    onPointerUp={onPanePointerUp(pane)}
+                    onDoubleClick={() => closePolygon()}
+                    onPointerLeave={() => setCursor(null)}
                   >
                     {sourceB && (
                       <button
@@ -1667,9 +3100,20 @@ export default function App() {
                         {paneSource ? ` - ${paneSource.name}` : ''}
                       </button>
                     )}
+                    <div
+                      className="pane-content"
+                      style={{
+                        width: content.width,
+                        height: content.height,
+                        marginLeft: -content.width / 2,
+                        marginTop: -content.height / 2,
+                        transform: viewCssTransform(paneView, paneBox),
+                      }}
+                    >
                     <video
                       ref={pane === 'A' ? videoRef : videoRefB}
                       className={paneSource ? 'video' : 'video hidden'}
+                      style={{ filter: viewCssFilter(paneView) }}
                     />
                     {paneSource && (pane === 'A' ? frameOverlay : frameOverlayB) && (
                       <img
@@ -1677,6 +3121,7 @@ export default function App() {
                         src={(pane === 'A' ? frameOverlay : frameOverlayB) as string}
                         alt=""
                         aria-hidden="true"
+                        style={{ filter: viewCssFilter(paneView) }}
                       />
                     )}
                     {paneSource && (
@@ -1688,8 +3133,9 @@ export default function App() {
                           tool !== 'select' &&
                           tool !== 'eraser' &&
                           tool !== 'calibrate' &&
+                          tool !== 'pan' &&
                           tool !== 'track'
-                            ? { type: tool, points: draftPoints, color }
+                            ? { type: tool, points: draftPoints, color, lineWidth, opacity }
                             : null
                         }
                         selectedId={bundle.selectedId}
@@ -1709,13 +3155,21 @@ export default function App() {
                         speedColor={speedColor}
                         smoothingWindow={smoothingWindow}
                         homography={paneHomography}
-                        onPointerDown={(point) => onOverlayDown(pane, point)}
-                        onPointerMove={(point, buttons) =>
-                          onOverlayMove(pane, point, buttons)
-                        }
-                        onPointerUp={onOverlayUp}
-                        onPointerLeave={() => setCursor(null)}
                       />
+                    )}
+                    </div>
+                    {paneSource && visibleRect && (
+                      <div className="minimap" aria-hidden="true">
+                        <div
+                          className="minimap-viewport"
+                          style={{
+                            left: `${visibleRect.left}%`,
+                            top: `${visibleRect.top}%`,
+                            width: `${visibleRect.width}%`,
+                            height: `${visibleRect.height}%`,
+                          }}
+                        />
+                      </div>
                     )}
                     {paneSource && activePane === pane && cursorPlane && (
                       <div className="cursor-readout">
@@ -1741,24 +3195,107 @@ export default function App() {
           {dragging && <div className="drop-overlay">{t('drop.release')}</div>}
         </main>
 
+        {!focusMode && (
         <aside className="sidepanel">
+          {mode === 'observe' && (
+            <>
+              {sourceB && (
+                <section aria-label={t('observe.pane')}>
+                  <h2>{t('observe.pane')}</h2>
+                  <div className="group" role="group" aria-label={t('compare.activePane', { pane: activePane })}>
+                    {(['A', 'B'] as PaneId[]).map((pane) => (
+                      <button
+                        key={pane}
+                        type="button"
+                        className={activePane === pane ? 'active' : ''}
+                        onClick={() => setActivePane(pane)}
+                      >
+                        {t(pane === 'A' ? 'compare.paneA' : 'compare.paneB')}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+              <ObservationPanel
+                view={activeView}
+                disabled={!activeSource}
+                onZoomStep={zoomActiveStep}
+                onResetView={() => updateView(activePane, () => DEFAULT_VIEW)}
+                onMirror={() =>
+                  updateView(activePane, (view) => ({ ...view, mirror: !view.mirror }))
+                }
+                onRotate={(direction) =>
+                  updateView(activePane, (view) => rotateView(view, direction))
+                }
+                onAdjust={(patch) =>
+                  updateView(activePane, (view) => ({ ...view, ...patch }))
+                }
+                t={t}
+              />
+              <section aria-label={t('observe.deinterlace')}>
+                <h2>{t('observe.deinterlace')}</h2>
+                <label className="field">
+                  <input
+                    type="checkbox"
+                    checked={activeDeinterlace}
+                    disabled={!activeSource?.path || !isTauri()}
+                    onChange={toggleDeinterlace}
+                  />{' '}
+                  {t('observe.deinterlace')}
+                </label>
+                {activeProbe && (
+                  <p className="hint-text">
+                    {isInterlaced(activeProbe.fieldOrder)
+                      ? t('observe.fieldOrder', {
+                          order: t('observe.fieldInterlaced', {
+                            order: activeProbe.fieldOrder,
+                          }),
+                        })
+                      : t('observe.fieldOrder', {
+                          order:
+                            activeProbe.fieldOrder === 'progressive'
+                              ? t('observe.fieldProgressive')
+                              : activeProbe.fieldOrder,
+                        })}
+                  </p>
+                )}
+                <p className="hint-text">
+                  {isTauri()
+                    ? t('observe.deinterlaceHint')
+                    : t('observe.deinterlaceWeb')}
+                </p>
+              </section>
+              <section aria-label={t('observe.tools')}>
+                <h2>{t('observe.tools')}</h2>
+                <div className="tool-grid">
+                  {TOOLS.filter((item) => MODE_TOOLS.observe.includes(item.id)).map(
+                    (item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={tool === item.id ? 'active' : ''}
+                        disabled={!activeSource}
+                        onClick={() => selectTool(item.id)}
+                      >
+                        {t(item.labelKey)}
+                      </button>
+                    ),
+                  )}
+                </div>
+                <p className="hint-text">
+                  {t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintPan')}
+                </p>
+              </section>
+            </>
+          )}
+
+          {mode === 'compare' && (
           <section aria-label={t('compare.title')}>
             <h2>{t('compare.title')}</h2>
             <div className="group">
               <button type="button" disabled={!source} onClick={() => void openPickerB()}>
                 {t('compare.openSecond')}
               </button>
-              <input
-                ref={fileInputRefB}
-                type="file"
-                accept="video/*,.mkv,.ts"
-                hidden
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) loadSourceB(sourceFromFile(file));
-                  e.target.value = '';
-                }}
-              />
               {sourceB && (
                 <>
                   <button type="button" onClick={() => void swapPanes()}>
@@ -1846,15 +3383,7 @@ export default function App() {
                   <button
                     type="button"
                     title={t('compare.syncHereTitle')}
-                    onClick={() => {
-                      const next = {
-                        ...sync,
-                        anchorA: playerRef.current?.getState().time ?? time,
-                        anchorB: playerRefB.current?.getState().time ?? timeB,
-                      };
-                      setSync(next);
-                      syncRef.current = next;
-                    }}
+                    onClick={syncHere}
                   >
                     {t('compare.syncHere')}
                   </button>
@@ -1926,7 +3455,7 @@ export default function App() {
                       })
                     : t('compare.noOverlap')}
                 </p>
-                {sourceB.path && !proxyPathB && (
+                {sourceB.path && (!proxyPathB || proxyDeinterlaceB !== deinterlaceB) && (
                   <button
                     type="button"
                     disabled={proxyBusyB}
@@ -1941,20 +3470,19 @@ export default function App() {
               </div>
             )}
           </section>
+          )}
 
+          {mode === 'annotate' && (
           <section aria-label={t('tools.label')}>
             <h2>{t('tools.label')}</h2>
             <div className="tool-grid">
-              {TOOLS.map((item) => (
+              {TOOLS.filter((item) => MODE_TOOLS.annotate.includes(item.id)).map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   className={tool === item.id ? 'active' : ''}
                   disabled={!activeSource}
-                  onClick={() => {
-                    setTool(item.id);
-                    setDraftPoints([]);
-                  }}
+                  onClick={() => selectTool(item.id)}
                 >
                   {t(item.labelKey)}
                 </button>
@@ -1971,17 +3499,35 @@ export default function App() {
                     <button
                       key={swatch}
                       type="button"
-                      className={color === swatch ? 'swatch active' : 'swatch'}
+                      className={
+                        (selectedAnnotation?.color ?? color) === swatch
+                          ? 'swatch active'
+                          : 'swatch'
+                      }
                       style={{ background: swatch }}
                       aria-label={swatch}
-                      onClick={() => setColor(swatch)}
+                      onClick={() => {
+                        setColor(swatch);
+                        if (selectedAnnotation) {
+                          pushHistory(activePane);
+                          updateAnnotation(selectedAnnotation.id, { color: swatch });
+                        }
+                      }}
                     />
                   ))}
                   <input
                     type="color"
-                    value={color}
+                    value={selectedAnnotation?.color ?? color}
                     aria-label={t('tools.color')}
-                    onChange={(e) => setColor(e.target.value)}
+                    onChange={(e) => {
+                      setColor(e.target.value);
+                      if (selectedAnnotation) {
+                        pushHistoryCoalesced(`color-${selectedAnnotation.id}`);
+                        updateAnnotation(selectedAnnotation.id, {
+                          color: e.target.value,
+                        });
+                      }
+                    }}
                   />
                 </span>
               </span>
@@ -1997,13 +3543,192 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              {tool === 'text' && (
+              <label className="field">
+                {t('tools.labelText')}
                 <input
                   type="text"
-                  value={textInput}
+                  value={selectedAnnotation ? (selectedAnnotation.text ?? '') : textInput}
                   placeholder={t('tools.textPlaceholder')}
-                  onChange={(e) => setTextInput(e.target.value)}
+                  onChange={(e) => {
+                    if (selectedAnnotation) {
+                      pushHistoryCoalesced(`label-${selectedAnnotation.id}`);
+                      updateAnnotation(selectedAnnotation.id, {
+                        text: e.target.value,
+                      });
+                    } else {
+                      setTextInput(e.target.value);
+                    }
+                  }}
                 />
+              </label>
+              <label className="field">
+                {t('tools.lineWidth')}
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  step={0.5}
+                  value={selectedAnnotation?.lineWidth ?? lineWidth}
+                  onChange={(e) => {
+                    const value = Number(e.target.value);
+                    setLineWidth(value);
+                    if (selectedAnnotation) {
+                      pushHistoryCoalesced(`width-${selectedAnnotation.id}`);
+                      updateAnnotation(selectedAnnotation.id, { lineWidth: value });
+                    }
+                  }}
+                />
+                <span>{(selectedAnnotation?.lineWidth ?? lineWidth).toFixed(1)}</span>
+              </label>
+              <label className="field">
+                {t('tools.opacity')}
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.05}
+                  value={selectedAnnotation?.opacity ?? opacity}
+                  onChange={(e) => {
+                    const value = Number(e.target.value);
+                    setOpacity(value);
+                    if (selectedAnnotation) {
+                      pushHistoryCoalesced(`opacity-${selectedAnnotation.id}`);
+                      updateAnnotation(selectedAnnotation.id, { opacity: value });
+                    }
+                  }}
+                />
+                <span>
+                  {Math.round((selectedAnnotation?.opacity ?? opacity) * 100)}%
+                </span>
+              </label>
+              <p className="hint-text">{t('tools.styleHint')}</p>
+              {tool === 'polygon' && draftPoints.length >= 3 && (
+                <button type="button" onClick={closePolygon}>
+                  {t('tools.closePolygon')}
+                </button>
+              )}
+              {selectedAnnotation?.type === 'stopwatch' && (
+                <div className="tool-options">
+                  <h3>{t('stopwatch.title')}</h3>
+                  <p className="hint-text">
+                    {t('stopwatch.state', {
+                      start: formatTimecode(
+                        selectedAnnotation.stopwatchStart ?? selectedAnnotation.time,
+                      ).slice(3),
+                      end:
+                        selectedAnnotation.stopwatchEnd === null ||
+                        selectedAnnotation.stopwatchEnd === undefined
+                          ? t('stopwatch.running')
+                          : formatTimecode(selectedAnnotation.stopwatchEnd).slice(3),
+                    })}
+                  </p>
+                  <span className="group">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        const at = timeOf(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          stopwatchStart: at,
+                          time: Math.min(selectedAnnotation.time, at),
+                        });
+                      }}
+                    >
+                      {t('stopwatch.setStart')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          stopwatchEnd: timeOf(activePane),
+                        });
+                      }}
+                    >
+                      {t('stopwatch.setEnd')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        selectedAnnotation.stopwatchEnd === null ||
+                        selectedAnnotation.stopwatchEnd === undefined
+                      }
+                      onClick={() => {
+                        pushHistory(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          stopwatchEnd: null,
+                        });
+                      }}
+                    >
+                      {t('stopwatch.clearEnd')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        const at = timeOf(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          stopwatchStart: at,
+                          stopwatchEnd: null,
+                          time: Math.min(selectedAnnotation.time, at),
+                        });
+                      }}
+                    >
+                      {t('stopwatch.reset')}
+                    </button>
+                  </span>
+                </div>
+              )}
+              {selectedAnnotation?.type === 'counter' && (
+                <div className="tool-options">
+                  <h3>{t('counter.title')}</h3>
+                  <span className="group">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          counterValue: (selectedAnnotation.counterValue ?? 0) - 1,
+                        });
+                      }}
+                    >
+                      {t('counter.decrement')}
+                    </button>
+                    <label className="field">
+                      {t('counter.value')}
+                      <input
+                        type="number"
+                        value={selectedAnnotation.counterValue ?? 0}
+                        onChange={(e) => {
+                          pushHistoryCoalesced(`counter-${selectedAnnotation.id}`);
+                          updateAnnotation(selectedAnnotation.id, {
+                            counterValue: Number(e.target.value) || 0,
+                          });
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        updateAnnotation(selectedAnnotation.id, {
+                          counterValue: (selectedAnnotation.counterValue ?? 0) + 1,
+                        });
+                      }}
+                    >
+                      {t('counter.increment')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushHistory(activePane);
+                        updateAnnotation(selectedAnnotation.id, { counterValue: 0 });
+                      }}
+                    >
+                      {t('counter.reset')}
+                    </button>
+                  </span>
+                </div>
               )}
               <span className="group">
                 <button type="button" disabled={undoStack.length === 0} onClick={undo}>
@@ -2014,6 +3739,38 @@ export default function App() {
                 </button>
               </span>
             </div>
+          </section>
+          )}
+
+          {mode === 'measure' && (
+          <>
+          <section aria-label={t('tools.label')}>
+            <h2>{t('tools.label')}</h2>
+            <div className="tool-grid">
+              {TOOLS.filter((item) => MODE_TOOLS.measure.includes(item.id)).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={tool === item.id ? 'active' : ''}
+                  disabled={!activeSource}
+                  onClick={() => selectTool(item.id)}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+            <p className="hint-text">
+              {calibrationHint ??
+                t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintSelect')}
+            </p>
+            <span className="group">
+              <button type="button" disabled={undoStack.length === 0} onClick={undo}>
+                {t('tools.undo')}
+              </button>
+              <button type="button" disabled={redoStack.length === 0} onClick={redo}>
+                {t('tools.redo')}
+              </button>
+            </span>
           </section>
 
           <section aria-label={t('calibration.title')}>
@@ -2057,7 +3814,7 @@ export default function App() {
                 type="button"
                 className={calibrating ? 'active' : ''}
                 disabled={!activeSource}
-                onClick={() => setTool(calibrating ? 'select' : 'calibrate')}
+                onClick={() => selectTool(calibrating ? 'select' : 'calibrate')}
               >
                 {calibrating ? t('calibration.stop') : t('calibration.start')}
               </button>
@@ -2244,7 +4001,7 @@ export default function App() {
                             ...bundle,
                             selectedTrackId: track.id,
                           }));
-                          setTool('track');
+                          selectTool('track');
                         }}
                       >
                         <span
@@ -2338,7 +4095,92 @@ export default function App() {
               </div>
             )}
           </section>
+          </>
+          )}
 
+          {mode === 'annotate' && (
+          <section aria-label={t('keyframes.title')}>
+            <h2>{t('keyframes.title')}</h2>
+            <div className="group">
+              <button type="button" disabled={!source} onClick={() => void addKeyframe()}>
+                {t('keyframes.add')}
+              </button>
+              <button
+                type="button"
+                disabled={keyframes.length === 0}
+                title={t('keyframes.prev')}
+                aria-label={t('keyframes.prev')}
+                onClick={() => jumpKeyframe(-1)}
+              >
+                ◀
+              </button>
+              <button
+                type="button"
+                disabled={keyframes.length === 0}
+                title={t('keyframes.next')}
+                aria-label={t('keyframes.next')}
+                onClick={() => jumpKeyframe(1)}
+              >
+                ▶
+              </button>
+            </div>
+            {keyframes.length === 0 ? (
+              <p className="hint-text">{t('keyframes.empty')}</p>
+            ) : (
+              <ul className="keyframe-list">
+                {sortKeyframes(keyframes).map((keyframe) => (
+                  <li
+                    key={keyframe.id}
+                    className={keyframe.id === selectedKeyframeId ? 'selected' : ''}
+                  >
+                    <button
+                      type="button"
+                      className="keyframe-jump"
+                      title={t('keyframes.jumpTitle')}
+                      onClick={() => {
+                        setSelectedKeyframeId(keyframe.id);
+                        seekTo(keyframe.time);
+                      }}
+                    >
+                      {keyframe.thumbnail ? (
+                        <img src={keyframe.thumbnail} alt="" />
+                      ) : (
+                        <span className="keyframe-nothumb" aria-hidden="true" />
+                      )}
+                      <span>{formatTimecode(keyframe.time).slice(3)}</span>
+                    </button>
+                    <textarea
+                      value={keyframe.comment}
+                      placeholder={t('keyframes.commentPlaceholder')}
+                      aria-label={t('keyframes.commentPlaceholder')}
+                      rows={2}
+                      onChange={(e) =>
+                        setKeyframes((prev) =>
+                          prev.map((k) =>
+                            k.id === keyframe.id
+                              ? { ...k, comment: e.target.value }
+                              : k,
+                          ),
+                        )
+                      }
+                    />
+                    <button
+                      type="button"
+                      aria-label={t('keyframes.delete')}
+                      title={t('keyframes.delete')}
+                      onClick={() => deleteKeyframe(keyframe.id)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="hint-text">{t('keyframes.hint')}</p>
+          </section>
+          )}
+
+          {mode === 'annotate' && (
           <section aria-label={t('annotations.title')}>
             <h2>{t('annotations.title')}</h2>
             {activeBundle.annotations.length === 0 ? (
@@ -2386,7 +4228,232 @@ export default function App() {
               </ul>
             )}
           </section>
+          )}
 
+          {mode === 'export' && (
+          <>
+          <section aria-label={t('export.title')}>
+            <h2>{t('export.title')}</h2>
+            <div className="field">
+              <label htmlFor="export-format">{t('export.frameFormat')}</label>
+              <select
+                id="export-format"
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value as ImageFormat)}
+              >
+                <option value="png">PNG</option>
+                <option value="jpeg">JPEG</option>
+              </select>
+            </div>
+            <div className="group">
+              <button
+                type="button"
+                disabled={!activeSource || !!exportProgress}
+                onClick={() => void exportFrame()}
+              >
+                {t('export.frame')}
+              </button>
+              <button
+                type="button"
+                disabled={!source || keyframes.length === 0 || !!exportProgress}
+                onClick={() => void exportKeyframesZip()}
+              >
+                {t('export.keyframesZip')}
+              </button>
+              <button
+                type="button"
+                disabled={!source || keyframes.length === 0 || !!exportProgress}
+                onClick={() => void exportContactSheet()}
+              >
+                {t('export.contactSheet')}
+              </button>
+              <button
+                type="button"
+                disabled={!source || !!exportProgress}
+                onClick={() => void exportReport()}
+              >
+                {t('export.report')}
+              </button>
+              <button
+                type="button"
+                disabled={!activeSource}
+                onClick={exportXlsx}
+              >
+                {t('export.xlsx')}
+              </button>
+            </div>
+            <div className="field">
+              <label htmlFor="export-sequence-fps">{t('export.sequenceFps')}</label>
+              <select
+                id="export-sequence-fps"
+                value={sequenceFpsCap}
+                onChange={(e) => setSequenceFpsCap(e.target.value)}
+              >
+                <option value="full">{t('export.sequenceFpsFull')}</option>
+                {['10', '5', '2', '1'].map((value) => (
+                  <option key={value} value={value}>
+                    {t('export.sequenceFpsValue', { fps: value })}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="group">
+              <button
+                type="button"
+                disabled={!activeSource || !!exportProgress || sequencePlan.paneDuration <= 0}
+                onClick={() => void exportSequence()}
+              >
+                {t('export.sequence')}
+              </button>
+            </div>
+            {activeSource && sequencePlan.paneDuration > 0 && (
+              <p className="hint-text">
+                {t('export.sequencePlan', {
+                  count: sequencePlan.times.length,
+                  range: t(
+                    sequencePlan.useLoop
+                      ? 'export.sequenceRangeLoop'
+                      : 'export.sequenceRangeFull',
+                  ),
+                })}
+                {sequencePlan.capped &&
+                  ` ${t('export.sequenceCapped', {
+                    requested: sequencePlan.requestedCount,
+                    max: MAX_SEQUENCE_FRAMES,
+                  })}`}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor="export-video-range">{t('export.videoRange')}</label>
+              <select
+                id="export-video-range"
+                value={videoRange}
+                onChange={(e) =>
+                  setVideoRange(e.target.value as 'loop' | 'full' | 'slideshow')
+                }
+              >
+                <option value="loop" disabled={activePane !== 'A' || !range}>
+                  {t('export.videoRangeLoop')}
+                </option>
+                <option value="full">{t('export.videoRangeFull')}</option>
+                <option value="slideshow" disabled={activePane !== 'A' || keyframes.length === 0}>
+                  {t('export.videoRangeSlideshow')}
+                </option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="export-video-speed">{t('export.videoSpeed')}</label>
+              <select
+                id="export-video-speed"
+                value={videoSpeed}
+                disabled={videoRange === 'slideshow'}
+                onChange={(e) => setVideoSpeed(e.target.value)}
+              >
+                {['0.25', '0.5', '1', '2'].map((value) => (
+                  <option key={value} value={value}>
+                    {t('export.videoSpeedValue', { speed: value })}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="export-video-height">{t('export.videoResolution')}</label>
+              <select
+                id="export-video-height"
+                value={videoMaxHeight}
+                onChange={(e) => setVideoMaxHeight(e.target.value)}
+              >
+                {['1080', '720'].map((value) => (
+                  <option key={value} value={value}>
+                    {t('export.videoResolutionValue', { height: value })}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={videoPauseKeyframes}
+                disabled={activePane !== 'A' || videoRange === 'slideshow' || keyframes.length === 0}
+                onChange={(e) => setVideoPauseKeyframes(e.target.checked)}
+              />{' '}
+              {t('export.videoPauseKeyframes')}
+            </label>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={videoAudio}
+                disabled={!isTauri() || videoPlan.plan.hasHolds || !activeProbe?.hasAudio}
+                onChange={(e) => setVideoAudio(e.target.checked)}
+              />{' '}
+              {t('export.videoAudio')}
+            </label>
+            <div className="group">
+              <button
+                type="button"
+                disabled={
+                  !activeSource || !!exportProgress ||
+                  videoPlan.plan.totalFrames === 0 || videoPlan.plan.tooLong
+                }
+                onClick={() => void exportVideo()}
+              >
+                {t('export.video')}
+              </button>
+            </div>
+            {activeSource && videoPlan.plan.totalFrames > 0 && (
+              <p className="hint-text">
+                {t('export.videoPlan', {
+                  frames: videoPlan.plan.totalFrames,
+                  duration: videoPlan.plan.outputDuration.toFixed(1),
+                  fps: Math.round(videoPlan.plan.outputFps * 100) / 100,
+                  width: videoPlan.size.width,
+                  height: videoPlan.size.height,
+                })}
+              </p>
+            )}
+            {videoPlan.plan.tooLong && (
+              <p className="hint-text">
+                {t('export.videoTooLong', {
+                  frames: videoPlan.plan.totalFrames,
+                  max: MAX_VIDEO_EXPORT_FRAMES,
+                })}
+              </p>
+            )}
+            {activePane === 'A' && keyframes.length === 0 && (
+              <p className="hint-text">{t('export.videoNoKeyframes')}</p>
+            )}
+            <p className="hint-text">
+              {isTauri() ? t('export.videoHintDesktop') : t('export.videoHintWeb')}
+            </p>
+            {exportProgress && (
+              <>
+                <p className="hint-text" role="status">
+                  {t('export.progress', {
+                    done: exportProgress.done,
+                    total: exportProgress.total,
+                  })}
+                </p>
+                <span className="proxy-progress" aria-hidden="true">
+                  <span
+                    style={{
+                      width: `${exportProgress.total > 0 ? (exportProgress.done / exportProgress.total) * 100 : 0}%`,
+                    }}
+                  />
+                </span>
+                <div className="group">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      exportCancelRef.current = true;
+                    }}
+                  >
+                    {t('export.cancel')}
+                  </button>
+                </div>
+              </>
+            )}
+            <p className="hint-text">{t('export.hint')}</p>
+          </section>
           <section aria-label={t('project.title')}>
             <h2>{t('project.title')}</h2>
             <div className="group">
@@ -2396,38 +4463,30 @@ export default function App() {
               <button type="button" onClick={() => projectInputRef.current?.click()}>
                 {t('project.load')}
               </button>
-              <button type="button" disabled={activeBundle.annotations.length === 0} onClick={exportCsv}>
+              <button
+                type="button"
+                disabled={
+                  activeBundle.annotations.length === 0 &&
+                  (activePane !== 'A' || keyframes.length === 0)
+                }
+                onClick={exportCsv}
+              >
                 {t('project.exportCsv')}
               </button>
               <button
                 type="button"
                 disabled={activeBundle.tracks.every((track) => track.samples.length === 0)}
-                onClick={() => {
-                  const base = (activeSource?.name ?? 'kinetika').replace(/\.[^.]+$/, '');
-                  downloadText(
-                    `${base}-tracks.csv`,
-                    tracksToCsv(activeBundle.tracks, homography, activeFps, smoothingWindow),
-                    'text/csv',
-                  );
-                }}
+                onClick={exportTracksCsv}
               >
                 {t('tracks.exportCsv')}
               </button>
-              <input
-                ref={projectInputRef}
-                type="file"
-                accept="application/json,.json"
-                hidden
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void loadProjectFile(file);
-                  e.target.value = '';
-                }}
-              />
             </div>
             <p className="hint-text">{t('project.autosaved')}</p>
           </section>
+          </>
+          )}
         </aside>
+        )}
       </div>
 
       {error && (
@@ -2474,7 +4533,7 @@ export default function App() {
                   </span>
                 )
               )}
-              {source.path && !proxyPath && (
+              {source.path && (!proxyPath || proxyDeinterlaceA !== deinterlaceA) && (
                 <button
                   type="button"
                   disabled={proxyBusy}
@@ -2546,6 +4605,114 @@ export default function App() {
             {duration > 0 ? ` / ${totalFrames(duration, fps)}` : ''}
           </span>
         </div>
+
+        {source && duration > 0 &&
+          (activeBundle.annotations.length > 0 ||
+            activeBundle.tracks.length > 0 ||
+            keyframes.length > 0) && (
+            <div className="timeline-lanes">
+              {keyframes.length > 0 && (
+                <div
+                  className="timeline-lane"
+                  role="group"
+                  aria-label={t('timeline.laneKeyframes')}
+                >
+                  <span className="lane-label">{t('timeline.laneKeyframes')}</span>
+                  <div className="lane-track">
+                    {sortKeyframes(keyframes).map((keyframe) => (
+                      <button
+                        key={keyframe.id}
+                        type="button"
+                        className="lane-marker lane-keyframe"
+                        style={{
+                          left: `${(Math.min(keyframe.time, duration) / duration) * 100}%`,
+                        }}
+                        title={`${formatTimecode(keyframe.time).slice(3)} ${keyframe.comment}`}
+                        aria-label={t('keyframes.jumpTitle')}
+                        onClick={() => {
+                          setSelectedKeyframeId(keyframe.id);
+                          seekTo(keyframe.time);
+                        }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {activeBundle.annotations.length > 0 && (
+                <div
+                  className="timeline-lane"
+                  role="group"
+                  aria-label={t('timeline.laneAnnotations')}
+                >
+                  <span className="lane-label">{t('timeline.laneAnnotations')}</span>
+                  <div className="lane-track">
+                    {activeBundle.annotations.map((annotation) => (
+                      <button
+                        key={annotation.id}
+                        type="button"
+                        className="lane-marker"
+                        style={{
+                          left: `${(Math.min(annotation.time, duration) / duration) * 100}%`,
+                          background: annotation.color,
+                        }}
+                        title={`${formatTimecode(annotation.time).slice(3)} ${
+                          annotation.text ||
+                          t(`annotations.type.${annotation.type}` as TranslationKey)
+                        }`}
+                        aria-label={t('timeline.laneAnnotations')}
+                        onClick={() => {
+                          updateBundle(activePane, (bundle) => ({
+                            ...bundle,
+                            selectedId: annotation.id,
+                          }));
+                          seekActive(annotation.time);
+                        }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {activeBundle.tracks.some((track) => track.samples.length > 0) && (
+                <div
+                  className="timeline-lane"
+                  role="group"
+                  aria-label={t('timeline.laneTracks')}
+                >
+                  <span className="lane-label">{t('timeline.laneTracks')}</span>
+                  <div className="lane-track">
+                    {activeBundle.tracks
+                      .filter((track) => track.samples.length > 0)
+                      .map((track) => {
+                        const start = track.samples[0]?.time ?? 0;
+                        const end =
+                          track.samples[track.samples.length - 1]?.time ?? start;
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            className="lane-span"
+                            style={{
+                              left: `${(Math.min(start, duration) / duration) * 100}%`,
+                              width: `${Math.max(0.6, ((Math.min(end, duration) - Math.min(start, duration)) / duration) * 100)}%`,
+                              background: track.color,
+                            }}
+                            title={track.name}
+                            aria-label={track.name}
+                            onClick={() => {
+                              updateBundle(activePane, (bundle) => ({
+                                ...bundle,
+                                selectedTrackId: track.id,
+                              }));
+                              seekActive(start);
+                            }}
+                          />
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
         <div className="controls">
           <div className="group" role="group" aria-label={t('transport.label')}>
@@ -2643,6 +4810,14 @@ export default function App() {
           })}
         </p>
       </section>
+
+      {paletteOpen && (
+        <CommandPalette
+          commands={commands}
+          onClose={() => setPaletteOpen(false)}
+          t={t}
+        />
+      )}
     </div>
   );
 }

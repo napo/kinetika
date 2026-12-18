@@ -32,6 +32,8 @@ export interface VideoProbe {
   fileSizeBytes: number;
   rotationDeg: number;
   hasAudio: boolean;
+  /** ffprobe field_order: 'progressive', 'tt', 'bb', ... (phase 7b). */
+  fieldOrder: string;
 }
 
 export interface ExtractedFrame {
@@ -80,12 +82,14 @@ export function extractFrame(
   timestampMs: number,
   maxWidth: number,
   performanceMode: PerformanceMode,
+  deinterlace = false,
 ): Promise<ExtractedFrame | null> {
   return invoke<ExtractedFrame>('extract_frame', {
     path,
     timestampMs: Math.max(0, Math.round(timestampMs)),
     maxWidth,
     performanceMode,
+    deinterlace,
   });
 }
 
@@ -93,8 +97,53 @@ export function makeProxy(
   path: string,
   targetHeight: number,
   performanceMode: PerformanceMode,
+  deinterlace = false,
 ): Promise<ProxyResult | null> {
-  return invoke<ProxyResult>('make_proxy', { path, targetHeight, performanceMode });
+  return invoke<ProxyResult>('make_proxy', {
+    path,
+    targetHeight,
+    performanceMode,
+    deinterlace,
+  });
+}
+
+// --- Annotated video export session (phase 7b) ---------------------------
+// The frontend streams composited JPEG frames; Rust pipes them into
+// FFmpeg (CPU x264 MP4 in the Downloads folder). One session at a time.
+
+export interface ExportAudioSpec {
+  sourcePath: string;
+  startSec: number;
+  endSec: number;
+  speed: number;
+}
+
+export interface ExportVideoResult {
+  outputPath: string;
+  fileSizeBytes: number;
+  framesWritten: number;
+}
+
+/** Begin a session; resolves to the final output path (Downloads). */
+export function exportVideoBegin(
+  filename: string,
+  fps: number,
+  durationSec: number,
+  audio: ExportAudioSpec | null,
+): Promise<string | null> {
+  return invoke<string>('export_video_begin', { filename, fps, durationSec, audio });
+}
+
+export function exportVideoWriteFrame(jpegBase64: string): Promise<number | null> {
+  return invoke<number>('export_video_write_frame', { jpegBase64 });
+}
+
+export function exportVideoFinish(): Promise<ExportVideoResult | null> {
+  return invoke<ExportVideoResult>('export_video_finish');
+}
+
+export function exportVideoCancel(): Promise<void | null> {
+  return invoke<void>('export_video_cancel');
 }
 
 /** Subscribe to proxy encoding progress; resolves to an unsubscribe function. */
@@ -127,6 +176,13 @@ export function engineErrorKey(error: unknown): { key: TranslationKey; raw: stri
       return { key: 'engine.frameFailed', raw };
     case 'proxy_failed':
       return { key: 'engine.proxyFailed', raw };
+    case 'export_failed':
+    case 'export_not_started':
+    case 'export_in_progress':
+    case 'invalid_filename':
+    case 'invalid_export_plan':
+    case 'invalid_frame_data':
+      return { key: 'engine.exportFailed', raw };
     case 'timeout':
       return { key: 'engine.timeout', raw };
     case 'cache_unavailable':

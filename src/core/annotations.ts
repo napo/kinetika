@@ -9,6 +9,11 @@
  * (null = visible from its time onward). When a plane homography is
  * available, measurements are real meters/degrees on the calibrated plane;
  * otherwise they fall back to image pixels (aspect-corrected).
+ *
+ * Phase 6b adds arrow, cross, ellipse, rectangle, polygon, stopwatch
+ * and counter tools plus per-annotation style (line width, opacity).
+ * Ellipse/rectangle points are opposite bounding-box corners; polygon
+ * points are vertices in click order (closed implicitly).
  */
 
 import {
@@ -17,7 +22,19 @@ import {
   type Point,
 } from './homography';
 
-export type AnnotationType = 'marker' | 'line' | 'angle' | 'freehand' | 'text';
+export type AnnotationType =
+  | 'marker'
+  | 'line'
+  | 'arrow'
+  | 'cross'
+  | 'angle'
+  | 'ellipse'
+  | 'rectangle'
+  | 'polygon'
+  | 'freehand'
+  | 'text'
+  | 'stopwatch'
+  | 'counter';
 
 export interface Annotation {
   id: string;
@@ -31,15 +48,32 @@ export interface Annotation {
   color: string;
   /** Label for text annotations (and optional name for the others). */
   text?: string;
+  /** Stroke width in CSS pixels at 1x zoom (phase 6b style). */
+  lineWidth?: number;
+  /** Opacity 0..1 (phase 6b style). */
+  opacity?: number;
+  /** Stopwatch: start time in seconds (defaults to `time`). */
+  stopwatchStart?: number;
+  /** Stopwatch: stop time in seconds; null/absent = still running. */
+  stopwatchEnd?: number | null;
+  /** Counter: current value (defaults to 0). */
+  counterValue?: number;
 }
 
-/** Points needed to complete each tool. Freehand is open-ended. */
+/** Points needed to complete each tool. Freehand/polygon are open-ended. */
 export const TOOL_POINT_COUNT: Record<AnnotationType, number> = {
   marker: 1,
   line: 2,
+  arrow: 2,
+  cross: 1,
   angle: 3,
+  ellipse: 2,
+  rectangle: 2,
+  polygon: Number.POSITIVE_INFINITY,
   freehand: Number.POSITIVE_INFINITY,
   text: 1,
+  stopwatch: 1,
+  counter: 1,
 };
 
 export const ANNOTATION_COLORS = [
@@ -50,6 +84,53 @@ export const ANNOTATION_COLORS = [
   '#ffffff', // white
   '#e040fb', // magenta
 ] as const;
+
+export const DEFAULT_LINE_WIDTH = 2.5;
+export const MIN_LINE_WIDTH = 1;
+export const MAX_LINE_WIDTH = 10;
+export const DEFAULT_OPACITY = 1;
+
+export interface AnnotationStyle {
+  color: string;
+  lineWidth: number;
+  opacity: number;
+}
+
+/** Effective style with defaults applied and values clamped. */
+export function annotationStyle(annotation: Annotation): AnnotationStyle {
+  const width = annotation.lineWidth;
+  const opacity = annotation.opacity;
+  return {
+    color: annotation.color,
+    lineWidth:
+      typeof width === 'number' && Number.isFinite(width)
+        ? Math.min(MAX_LINE_WIDTH, Math.max(MIN_LINE_WIDTH, width))
+        : DEFAULT_LINE_WIDTH,
+    opacity:
+      typeof opacity === 'number' && Number.isFinite(opacity)
+        ? Math.min(1, Math.max(0.05, opacity))
+        : DEFAULT_OPACITY,
+  };
+}
+
+/** Stopwatch elapsed seconds at `time`, frozen after the stop time. */
+export function stopwatchElapsed(annotation: Annotation, time: number): number {
+  const start = annotation.stopwatchStart ?? annotation.time;
+  const end = annotation.stopwatchEnd ?? null;
+  const effective = end === null ? time : Math.min(time, end);
+  return Math.max(0, effective - start);
+}
+
+/** `MM:SS.mmm` display for the stopwatch tool. */
+export function formatStopwatch(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const minutes = Math.floor(safe / 60);
+  const rest = safe - minutes * 60;
+  const whole = Math.floor(rest);
+  const millis = Math.floor((rest - whole) * 1000);
+  const pad = (value: number, width: number) => String(value).padStart(width, '0');
+  return `${pad(minutes, 2)}:${pad(whole, 2)}.${pad(millis, 3)}`;
+}
 
 let idCounter = 0;
 
@@ -100,6 +181,109 @@ export function pointSegmentDistance(p: Point, a: Point, b: Point): number {
   return distance(p, { x: a.x + t * abx, y: a.y + t * aby });
 }
 
+/** Ray-casting point-in-polygon test (normalized coordinates). */
+export function pointInPolygon(point: Point, polygon: Point[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i] as Point;
+    const b = polygon[j] as Point;
+    const crosses =
+      a.y > point.y !== b.y > point.y &&
+      point.x < ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x;
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
+/** Bounding box of two opposite corners, normalized min/max. */
+export function boundingBox(a: Point, b: Point): { min: Point; max: Point } {
+  return {
+    min: { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) },
+    max: { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) },
+  };
+}
+
+function annotationDistance(
+  annotation: Annotation,
+  target: Point,
+  scaled: (p: Point) => Point,
+): number {
+  const pts = annotation.points.map(scaled);
+  const first = pts[0] as Point;
+  switch (annotation.type) {
+    case 'marker':
+    case 'text':
+    case 'cross':
+    case 'stopwatch':
+    case 'counter':
+      return distance(target, first);
+    case 'angle': {
+      if (pts.length < 2) return distance(target, first);
+      const vertex = pts[1] as Point;
+      let dist = pointSegmentDistance(target, first, vertex);
+      if (pts[2]) dist = Math.min(dist, pointSegmentDistance(target, vertex, pts[2]));
+      return Math.min(dist, distance(target, vertex));
+    }
+    case 'rectangle': {
+      if (pts.length < 2) return distance(target, first);
+      const { min, max } = boundingBox(first, pts[1] as Point);
+      const inside =
+        target.x >= min.x && target.x <= max.x &&
+        target.y >= min.y && target.y <= max.y;
+      if (inside) return 0;
+      const corners = [
+        min,
+        { x: max.x, y: min.y },
+        max,
+        { x: min.x, y: max.y },
+      ];
+      return Math.min(
+        ...corners.map((corner, i) =>
+          pointSegmentDistance(target, corner, corners[(i + 1) % 4] as Point),
+        ),
+      );
+    }
+    case 'ellipse': {
+      if (pts.length < 2) return distance(target, first);
+      const { min, max } = boundingBox(first, pts[1] as Point);
+      const center = { x: (min.x + max.x) / 2, y: (min.y + max.y) / 2 };
+      const rx = Math.max(1e-9, (max.x - min.x) / 2);
+      const ry = Math.max(1e-9, (max.y - min.y) / 2);
+      const normalized = Math.hypot(
+        (target.x - center.x) / rx,
+        (target.y - center.y) / ry,
+      );
+      // Inside counts as a hit; outside approximates distance to the rim.
+      return normalized <= 1 ? 0 : (normalized - 1) * Math.min(rx, ry);
+    }
+    case 'polygon': {
+      if (pts.length < 3) {
+        return pts.length === 2
+          ? pointSegmentDistance(target, first, pts[1] as Point)
+          : distance(target, first);
+      }
+      if (pointInPolygon(target, pts)) return 0;
+      let dist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < pts.length; i++) {
+        dist = Math.min(
+          dist,
+          pointSegmentDistance(target, pts[i] as Point, pts[(i + 1) % pts.length] as Point),
+        );
+      }
+      return dist;
+    }
+    default: {
+      // line, arrow, freehand: polyline segments.
+      if (pts.length === 1) return distance(target, first);
+      let dist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        dist = Math.min(dist, pointSegmentDistance(target, pts[i] as Point, pts[i + 1] as Point));
+      }
+      return dist;
+    }
+  }
+}
+
 /**
  * Hit test in normalized coordinates. `tolerance` is in normalized units
  * of the x axis; y is scaled by `aspect` (width/height) so the tolerance
@@ -116,20 +300,8 @@ export function hitTestAnnotation(
   let best: Annotation | null = null;
   let bestDist = tolerance;
   for (const annotation of annotations) {
-    const pts = annotation.points.map(scaled);
-    let dist: number;
-    if (pts.length === 1) {
-      dist = distance(target, pts[0] as Point);
-    } else {
-      dist = Number.POSITIVE_INFINITY;
-      for (let i = 0; i + 1 < pts.length; i++) {
-        dist = Math.min(dist, pointSegmentDistance(target, pts[i] as Point, pts[i + 1] as Point));
-      }
-      // Angle arms are vertex-centered: also test the closing segment.
-      if (annotation.type === 'angle' && pts.length === 3) {
-        dist = Math.min(dist, distance(target, pts[1] as Point));
-      }
-    }
+    if (annotation.points.length === 0) continue;
+    const dist = annotationDistance(annotation, target, scaled);
     if (dist <= bestDist) {
       bestDist = dist;
       best = annotation;
@@ -161,15 +333,21 @@ export function nearestPointIndex(
 export interface Measurement {
   value: number;
   unit: 'm' | 'px' | 'deg';
-  /** True when the value comes from the calibrated calibrated plane. */
+  /** True when the value comes from the calibrated plane. */
   calibrated: boolean;
+  /**
+   * Second dimension for rectangle/ellipse (depth / vertical diameter),
+   * same unit as `value`. Absent for single-value measurements.
+   */
+  secondaryValue?: number;
 }
 
 /**
- * Measure an annotation: line/freehand length, angle at the vertex.
+ * Measure an annotation: line/arrow length, freehand/polygon perimeter,
+ * angle at the vertex, rectangle width x depth, ellipse diameters.
  * With a homography, points are mapped to plane meters first; without
- * one, normalized points are scaled to image pixels. Markers/text have
- * no measurement.
+ * one, normalized points are scaled to image pixels. Markers, crosses,
+ * text, stopwatches and counters have no measurement.
  */
 export function measureAnnotation(
   annotation: Annotation,
@@ -177,38 +355,84 @@ export function measureAnnotation(
   imageWidth: number,
   imageHeight: number,
 ): Measurement | null {
+  const mapPoint = (p: Point): Point | null => {
+    if (homography) return applyHomography(homography, p);
+    return { x: p.x * imageWidth, y: p.y * imageHeight };
+  };
   const pts: Point[] = [];
   for (const p of annotation.points) {
-    if (homography) {
-      const plane = applyHomography(homography, p);
-      if (!plane) return null;
-      pts.push(plane);
-    } else {
-      pts.push({ x: p.x * imageWidth, y: p.y * imageHeight });
-    }
+    const mapped = mapPoint(p);
+    if (!mapped) return null;
+    pts.push(mapped);
   }
   const unit = homography ? 'm' : 'px';
-  if (annotation.type === 'line' && pts.length >= 2) {
-    return { value: distance(pts[0] as Point, pts[1] as Point), unit, calibrated: homography !== null };
+  const calibrated = homography !== null;
+  switch (annotation.type) {
+    case 'line':
+    case 'arrow':
+      if (pts.length < 2) return null;
+      return { value: distance(pts[0] as Point, pts[1] as Point), unit, calibrated };
+    case 'freehand': {
+      if (pts.length < 2) return null;
+      let total = 0;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        total += distance(pts[i] as Point, pts[i + 1] as Point);
+      }
+      return { value: total, unit, calibrated };
+    }
+    case 'polygon': {
+      if (pts.length < 3) return null;
+      let total = 0;
+      for (let i = 0; i < pts.length; i++) {
+        total += distance(pts[i] as Point, pts[(i + 1) % pts.length] as Point);
+      }
+      return { value: total, unit, calibrated };
+    }
+    case 'angle': {
+      if (pts.length < 3) return null;
+      const [a, vertex, b] = pts as [Point, Point, Point];
+      const v1 = { x: a.x - vertex.x, y: a.y - vertex.y };
+      const v2 = { x: b.x - vertex.x, y: b.y - vertex.y };
+      const n1 = Math.hypot(v1.x, v1.y);
+      const n2 = Math.hypot(v2.x, v2.y);
+      if (n1 === 0 || n2 === 0) return null;
+      const cos = Math.max(-1, Math.min(1, (v1.x * v2.x + v1.y * v2.y) / (n1 * n2)));
+      return {
+        value: (Math.acos(cos) * 180) / Math.PI,
+        unit: 'deg',
+        calibrated,
+      };
+    }
+    case 'rectangle':
+    case 'ellipse': {
+      if (annotation.points.length < 2) return null;
+      // Map all four bounding-box corners so perspective is honored:
+      // width/depth are the mean lengths of opposite sides. For an
+      // ellipse these are the horizontal/vertical diameters of its box.
+      const { min, max } = boundingBox(
+        annotation.points[0] as Point,
+        annotation.points[1] as Point,
+      );
+      const corners: Point[] = [];
+      for (const corner of [
+        min,
+        { x: max.x, y: min.y },
+        max,
+        { x: min.x, y: max.y },
+      ]) {
+        const mapped = mapPoint(corner);
+        if (!mapped) return null;
+        corners.push(mapped);
+      }
+      const [tl, tr, br, bl] = corners as [Point, Point, Point, Point];
+      return {
+        value: (distance(tl, tr) + distance(bl, br)) / 2,
+        secondaryValue: (distance(tl, bl) + distance(tr, br)) / 2,
+        unit,
+        calibrated,
+      };
+    }
+    default:
+      return null;
   }
-  if (annotation.type === 'freehand' && pts.length >= 2) {
-    let total = 0;
-    for (let i = 0; i + 1 < pts.length; i++) total += distance(pts[i] as Point, pts[i + 1] as Point);
-    return { value: total, unit, calibrated: homography !== null };
-  }
-  if (annotation.type === 'angle' && pts.length >= 3) {
-    const [a, vertex, b] = pts as [Point, Point, Point];
-    const v1 = { x: a.x - vertex.x, y: a.y - vertex.y };
-    const v2 = { x: b.x - vertex.x, y: b.y - vertex.y };
-    const n1 = Math.hypot(v1.x, v1.y);
-    const n2 = Math.hypot(v2.x, v2.y);
-    if (n1 === 0 || n2 === 0) return null;
-    const cos = Math.max(-1, Math.min(1, (v1.x * v2.x + v1.y * v2.y) / (n1 * n2)));
-    return {
-      value: (Math.acos(cos) * 180) / Math.PI,
-      unit: 'deg',
-      calibrated: homography !== null,
-    };
-  }
-  return null;
 }
