@@ -722,3 +722,22 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .workspace-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .parity-grid .field { align-items: flex-start; text-align: left; }
 .parity-grid h3 { margin: 10px 0 0; }
+
+/* Guided model-download fallback (web CORS block) */
+.detect-fallback {
+  border: 1px solid var(--border, #334155);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  display: grid;
+  gap: 6px;
+}
+.detect-fallback h5 { margin: 0; }
+.detect-fallback .button-link {
+  justify-self: start;
+  padding: 6px 12px;
+  border: 1px solid var(--border, #334155);
+  border-radius: 6px;
+  text-decoration: none;
+  color: inherit;
+}

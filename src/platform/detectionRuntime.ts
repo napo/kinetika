@@ -26,6 +26,7 @@ import {
   type ModelInfo,
 } from '../core/detection';
 import type { PerformanceMode } from '../core/performance';
+import { isTauri } from './openVideo';
 // Vite emits these as separate assets, fetched only when detection runs.
 import ortWasmUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
 import ortMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.mjs?url';
@@ -261,19 +262,74 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
     .join('');
 }
 
+interface NativeDownloadedModel {
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  base64: string;
+  fromCache: boolean;
+}
+
+/**
+ * Desktop path: Rust downloads natively (GitHub release assets have
+ * no CORS headers, so the webview fetch is blocked), verifies the
+ * checksum and caches in the app data directory.
+ */
+async function downloadModelNative(
+  url: string,
+  name: string,
+  onProgress: (fraction: number | null) => void,
+  expectedSha256: string,
+): Promise<Uint8Array> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<{ received: number; total: number | null }>(
+    'model-download-progress',
+    (event) => {
+      const { received, total } = event.payload;
+      onProgress(total && total > 0 ? received / total : null);
+    },
+  ).catch(() => null);
+  try {
+    const result = await invoke<NativeDownloadedModel>('download_model', {
+      url,
+      name,
+      expectedSha256,
+    });
+    const binary = atob(result.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const validation = validateModelBytes(bytes, name);
+    if (!validation.ok) throw new Error(`model_${validation.reason}`);
+    return bytes;
+  } catch (error) {
+    // Rust errors are stable codes; anything else is unknown.
+    const code = typeof error === 'string' ? error : 'download_unknown';
+    throw new Error(code);
+  } finally {
+    unlisten?.();
+  }
+}
+
 export async function downloadModel(
   url: string,
   name: string,
   onProgress: (fraction: number | null) => void,
   expectedSha256?: string,
 ): Promise<Uint8Array> {
+  if (isTauri() && expectedSha256) {
+    return downloadModelNative(url, name, onProgress, expectedSha256);
+  }
   let response: Response;
   try {
     response = await fetch(url);
   } catch {
-    throw new Error('download_network');
+    // CORS blocks and network failures reject identically here.
+    throw new Error('download_cors_or_network');
   }
-  if (!response.ok || !response.body) throw new Error('download_http');
+  if (!response.ok || !response.body) {
+    throw new Error(`download_http:${response.status}`);
+  }
   const total = Number(response.headers.get('content-length') ?? 0);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];

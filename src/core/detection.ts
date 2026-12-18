@@ -279,6 +279,19 @@ export interface AssociationOptions {
   maxGapFrames?: number;
   /** Minimum measured samples for a track to be kept. */
   minSamples?: number;
+  /**
+   * Max plausible speed in normalized frame widths per second.
+   * Links faster than this are rejected instead of drawing
+   * implausible diagonal jumps between different people.
+   */
+  maxSpeed?: number;
+}
+
+/** Plausible speed caps per COCO class (normalized widths/second). */
+export function maxSpeedForClass(classId: number): number {
+  if (classId === SPORTS_BALL_CLASS) return 2.5;
+  if (classId === PERSON_CLASS) return 0.6;
+  return 1.2;
 }
 
 interface OpenTrack {
@@ -329,6 +342,16 @@ export function associateDetections(
       const dt = Math.max(0, frame.time - track.lastTime);
       for (const detection of frame.detections) {
         if (detection.classId !== track.classId) continue;
+        // Plausibility gate on the actual jump, not just the
+        // predicted cost: a person cannot cross the frame between
+        // two samples, whatever the velocity prediction says.
+        const jump = Math.hypot(
+          detection.x - track.lastDetection.x,
+          detection.y - track.lastDetection.y,
+        );
+        const cap = (options.maxSpeed ?? maxSpeedForClass(track.classId)) * Math.max(dt, 1 / 30)
+          + Math.max(track.lastDetection.width, detection.width);
+        if (jump > cap) continue;
         const cost = matchCost(track, detection, dt);
         if (cost <= maxDistance) candidates.push({ track, detection, cost });
       }
@@ -342,8 +365,13 @@ export function associateDetections(
       usedDetections.add(detection);
       const dt = frame.time - track.lastTime;
       if (dt > 0) {
-        track.velocityX = (detection.x - track.lastDetection.x) / dt;
-        track.velocityY = (detection.y - track.lastDetection.y) / dt;
+        // Smoothed, capped velocity: one noisy box must not fling
+        // the prediction across the frame.
+        const cap = maxSpeedForClass(track.classId);
+        const vx = Math.max(-cap, Math.min(cap, (detection.x - track.lastDetection.x) / dt));
+        const vy = Math.max(-cap, Math.min(cap, (detection.y - track.lastDetection.y) / dt));
+        track.velocityX = track.velocityX * 0.5 + vx * 0.5;
+        track.velocityY = track.velocityY * 0.5 + vy * 0.5;
       }
       track.samples.push({
         time: frame.time,
@@ -385,7 +413,32 @@ export function associateDetections(
   }
   closed.push(...open);
 
-  return closed
+  // Merge fragments: same class, non-overlapping in time, short
+  // gap, and the later fragment starts where the earlier one's
+  // motion predicts — one person briefly occluded, not two people.
+  const merged: OpenTrack[] = [];
+  for (const track of closed.sort((a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0))) {
+    const first = track.samples[0];
+    const target = first && merged.find((candidate) => {
+      if (candidate.classId !== track.classId) return false;
+      const gap = first.time - candidate.lastTime;
+      if (gap <= 0 || gap > 1) return false;
+      const px = candidate.lastDetection.x + candidate.velocityX * gap;
+      const py = candidate.lastDetection.y + candidate.velocityY * gap;
+      return Math.hypot(first.point.x - px, first.point.y - py) <= maxDistance;
+    });
+    if (target) {
+      target.samples.push(...track.samples);
+      target.lastDetection = track.lastDetection;
+      target.lastTime = track.lastTime;
+      target.velocityX = track.velocityX;
+      target.velocityY = track.velocityY;
+    } else {
+      merged.push(track);
+    }
+  }
+
+  return merged
     .filter((track) => track.samples.length >= minSamples)
     .map((track) => ({
       classId: track.classId,
@@ -568,4 +621,127 @@ export function validateModelBytes(
     return { ok: false, reason: 'not-onnx' };
   }
   return { ok: true };
+}
+
+/**
+ * Model-download failure classification. GitHub release assets are
+ * served without CORS headers (verified 2026-12-18: neither the 302
+ * nor the final asset carries Access-Control-Allow-Origin), so a
+ * browser fetch from the web build is blocked and surfaces only as
+ * an opaque TypeError — indistinguishable from a plain network
+ * failure. Desktop downloads natively (Rust) and never hits CORS;
+ * web falls back to a guided manual download + file picker.
+ */
+export type ModelDownloadErrorCode =
+  | 'download_cors_or_network'
+  | 'download_http'
+  | 'model_checksum'
+  | 'model_empty'
+  | 'model_too-large'
+  | 'model_not-onnx'
+  | 'download_unknown'
+  | 'module_load';
+
+export interface ClassifiedDownloadError {
+  code: ModelDownloadErrorCode;
+  httpStatus: number | null;
+}
+
+export function classifyDownloadError(error: unknown): ClassifiedDownloadError {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const http = message.match(/^download_http:(\d{3})$/);
+  if (http) return { code: 'download_http', httpStatus: Number(http[1]) };
+  if (message === 'download_http') return { code: 'download_http', httpStatus: null };
+  if (
+    message === 'download_network' ||
+    message === 'download_cors_or_network' ||
+    // Browser fetch rejects CORS and network failures identically.
+    (error instanceof TypeError && /fetch|network|load failed/i.test(message))
+  ) {
+    return { code: 'download_cors_or_network', httpStatus: null };
+  }
+  if (message === 'model_checksum') return { code: 'model_checksum', httpStatus: null };
+  if (message === 'model_empty') return { code: 'model_empty', httpStatus: null };
+  if (message === 'model_too-large') return { code: 'model_too-large', httpStatus: null };
+  if (message === 'model_not-onnx') return { code: 'model_not-onnx', httpStatus: null };
+  if (
+    /dynamically imported module|failed to fetch dynamically|importing a module script failed|error loading dynamically/i.test(message)
+  ) {
+    return { code: 'module_load', httpStatus: null };
+  }
+  return { code: 'download_unknown', httpStatus: null };
+}
+
+/** What the UI should offer next after a download failure. */
+export function downloadFallbackAction(
+  code: ModelDownloadErrorCode,
+  desktop: boolean,
+): 'guided-manual' | 'retry' | 'none' {
+  // On web, a CORS/network block will fail identically on retry:
+  // guide the user to download the file and load it locally.
+  if (code === 'download_cors_or_network' && !desktop) return 'guided-manual';
+  if (code === 'download_cors_or_network' || code === 'download_http') return 'retry';
+  return 'none';
+}
+
+/** Per-class diagnostics after a detection run. */
+export interface ClassDiagnostics {
+  classId: number;
+  count: number;
+  maxConfidence: number;
+}
+
+export function summarizeDetections(
+  frames: readonly FrameDetections[],
+  classIds: readonly number[],
+): ClassDiagnostics[] {
+  return classIds.map((classId) => {
+    let count = 0;
+    let maxConfidence = 0;
+    for (const frame of frames) {
+      for (const d of frame.detections) {
+        if (d.classId !== classId) continue;
+        count += 1;
+        if (d.confidence > maxConfidence) maxConfidence = d.confidence;
+      }
+    }
+    return { classId, count, maxConfidence };
+  });
+}
+
+/**
+ * 2x2 overlapping tiles for small-object inference: each tile is
+ * upscaled to the model input, so a small ball occupies roughly
+ * twice the pixels it would in the full frame. Overlap avoids
+ * cutting objects on tile borders; merged results go through NMS.
+ */
+export interface TileRect { x: number; y: number; width: number; height: number }
+
+export function tileRects(width: number, height: number, overlap = 0.25): TileRect[] {
+  const tileW = Math.round(width / (2 - overlap));
+  const tileH = Math.round(height / (2 - overlap));
+  const stepX = width - tileW;
+  const stepY = height - tileH;
+  return [
+    { x: 0, y: 0, width: tileW, height: tileH },
+    { x: stepX, y: 0, width: tileW, height: tileH },
+    { x: 0, y: stepY, width: tileW, height: tileH },
+    { x: stepX, y: stepY, width: tileW, height: tileH },
+  ];
+}
+
+/** Map tile-local detections back to full-frame normalized coords. */
+export function offsetTileDetections(
+  detections: readonly Detection[],
+  tile: TileRect,
+  frameWidth: number,
+  frameHeight: number,
+): Detection[] {
+  return detections.map((d) => ({
+    ...d,
+    x: (tile.x + d.x * tile.width) / frameWidth,
+    y: (tile.y + d.y * tile.height) / frameHeight,
+    width: (d.width * tile.width) / frameWidth,
+    height: (d.height * tile.height) / frameHeight,
+  }));
 }

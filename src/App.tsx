@@ -285,9 +285,16 @@ import {
   PERSON_CLASS,
   SPORTS_BALL_CLASS,
   associateDetections,
+  classifyDownloadError,
   detectionTracksToTracks,
+  downloadFallbackAction,
   heuristicEvents,
+  nonMaxSuppression,
+  offsetTileDetections,
   sampleTimes,
+  summarizeDetections,
+  tileRects,
+  type ClassDiagnostics,
   type FrameDetections,
 } from './core/detection';
 import {
@@ -787,13 +794,19 @@ export default function App() {
   const [detectProvider, setDetectProvider] = useState<string | null>(null);
   const [detectBusy, setDetectBusy] = useState(false);
   const [detectDownloadPct, setDetectDownloadPct] = useState<number | null>(null);
+  const [detectDownloadFallback, setDetectDownloadFallback] = useState(false);
   const [detectProgress, setDetectProgress] = useState<{ done: number; total: number; ms: number } | null>(null);
   const [detectThreshold, setDetectThreshold] = useState(0.25);
   const [detectSampleFps, setDetectSampleFps] = useState(8);
-  const [detectInputSize, setDetectInputSize] = useState(640);
+  const [detectInputSize, setDetectInputSize] = useState(960); // small ball default; 640 faster
   const [detectPeople, setDetectPeople] = useState(true);
   const [detectBall, setDetectBall] = useState(true);
   const [detectLoopOnly, setDetectLoopOnly] = useState(true);
+  const [detectTiling, setDetectTiling] = useState(false);
+  const [detectMinSamples, setDetectMinSamples] = useState(3);
+  const [detectDiagnostics, setDetectDiagnostics] = useState<{
+    classes: ClassDiagnostics[]; frames: number;
+  } | null>(null);
   const detectSessionRef = useRef<DetectionSession | null>(null);
   const detectCancelRef = useRef(false);
   const detectModelInputRef = useRef<HTMLInputElement | null>(null);
@@ -3213,21 +3226,42 @@ export default function App() {
   // samples frames, associates detections into editable tracks with
   // per-sample confidence, and marks heuristic events as keyframes.
 
-  const ensureDetectSession = useCallback(async (): Promise<DetectionSession | null> => {
-    if (detectSessionRef.current) return detectSessionRef.current;
+  const ensureDetectSession = useCallback(async (inputSize = detectInputSize): Promise<DetectionSession | null> => {
+    if (detectSessionRef.current && detectSessionRef.current.inputSize === inputSize) {
+      return detectSessionRef.current;
+    }
+    if (detectSessionRef.current) {
+      await detectSessionRef.current.dispose().catch(() => undefined);
+      detectSessionRef.current = null;
+    }
     const cached = await loadCachedModel();
     if (!cached) return null;
     const session = await createDetectionSession(
       cached.bytes,
       { name: cached.name, sizeBytes: cached.bytes.length, source: 'cache' },
       perfModeRef.current,
-      detectInputSize,
+      inputSize,
     );
     detectSessionRef.current = session;
     setDetectModelName(cached.name);
     setDetectProvider(session.provider);
     return session;
   }, [detectInputSize]);
+
+  const detectErrorReason = useCallback((error: unknown): string => {
+    const classified = classifyDownloadError(error);
+    return classified.code === 'download_cors_or_network'
+      ? t('detect.errorCors')
+      : classified.code === 'download_http'
+        ? t('detect.errorHttp', { status: classified.httpStatus ?? '—' })
+        : classified.code === 'model_checksum'
+          ? t('detect.errorChecksum')
+          : classified.code === 'module_load'
+            ? t('detect.errorModuleLoad')
+            : classified.code.startsWith('model_')
+              ? t('detect.errorInvalidModel')
+              : t('detect.errorUnknown');
+  }, [t]);
 
   const downloadRecommendedModel = useCallback(async () => {
     const model = CURATED_MODELS[0];
@@ -3251,6 +3285,7 @@ export default function App() {
         detectInputSize,
       );
       detectSessionRef.current = session;
+      setDetectDownloadFallback(false);
       setDetectModelName(model.name);
       setDetectProvider(session.provider);
       setNotice(t('detect.modelReady', {
@@ -3259,14 +3294,16 @@ export default function App() {
         provider: session.provider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
       }));
     } catch (error) {
-      setNotice(t('detect.failed', {
-        reason: error instanceof Error ? error.message : 'unknown',
-      }));
+      const classified = classifyDownloadError(error);
+      setDetectDownloadFallback(
+        downloadFallbackAction(classified.code, isTauri()) === 'guided-manual',
+      );
+      setNotice(t('detect.failed', { reason: detectErrorReason(error) }));
     } finally {
       setDetectBusy(false);
       setDetectDownloadPct(null);
     }
-  }, [detectBusy, detectInputSize, t]);
+  }, [detectBusy, detectInputSize, detectErrorReason, t]);
 
   const loadLocalModel = useCallback(async (file: File) => {
     setDetectBusy(true);
@@ -3282,6 +3319,7 @@ export default function App() {
         detectInputSize,
       );
       detectSessionRef.current = session;
+      setDetectDownloadFallback(false);
       setDetectModelName(file.name);
       setDetectProvider(session.provider);
       setNotice(t('detect.modelReady', {
@@ -3290,15 +3328,13 @@ export default function App() {
         provider: session.provider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
       }));
     } catch (error) {
-      setNotice(t('detect.failed', {
-        reason: error instanceof Error ? error.message : 'unknown',
-      }));
+      setNotice(t('detect.failed', { reason: detectErrorReason(error) }));
     } finally {
       setDetectBusy(false);
     }
-  }, [detectInputSize, t]);
+  }, [detectInputSize, detectErrorReason, t]);
 
-  const runDetection = useCallback(async () => {
+  const runDetection = useCallback(async (overrides?: { inputSize: number; threshold: number; tiling: boolean }) => {
     const pane = activePane;
     const paneSource = pane === 'A' ? source : sourceB;
     if (!paneSource) {
@@ -3312,7 +3348,7 @@ export default function App() {
     setDetectBusy(true);
     detectCancelRef.current = false;
     try {
-      const session = await ensureDetectSession();
+      const session = await ensureDetectSession(overrides?.inputSize ?? detectInputSize);
       if (!session) {
         setNotice(t('detect.needModel'));
         return;
@@ -3354,15 +3390,39 @@ export default function App() {
         const frame = await captureFrameRgba(videoEl, path, at, perfModeRef.current)
           .catch(() => null);
         if (!frame) continue;
-        const { detections, ms } = await session.detect(
-          frame.data, frame.width, frame.height, detectThreshold, classes,
-        );
+        const threshold = overrides?.threshold ?? detectThreshold;
+        let detections;
+        let ms = 0;
+        if (overrides?.tiling ?? detectTiling) {
+          const merged = [];
+          for (const tile of tileRects(frame.width, frame.height)) {
+            const crop = new Uint8ClampedArray(tile.width * tile.height * 4);
+            for (let y = 0; y < tile.height; y++) {
+              const src = ((tile.y + y) * frame.width + tile.x) * 4;
+              crop.set(frame.data.subarray(src, src + tile.width * 4), y * tile.width * 4);
+            }
+            const part = await session.detect(crop, tile.width, tile.height, threshold, classes);
+            ms += part.ms;
+            merged.push(...offsetTileDetections(part.detections, tile, frame.width, frame.height));
+          }
+          detections = nonMaxSuppression(merged);
+        } else {
+          const part = await session.detect(
+            frame.data, frame.width, frame.height, threshold, classes,
+          );
+          detections = part.detections;
+          ms = part.ms;
+        }
         totalMs += ms;
         frames.push({ time: at, detections });
         setDetectProgress({ done: i + 1, total: times.length, ms: totalMs / (i + 1) });
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
-      const associated = associateDetections(frames, paneFps);
+      setDetectDiagnostics({
+        classes: summarizeDetections(frames, [PERSON_CLASS, SPORTS_BALL_CLASS]),
+        frames: frames.length,
+      });
+      const associated = associateDetections(frames, paneFps, { minSamples: detectMinSamples });
       if (associated.length === 0) {
         setNotice(t('detect.none'));
         return;
@@ -3417,9 +3477,7 @@ export default function App() {
         events: events.length,
       }));
     } catch (error) {
-      setNotice(t('detect.failed', {
-        reason: error instanceof Error ? error.message : 'unknown',
-      }));
+      setNotice(t('detect.failed', { reason: detectErrorReason(error) }));
     } finally {
       setDetectBusy(false);
       setDetectProgress(null);
@@ -3427,8 +3485,8 @@ export default function App() {
   }, [
     activePane, source, sourceB, detectBusy, ensureDetectSession, duration,
     durationB, fps, fpsB, detectLoopOnly, range, detectSampleFps,
-    detectPeople, detectBall, detectThreshold, activeBundle.tracks.length,
-    pushHistory, updateBundle, t,
+    detectPeople, detectBall, detectThreshold, detectTiling, detectMinSamples, detectInputSize, activeBundle.tracks.length,
+    pushHistory, updateBundle, detectErrorReason, t,
   ]);
 
   // --- Phase 9b: style presets, custom tools, KVA import ------------------
@@ -8547,6 +8605,35 @@ export default function App() {
                     </button>
                   </>
                 )}
+                {detectDownloadFallback && !detectModelName && (
+                  <div className="detect-fallback" role="status">
+                    <h5>{t('detect.fallbackTitle')}</h5>
+                    <p className="hint-text">
+                      {t('detect.fallbackStep1', {
+                        name: CURATED_MODELS[0]?.name ?? '',
+                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                        license: CURATED_MODELS[0]?.license ?? '',
+                      })}
+                    </p>
+                    <a
+                      className="button-link"
+                      href={CURATED_MODELS[0]?.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t('detect.fallbackOpen')}
+                    </a>
+                    <p className="hint-text">{t('detect.fallbackStep2')}</p>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={detectBusy}
+                      onClick={() => detectModelInputRef.current?.click()}
+                    >
+                      {t('detect.fallbackLoad')}
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   disabled={detectBusy}
@@ -8624,6 +8711,18 @@ export default function App() {
                   <input type="checkbox" checked={detectLoopOnly} onChange={(e) => setDetectLoopOnly(e.target.checked)} />
                   {t('detect.rangeLoop')}
                 </label>
+                <label className="field">
+                  {t('detect.minTrack')}
+                  <select value={detectMinSamples} onChange={(e) => setDetectMinSamples(Number(e.target.value))}>
+                    {[2, 3, 5, 8].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <input type="checkbox" checked={detectTiling} onChange={(e) => setDetectTiling(e.target.checked)} />
+                  {t('detect.tiling')}
+                </label>
                 <button
                   type="button"
                   className={detectBusy ? 'active' : 'primary'}
@@ -8641,6 +8740,37 @@ export default function App() {
                       provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
                     })}
                   </p>
+                )}
+                {detectDiagnostics && (
+                  <>
+                    <p className="hint-text" role="status">
+                      {t('detect.diagnostics', {
+                        people: detectDiagnostics.classes.find((c) => c.classId === PERSON_CLASS)?.count ?? 0,
+                        peopleMax: (detectDiagnostics.classes.find((c) => c.classId === PERSON_CLASS)?.maxConfidence ?? 0).toFixed(2),
+                        ball: detectDiagnostics.classes.find((c) => c.classId === SPORTS_BALL_CLASS)?.count ?? 0,
+                        ballMax: (detectDiagnostics.classes.find((c) => c.classId === SPORTS_BALL_CLASS)?.maxConfidence ?? 0).toFixed(2),
+                        frames: detectDiagnostics.frames,
+                      })}
+                    </p>
+                    {detectBall &&
+                      (detectDiagnostics.classes.find((c) => c.classId === SPORTS_BALL_CLASS)?.count ?? 0) === 0 && (
+                        <>
+                          <p className="hint-text">{t('detect.noBallHint')}</p>
+                          <button
+                            type="button"
+                            disabled={detectBusy}
+                            onClick={() => {
+                              setDetectInputSize(960);
+                              setDetectThreshold(0.15);
+                              setDetectTiling(true);
+                              void runDetection({ inputSize: 960, threshold: 0.15, tiling: true });
+                            }}
+                          >
+                            {t('detect.retrySmallBall')}
+                          </button>
+                        </>
+                      )}
+                  </>
                 )}
               </div>
             </div>

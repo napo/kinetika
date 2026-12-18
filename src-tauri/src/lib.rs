@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod engine;
+mod model;
 mod stream;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,7 +29,8 @@ pub fn run() {
             engine::export_video_finish,
             engine::export_video_cancel,
             engine::scan_folder,
-            stream::register_video_url
+            stream::register_video_url,
+            model::download_model
         ])
         .run(tauri::generate_context!())
         .expect("Kinetika could not start");

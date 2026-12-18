@@ -5,14 +5,19 @@ import { describe, expect, it } from 'vitest';
 import {
   CURATED_MODELS,
   associateDetections,
+  classifyDownloadError,
   decodeYoloOutput,
   detectionTracksToTracks,
+  downloadFallbackAction,
   fillInterpolated,
   heuristicEvents,
   letterboxParams,
   nonMaxSuppression,
   rgbaToTensor,
+  offsetTileDetections,
   sampleTimes,
+  summarizeDetections,
+  tileRects,
   validateModelBytes,
   type Detection,
   type FrameDetections,
@@ -202,5 +207,125 @@ describe('model manager validation', () => {
     expect(validateModelBytes(new TextEncoder().encode('<html>404'), 'm.onnx').ok).toBe(false);
     expect(validateModelBytes(new Uint8Array([0x08, 0x08]), 'm.onnx').ok).toBe(true);
     expect(validateModelBytes(new Uint8Array([0x08]), 'm.txt').ok).toBe(false);
+  });
+});
+
+describe('model download error classification', () => {
+  it('classifies CORS/network, HTTP status and checksum distinctly', () => {
+    expect(classifyDownloadError(new Error('download_cors_or_network')).code)
+      .toBe('download_cors_or_network');
+    expect(classifyDownloadError(new TypeError('Failed to fetch')).code)
+      .toBe('download_cors_or_network');
+    expect(classifyDownloadError(new Error('download_http:404')))
+      .toEqual({ code: 'download_http', httpStatus: 404 });
+    expect(classifyDownloadError(new Error('model_checksum')).code)
+      .toBe('model_checksum');
+    expect(classifyDownloadError(new Error('model_not-onnx')).code)
+      .toBe('model_not-onnx');
+    expect(classifyDownloadError(new Error(
+      'error loading dynamically imported module: http://localhost:5173/node_modules/.vite/deps/onnxruntime-web.js',
+    )).code).toBe('module_load');
+    expect(classifyDownloadError(new Error('boom')).code)
+      .toBe('download_unknown');
+  });
+
+  it('guides web CORS failures to manual download, desktop to retry', () => {
+    expect(downloadFallbackAction('download_cors_or_network', false))
+      .toBe('guided-manual');
+    expect(downloadFallbackAction('download_cors_or_network', true))
+      .toBe('retry');
+    expect(downloadFallbackAction('download_http', false)).toBe('retry');
+    expect(downloadFallbackAction('model_checksum', false)).toBe('none');
+  });
+});
+
+describe('detection diagnostics and tiling', () => {
+  it('reports per-class counts and max confidence (COCO ball = 32)', () => {
+    const frames: FrameDetections[] = [
+      { time: 0, detections: [
+        { classId: 0, confidence: 0.9, x: 0.5, y: 0.5, width: 0.1, height: 0.3 },
+        { classId: 0, confidence: 0.7, x: 0.2, y: 0.5, width: 0.1, height: 0.3 },
+      ]},
+      { time: 0.1, detections: [
+        { classId: 32, confidence: 0.31, x: 0.6, y: 0.3, width: 0.02, height: 0.03 },
+      ]},
+    ];
+    const summary = summarizeDetections(frames, [0, 32]);
+    expect(summary[0]).toEqual({ classId: 0, count: 2, maxConfidence: 0.9 });
+    expect(summary[1]).toEqual({ classId: 32, count: 1, maxConfidence: 0.31 });
+    // Zero-ball case drives the retry hint in the UI.
+    expect(summarizeDetections(frames.slice(0, 1), [32])[0]?.count).toBe(0);
+  });
+
+  it('tiles overlap and map a small ball back to frame coordinates', () => {
+    const tiles = tileRects(854, 480);
+    expect(tiles).toHaveLength(4);
+    expect(tiles[0]?.width).toBeGreaterThan(854 / 2);
+    const ball = { classId: 32, confidence: 0.4, x: 0.5, y: 0.5, width: 0.04, height: 0.06 };
+    const mapped = offsetTileDetections([ball], tiles[3]!, 854, 480);
+    expect(mapped[0]?.x).toBeGreaterThan(0.5);
+    expect(mapped[0]?.y).toBeGreaterThan(0.5);
+    expect(mapped[0]?.width).toBeLessThan(ball.width);
+  });
+});
+
+describe('association sanity', () => {
+  const person = (x: number, y: number) => ({
+    classId: 0, confidence: 0.9, x, y, width: 0.08, height: 0.3,
+  });
+
+  it('rejects implausible person jumps instead of diagonal links', () => {
+    // Two people far apart alternating detections: no track may
+    // teleport across the frame between samples.
+    const frames: FrameDetections[] = [0, 0.125, 0.25, 0.375].map((time, i) => ({
+      time,
+      detections: [person(i % 2 === 0 ? 0.15 : 0.85, 0.5)],
+    }));
+    const tracks = associateDetections(frames, 30, { minSamples: 2 });
+    for (const track of tracks) {
+      const xs = track.samples.filter((s) => s.source === 'auto').map((s) => s.point.x);
+      expect(Math.max(...xs) - Math.min(...xs)).toBeLessThan(0.2);
+    }
+  });
+
+  it('keeps identities through a crossing and merges fragments', () => {
+    const frames: FrameDetections[] = [];
+    for (let i = 0; i < 8; i++) {
+      const t = i * 0.125;
+      const detections = [person(0.3 + i * 0.03, 0.5), person(0.7 - i * 0.03, 0.52)];
+      // Person A occluded for two samples mid-way.
+      frames.push({ time: t, detections: i === 3 || i === 4 ? [detections[1]!] : detections });
+    }
+    const tracks = associateDetections(frames, 30, { minSamples: 3 });
+    expect(tracks).toHaveLength(2);
+    const measured = tracks.map((tr) => tr.samples.filter((s) => s.source === 'auto').length);
+    expect(Math.min(...measured)).toBeGreaterThanOrEqual(6);
+  });
+
+  it('tracks a small fast ball (12px at 854px) across samples', () => {
+    const frames: FrameDetections[] = [];
+    for (let i = 0; i < 6; i++) {
+      frames.push({
+        time: i * 0.125,
+        detections: [{
+          classId: 32, confidence: 0.35,
+          x: 0.2 + i * 0.09, y: 0.3 - i * 0.02,
+          width: 12 / 854, height: 12 / 480,
+        }],
+      });
+    }
+    const tracks = associateDetections(frames, 30, { minSamples: 3 });
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]?.classId).toBe(32);
+    expect(tracks[0]?.samples.filter((s) => s.source === 'auto')).toHaveLength(6);
+  });
+
+  it('minSamples hides 1-2 sample fragments', () => {
+    const frames: FrameDetections[] = [
+      { time: 0, detections: [person(0.5, 0.5)] },
+      { time: 0.125, detections: [person(0.51, 0.5)] },
+    ];
+    expect(associateDetections(frames, 30, { minSamples: 3 })).toHaveLength(0);
+    expect(associateDetections(frames, 30, { minSamples: 2 })).toHaveLength(1);
   });
 });

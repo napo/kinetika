@@ -50,7 +50,25 @@ SHA-256 `634279b4…c053b`, checked on every download). Larger variants
 release (404), so Kinetika does not offer downloads that would fail;
 export your own with Ultralytics and load it as a local file. Weights
 are never bundled silently and never downloaded without an explicit
-click; the license is shown before download. Ultralytics YOLO
+click; the license is shown before download.
+
+Download mechanics differ by platform because GitHub release assets
+are served **without CORS headers** (verified 2026-12-18: neither
+the redirect nor the final asset carries
+`Access-Control-Allow-Origin`), so a browser fetch is blocked:
+
+- **Desktop** downloads natively from Rust (`download_model`
+  command, progress events, SHA-256 verified, cached in the app
+  data directory) — no CORS involved.
+- **Web** cannot fetch the asset directly. The panel says so and
+  guides a two-step flow: open the official download in a new tab,
+  then load the downloaded `.onnx` file (checksum-verified and
+  cached in IndexedDB). Third-party HuggingFace mirrors were
+  checked and rejected: different size/checksum and no declared
+  license, so they are not offered.
+- Vite excludes `onnxruntime-web` from dep optimization; otherwise
+  Firefox dev fails to load the dynamically imported runtime module
+  after `npm install` until the dev server is restarted. Ultralytics YOLO
 weights are AGPL-3.0, the same license family as Kinetika.
 
 ## Providers: CPU, GPU, NPU — honest matrix

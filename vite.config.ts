@@ -14,6 +14,13 @@ export default defineConfig(({ mode }) => ({
   // Desktop/dev keep the default absolute base Tauri expects.
   base: mode === 'web' ? './' : '/',
   plugins: [react()],
+  // onnxruntime-web ships its own WASM/mjs workers: Vite's dep
+  // optimizer rewrites them into .vite/deps and the dynamic import
+  // then fails in Firefox dev ("error loading dynamically imported
+  // module"). Exclude it so the package loads as-is; the .wasm/.mjs
+  // assets are emitted via ?url imports in detectionRuntime.ts.
+  optimizeDeps: { exclude: ['onnxruntime-web'] },
+  worker: { format: 'es' },
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   // Tauri expects a fixed dev port and ignores src-tauri changes
   server: { port: 5173, strictPort: true, watch: { ignored: ['**/src-tauri/**'] } },
