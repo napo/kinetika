@@ -51,9 +51,9 @@ requirement: it is an optional bonus.
   long HD clips): **proxy** workflow — a light 720p copy for analysis, the
   original kept for export.
 - Overlay rendering with Canvas 2D / SVG: no WebGL dependency.
-- Future detection (ONNX) designed for CPU: small model, downscaled input,
-  frame stride to stay near 10 inferences per second of video; a GPU, when
-  present, only speeds things up.
+- Automatic detection (YOLO/ONNX) designed for CPU: one-click model
+  download, sampled frames, editable tracks with confidence; a GPU, when
+  present, only speeds things up. See docs/DETECTION.md.
 
 ### CPU performance budget (design targets)
 

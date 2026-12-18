@@ -278,7 +278,26 @@ import {
   type CompareLayout,
   type SyncModel,
 } from './core/sync';
-import { captureFrameColor, captureThumbnail } from './platform/frameCapture';
+import { captureFrameColor, captureFrameRgba, captureThumbnail } from './platform/frameCapture';
+import {
+  CURATED_MODELS,
+  DETECTION_INPUT_SIZES,
+  PERSON_CLASS,
+  SPORTS_BALL_CLASS,
+  associateDetections,
+  detectionTracksToTracks,
+  heuristicEvents,
+  sampleTimes,
+  type FrameDetections,
+} from './core/detection';
+import {
+  cacheModel,
+  clearCachedModel,
+  createDetectionSession,
+  downloadModel,
+  loadCachedModel,
+  type DetectionSession,
+} from './platform/detectionRuntime';
 import {
   adjacentKeyframeTime,
   boundKeyframes,
@@ -762,6 +781,27 @@ export default function App() {
     status: string;
   } | null>(null);
   const [showTrackDiagnostics, setShowTrackDiagnostics] = useState(true);
+  // Automatic detection (YOLO/ONNX): model session is lazy; the model
+  // is downloaded only on explicit click and cached locally.
+  const [detectModelName, setDetectModelName] = useState<string | null>(null);
+  const [detectProvider, setDetectProvider] = useState<string | null>(null);
+  const [detectBusy, setDetectBusy] = useState(false);
+  const [detectDownloadPct, setDetectDownloadPct] = useState<number | null>(null);
+  const [detectProgress, setDetectProgress] = useState<{ done: number; total: number; ms: number } | null>(null);
+  const [detectThreshold, setDetectThreshold] = useState(0.25);
+  const [detectSampleFps, setDetectSampleFps] = useState(8);
+  const [detectInputSize, setDetectInputSize] = useState(640);
+  const [detectPeople, setDetectPeople] = useState(true);
+  const [detectBall, setDetectBall] = useState(true);
+  const [detectLoopOnly, setDetectLoopOnly] = useState(true);
+  const detectSessionRef = useRef<DetectionSession | null>(null);
+  const detectCancelRef = useRef(false);
+  const detectModelInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    void loadCachedModel().then((cached) => {
+      if (cached) setDetectModelName(cached.name);
+    });
+  }, []);
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
   const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
 
@@ -3164,6 +3204,231 @@ export default function App() {
     selectedTrack, source, sourceB, autoTracking, templateSize, trackStep, fps,
     fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight,
     pushHistory, updateTrack, seekTo, seekB, t, activePane,
+  ]);
+
+
+  // --- Automatic detection (YOLO/ONNX, CPU-first) -------------------------
+  // One-click curated model download (license shown in UI, checksum
+  // verified, cached in IndexedDB) or a local .onnx file. Detection
+  // samples frames, associates detections into editable tracks with
+  // per-sample confidence, and marks heuristic events as keyframes.
+
+  const ensureDetectSession = useCallback(async (): Promise<DetectionSession | null> => {
+    if (detectSessionRef.current) return detectSessionRef.current;
+    const cached = await loadCachedModel();
+    if (!cached) return null;
+    const session = await createDetectionSession(
+      cached.bytes,
+      { name: cached.name, sizeBytes: cached.bytes.length, source: 'cache' },
+      perfModeRef.current,
+      detectInputSize,
+    );
+    detectSessionRef.current = session;
+    setDetectModelName(cached.name);
+    setDetectProvider(session.provider);
+    return session;
+  }, [detectInputSize]);
+
+  const downloadRecommendedModel = useCallback(async () => {
+    const model = CURATED_MODELS[0];
+    if (!model || detectBusy) return;
+    setDetectBusy(true);
+    setDetectDownloadPct(0);
+    try {
+      const bytes = await downloadModel(
+        model.url,
+        model.name,
+        (fraction) => setDetectDownloadPct(fraction === null ? null : Math.round(fraction * 100)),
+        model.sha256,
+      );
+      await cacheModel(model.name, bytes);
+      await detectSessionRef.current?.dispose().catch(() => undefined);
+      detectSessionRef.current = null;
+      const session = await createDetectionSession(
+        bytes,
+        { name: model.name, sizeBytes: bytes.length, source: 'download' },
+        perfModeRef.current,
+        detectInputSize,
+      );
+      detectSessionRef.current = session;
+      setDetectModelName(model.name);
+      setDetectProvider(session.provider);
+      setNotice(t('detect.modelReady', {
+        name: model.name,
+        size: (bytes.length / 1_000_000).toFixed(1),
+        provider: session.provider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+      }));
+    } catch (error) {
+      setNotice(t('detect.failed', {
+        reason: error instanceof Error ? error.message : 'unknown',
+      }));
+    } finally {
+      setDetectBusy(false);
+      setDetectDownloadPct(null);
+    }
+  }, [detectBusy, detectInputSize, t]);
+
+  const loadLocalModel = useCallback(async (file: File) => {
+    setDetectBusy(true);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await cacheModel(file.name, bytes);
+      await detectSessionRef.current?.dispose().catch(() => undefined);
+      detectSessionRef.current = null;
+      const session = await createDetectionSession(
+        bytes,
+        { name: file.name, sizeBytes: bytes.length, source: 'file' },
+        perfModeRef.current,
+        detectInputSize,
+      );
+      detectSessionRef.current = session;
+      setDetectModelName(file.name);
+      setDetectProvider(session.provider);
+      setNotice(t('detect.modelReady', {
+        name: file.name,
+        size: (bytes.length / 1_000_000).toFixed(1),
+        provider: session.provider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+      }));
+    } catch (error) {
+      setNotice(t('detect.failed', {
+        reason: error instanceof Error ? error.message : 'unknown',
+      }));
+    } finally {
+      setDetectBusy(false);
+    }
+  }, [detectInputSize, t]);
+
+  const runDetection = useCallback(async () => {
+    const pane = activePane;
+    const paneSource = pane === 'A' ? source : sourceB;
+    if (!paneSource) {
+      setNotice(t('detect.needVideo'));
+      return;
+    }
+    if (detectBusy) {
+      detectCancelRef.current = true;
+      return;
+    }
+    setDetectBusy(true);
+    detectCancelRef.current = false;
+    try {
+      const session = await ensureDetectSession();
+      if (!session) {
+        setNotice(t('detect.needModel'));
+        return;
+      }
+      const paneDuration = pane === 'A' ? duration : durationB;
+      const paneFps = pane === 'A' ? fps : fpsB;
+      const useRange = detectLoopOnly && pane === 'A' && range !== null;
+      const start = useRange ? (range as { start: number }).start : 0;
+      const end = useRange ? (range as { end: number }).end : paneDuration;
+      const times = sampleTimes(start, end, detectSampleFps);
+      if (times.length === 0) {
+        setNotice(t('detect.none'));
+        return;
+      }
+      const classes: number[] = [
+        ...(detectPeople ? [PERSON_CLASS] : []),
+        ...(detectBall ? [SPORTS_BALL_CLASS] : []),
+      ];
+      const path =
+        (pane === 'A' ? proxyPathRef.current : proxyPathBRef.current) ??
+        paneSource.path ??
+        null;
+      const videoEl = (pane === 'A' ? videoRef : videoRefB).current;
+      (pane === 'A' ? playerRef : playerRefB).current?.pause();
+      const frames: FrameDetections[] = [];
+      let totalMs = 0;
+      for (let i = 0; i < times.length; i++) {
+        if (detectCancelRef.current) break;
+        const at = times[i] as number;
+        if (!path || !isTauri()) {
+          if (!videoEl) break;
+          await new Promise<void>((resolve) => {
+            const done = () => resolve();
+            videoEl.addEventListener('seeked', done, { once: true });
+            videoEl.currentTime = at;
+            window.setTimeout(done, 500);
+          });
+        }
+        const frame = await captureFrameRgba(videoEl, path, at, perfModeRef.current)
+          .catch(() => null);
+        if (!frame) continue;
+        const { detections, ms } = await session.detect(
+          frame.data, frame.width, frame.height, detectThreshold, classes,
+        );
+        totalMs += ms;
+        frames.push({ time: at, detections });
+        setDetectProgress({ done: i + 1, total: times.length, ms: totalMs / (i + 1) });
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+      const associated = associateDetections(frames, paneFps);
+      if (associated.length === 0) {
+        setNotice(t('detect.none'));
+        return;
+      }
+      const className = (classId: number) =>
+        classId === PERSON_CLASS
+          ? t('detect.classNamePerson')
+          : classId === SPORTS_BALL_CLASS
+            ? t('detect.classNameBall')
+            : `class ${classId}`;
+      const newTracks = detectionTracksToTracks(
+        associated,
+        (classId, index) => t('detect.trackName', { className: className(classId), index }),
+        activeBundle.tracks.length,
+      );
+      pushHistory(pane);
+      updateBundle(pane, (bundle) => ({
+        ...bundle,
+        tracks: [...bundle.tracks, ...newTracks],
+        selectedTrackId: newTracks[0]?.id ?? bundle.selectedTrackId,
+      }));
+      const events = heuristicEvents(
+        associated.map((entry, i) => ({
+          classId: entry.classId,
+          name: newTracks[i]?.name ?? '',
+          samples: entry.samples,
+        })),
+      );
+      if (pane === 'A' && events.length > 0) {
+        setKeyframes((prev) => {
+          let next = prev;
+          for (const event of events.slice(0, 50)) {
+            next = boundKeyframes(upsertKeyframe(next, {
+              id: newKeyframeId(),
+              time: event.time,
+              comment: t(
+                event.kind === 'jump' ? 'detect.eventJump' : 'detect.eventDirection',
+                { track: event.trackName },
+              ),
+            }));
+          }
+          return next;
+        });
+      }
+      const measured = associated.reduce(
+        (sum, entry) => sum + entry.samples.filter((s) => s.source === 'auto').length,
+        0,
+      );
+      setNotice(t('detect.done', {
+        tracks: newTracks.length,
+        samples: measured,
+        events: events.length,
+      }));
+    } catch (error) {
+      setNotice(t('detect.failed', {
+        reason: error instanceof Error ? error.message : 'unknown',
+      }));
+    } finally {
+      setDetectBusy(false);
+      setDetectProgress(null);
+    }
+  }, [
+    activePane, source, sourceB, detectBusy, ensureDetectSession, duration,
+    durationB, fps, fpsB, detectLoopOnly, range, detectSampleFps,
+    detectPeople, detectBall, detectThreshold, activeBundle.tracks.length,
+    pushHistory, updateBundle, t,
   ]);
 
   // --- Phase 9b: style presets, custom tools, KVA import ------------------
@@ -5949,6 +6214,15 @@ export default function App() {
         else void runAutoTrack();
       },
     },
+    {
+      id: 'detect',
+      label: t('command.detect'),
+      disabled: !activeSource,
+      run: () => {
+        switchMode('measure');
+        void runDetection();
+      },
+    },
     { id: 'sync-here', label: t('command.syncHere'), disabled: !sourceB, run: syncHere },
     { id: 'swap', label: t('command.swap'), disabled: !sourceB, run: () => void swapPanes() },
     { id: 'close-b', label: t('command.closeSecond'), disabled: !sourceB, run: closeB },
@@ -8238,6 +8512,137 @@ export default function App() {
                 </p>
               )}
               <p className="hint-text">{t('tracks.keysHint')}</p>
+              <div className="detect-panel">
+                <h4>{t('detect.title')}</h4>
+                <p className="hint-text">{t('detect.hint')}</p>
+                {detectModelName ? (
+                  <p className="hint-text" role="status">
+                    {detectProvider
+                      ? t('detect.modelReady', {
+                          name: detectModelName,
+                          size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                          provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+                        })
+                      : t('detect.modelCached', { name: detectModelName })}
+                  </p>
+                ) : (
+                  <>
+                    <p className="hint-text">{t('detect.modelNone')}</p>
+                    <p className="hint-text">
+                      {t('detect.license', {
+                        name: CURATED_MODELS[0]?.name ?? '',
+                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                        license: CURATED_MODELS[0]?.license ?? '',
+                      })}
+                    </p>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={detectBusy}
+                      onClick={() => void downloadRecommendedModel()}
+                    >
+                      {detectDownloadPct !== null
+                        ? t('detect.downloading', { percent: detectDownloadPct })
+                        : t('detect.downloadRecommended')}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={detectBusy}
+                  onClick={() => detectModelInputRef.current?.click()}
+                >
+                  {t('detect.loadLocal')}
+                </button>
+                <input
+                  ref={detectModelInputRef}
+                  type="file"
+                  accept=".onnx"
+                  hidden
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void loadLocalModel(file);
+                    e.target.value = '';
+                  }}
+                />
+                {detectModelName && (
+                  <button
+                    type="button"
+                    disabled={detectBusy}
+                    onClick={() => {
+                      void clearCachedModel();
+                      void detectSessionRef.current?.dispose().catch(() => undefined);
+                      detectSessionRef.current = null;
+                      setDetectModelName(null);
+                      setDetectProvider(null);
+                    }}
+                  >
+                    {t('detect.removeModel')}
+                  </button>
+                )}
+                <label className="field">
+                  <input type="checkbox" checked={detectPeople} onChange={(e) => setDetectPeople(e.target.checked)} />
+                  {t('detect.classPerson')}
+                </label>
+                <label className="field">
+                  <input type="checkbox" checked={detectBall} onChange={(e) => setDetectBall(e.target.checked)} />
+                  {t('detect.classBall')}
+                </label>
+                <label className="field">
+                  {t('detect.threshold')}
+                  <select value={detectThreshold} onChange={(e) => setDetectThreshold(Number(e.target.value))}>
+                    {[0.15, 0.25, 0.35, 0.5].map((v) => (
+                      <option key={v} value={v}>{v.toFixed(2)}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  {t('detect.sampleFps')}
+                  <select value={detectSampleFps} onChange={(e) => setDetectSampleFps(Number(e.target.value))}>
+                    {[2, 5, 8, 15, 30].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  {t('detect.inputSize')}
+                  <select
+                    value={detectInputSize}
+                    onChange={(e) => {
+                      setDetectInputSize(Number(e.target.value));
+                      void detectSessionRef.current?.dispose().catch(() => undefined);
+                      detectSessionRef.current = null;
+                      setDetectProvider(null);
+                    }}
+                  >
+                    {DETECTION_INPUT_SIZES.map((v) => (
+                      <option key={v} value={v}>{v}px</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <input type="checkbox" checked={detectLoopOnly} onChange={(e) => setDetectLoopOnly(e.target.checked)} />
+                  {t('detect.rangeLoop')}
+                </label>
+                <button
+                  type="button"
+                  className={detectBusy ? 'active' : 'primary'}
+                  disabled={!activeSource && !detectBusy}
+                  onClick={() => void runDetection()}
+                >
+                  {detectBusy ? t('detect.cancel') : t('detect.run')}
+                </button>
+                {detectProgress && (
+                  <p className="hint-text" role="status">
+                    {t('detect.progress', {
+                      done: detectProgress.done,
+                      total: detectProgress.total,
+                      ms: detectProgress.ms.toFixed(0),
+                      provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+                    })}
+                  </p>
+                )}
+              </div>
             </div>
             {activeBundle.tracks.length === 0 ? (
               <div className="measure-empty">

@@ -180,3 +180,61 @@ export async function captureFrameColor(
     ? colorFromDrawable(video, video.videoWidth, video.videoHeight, maxWidth)
     : null;
 }
+
+export interface RgbaFrame {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+function rgbaFromDrawable(
+  drawable: CanvasImageSource,
+  sourceWidth: number,
+  sourceHeight: number,
+  maxWidth: number,
+): RgbaFrame | null {
+  if (sourceWidth <= 0 || sourceHeight <= 0) return null;
+  const scale = Math.min(1, maxWidth / sourceWidth);
+  const width = Math.max(2, Math.round(sourceWidth * scale));
+  const height = Math.max(2, Math.round(sourceHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(drawable, 0, 0, width, height);
+  try {
+    return { width, height, data: ctx.getImageData(0, 0, width, height).data };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * RGBA frame at an exact time for ONNX detection. Desktop: FFmpeg
+ * still; web: caller seeks first, canvas capture. Capped at 1280 px
+ * wide; the detector letterboxes to its input size.
+ */
+export async function captureFrameRgba(
+  video: HTMLVideoElement | null,
+  path: string | null,
+  timeSec: number,
+  performanceMode: PerformanceMode,
+  maxWidth = 1280,
+): Promise<RgbaFrame | null> {
+  if (path && isTauri()) {
+    const frame = await extractFrame(path, timeSec * 1000, maxWidth, performanceMode);
+    if (frame) {
+      const image = new Image();
+      const loaded = new Promise<boolean>((resolve) => {
+        image.onload = () => resolve(true);
+        image.onerror = () => resolve(false);
+      });
+      image.src = `data:${frame.mimeType};base64,${frame.jpegBase64}`;
+      if (await loaded) {
+        return rgbaFromDrawable(image, image.naturalWidth, image.naturalHeight, maxWidth);
+      }
+    }
+  }
+  return video ? rgbaFromDrawable(video, video.videoWidth, video.videoHeight, maxWidth) : null;
+}

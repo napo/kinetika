@@ -236,14 +236,16 @@ screenshots, CI on the three platforms), like phases 1-5.
   59 done / 7 partial / 0 missing / 2 out of scope:
   docs/PARITY.md.
 
-### After parity — automatic detection
+### After parity — automatic detection (done, post-v0.9.0)
 
-- ONNX detection on CPU (players + ball, small model, frame stride,
-  roughly 10 inferences per second of video), feeding the same track
-  model as manual tracking, with confidence shown and manual
-  correction always available.
-- Sport-specific event tagging on top (e.g. ball touches for
-  volleyball, towards OpenVolleyScout).
+- ONNX detection on CPU (players + ball, YOLO11n one-click download,
+  sampled frames), feeding the same track model as manual tracking,
+  with confidence shown and manual correction always available.
+  WebGPU in Auto mode with CPU fallback; NPU via a native runtime is
+  future work. See docs/DETECTION.md.
+- Heuristic event markers (ball direction change, jump apex) as
+  editable keyframes; sport-specific event tagging (e.g. ball
+  touches for volleyball, towards OpenVolleyScout) builds on top.
 - Packaging polish: signed installers, bundled FFmpeg, auto-update.
 
 ## Out of scope, for now
