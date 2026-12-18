@@ -38,10 +38,21 @@ export function isLanguage(value: unknown): value is Language {
 /** Pure default-language rule, unit-tested. */
 export function detectLanguage(
   stored: string | null,
-  systemLanguage: string | null | undefined,
+  systemLanguage: string | readonly string[] | null | undefined,
 ): Language {
   if (isLanguage(stored)) return stored;
-  return systemLanguage?.toLowerCase().startsWith('it') ? 'it' : 'en';
+  // Desktop webviews (WebKitGTK in particular) often report en-US as
+  // the primary language even on an Italian system, while the full
+  // navigator.languages list still contains Italian: any Italian
+  // entry wins over the English fallback. An explicit stored choice
+  // always wins over detection.
+  const candidates =
+    typeof systemLanguage === 'string'
+      ? [systemLanguage]
+      : (systemLanguage ?? []);
+  return candidates.some((entry) => entry?.toLowerCase().startsWith('it'))
+    ? 'it'
+    : 'en';
 }
 
 /** Pure translator with {placeholder} interpolation and English fallback. */
@@ -75,7 +86,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<Language>(() =>
     detectLanguage(
       typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null,
-      typeof navigator !== 'undefined' ? navigator.language : null,
+      typeof navigator !== 'undefined'
+        ? (navigator.languages?.length ? navigator.languages : navigator.language)
+        : null,
     ),
   );
 

@@ -27,20 +27,20 @@ Kinovea is functional inspiration only; no Kinovea code is copied
   (template matching today, detection tomorrow), the UI says so and
   keeps the human in control.
 
-## Where we are (phases 1-7, done)
+## Where we are (phases 1-9, done)
 
 | Area | Kinovea | Kinetika today |
 | --- | --- | --- |
 | Playback | slow motion, frame step, loop, deinterlace | slow motion, frame step, A-B loop, frame-accurate FFmpeg stills, 720p proxy; per-pane yadif deinterlace in stills/proxy/export (7b, desktop) |
 | Observation | zoom, pan, mirror, rotate, image adjust | done in phase 6a |
-| Drawings | line, arrow, cross, angle, circle, rectangle, polygon, pencil, text, grid, stopwatch, counter, custom tools | all but custom tools (phase 9) and grid-as-drawing (calibration grid exists) |
+| Drawings | line, arrow, cross, angle, circle, rectangle, polygon, pencil, text, grid, stopwatch, counter, custom tools | all (custom tools in 9b) except grid-as-drawing (calibration grid exists) |
 | Keyframes | key images with comments, thumbnails, slideshow | key images with comments + thumbnails (6b); contact sheet + PDF report (7a); slideshow video + pause-on-keyframe captions (7b) |
-| Calibration | line calibration, plane calibration, perspective grid | plane calibration (homography, sport presets), projected grid, top-down view |
+| Calibration | line calibration, plane calibration, perspective grid | none/line/plane modes, homography + sport presets, projected grid, regulation court/field internal markings with known anchor points, top-down view, per-point residuals and quality warnings (8b) |
 | Tracking | manual and semi-automatic point tracking, trajectories | manual + template-matching tracking, trajectories, speed chart |
-| Kinematics | linear and angular kinematics, graphs | linear velocity/acceleration, speed chart |
+| Kinematics | linear and angular kinematics, graphs | linear + angular (8a), segment/stick-figure model with CoM estimate (8b), multi-series charts, angle-angle diagram |
 | Comparison | dual screen, synchronization, overlay | two videos, anchor sync, rate ratio, overlay/difference layouts |
 | Export | annotated video, images, image sequences, spreadsheets, project file | frame/keyframe/sequence images, contact sheet, PDF report, XLSX, project JSON, CSV (7a); annotated MP4/WebM with baked speed and keyframe pauses (7b); compare composite deferred |
-| Library | file explorer, recent files, workspaces | missing |
+| Library | file explorer, recent files, workspaces | library home with recents + thumbnails, favorite folders, workspace restore (9a); style presets, custom tools, KVA import (9b) |
 | Capture | camera capture, delayed replay | missing |
 
 ## Interface direction
@@ -118,21 +118,96 @@ screenshots, CI on the three platforms), like phases 1-5.
 
 ### Phase 8 — advanced measurement
 
-- Angular kinematics: joint angles over time, angular velocity,
-  multi-series graphs (linear + angular, several tracks).
-- Segment model: link tracked points into a stick figure, segment
-  lengths and angles measured on the calibrated plane.
-- Line (1D) calibration for single-distance setups; calibration
-  quality feedback and re-projection visualization.
+- **8a (done)**: angular kinematics — tracked joint angles defined
+  by three existing tracks (vertex + two arms by reference),
+  plane or aspect-corrected image angles (labeled), reflex option,
+  angular velocity/acceleration, overlay arc + degrees; multi-series
+  charts (track speed/acceleration/x/y + angle/angular velocity,
+  shared scale per unit, normalized when mixed, playhead synced
+  both ways, hover readout, A-B zoom, chart CSV); angle-angle
+  diagram; angles in project JSON, CSV and XLSX sheet.
+- **8b (done)**: segment model — segments link two existing tracks
+  (stick figure overlay with lengths, length/angle series in the
+  chart picker, human side-view preset from joint names, labeled
+  center-of-mass estimate from de Leva 1996 population mass
+  fractions, normalized by included mass); none/line/plane
+  calibration modes (line scale applies to measurements, track
+  kinematics and segment lengths; switching keeps both datasets);
+  calibration quality feedback (per-point residuals, mean/max/RMS,
+  coverage, degenerate/near-collinear/tiny-coverage/high-residual
+  warnings, calibration points in the top-down view, line
+  px-per-metre + short-reference warning). Version 0.8.0.
 
 ### Phase 9 — library and templates
 
-- Recent files and projects, video library browser with thumbnails,
-  workspace restore (open videos, layout, mode).
-- Style templates and custom drawing tools (saved tool presets),
-  annotation/track presets per sport.
-- Import of Kinovea KVA projects where feasible (read-only,
-  best-effort, documented limits).
+- **9a (done)**: library home on launch and from rail/topbar/palette
+  — recent videos/projects with bounded thumbnails (24 entries per
+  list, per-thumbnail and total storage caps, oldest thumbnails
+  dropped first), search/sort, remove/clear; desktop reopen by path
+  with moved-file reporting, web re-pick stated honestly. Favorite
+  folders: bounded Rust scan (depth 2, 500 entries, hidden/symlinks
+  skipped, user-chosen folders only) with lazy FFmpeg thumbnails;
+  web folder browse is session-only. Workspace restore: session
+  (paths A/B, mode, layout, playheads, loop, sync, views, rate)
+  persisted separately from the project autosave, reopen/start-fresh
+  choice in the library; web restores settings + pending playhead.
+- **9b (done)**: style presets (tool + style + label pattern +
+  visibility, one-click apply, local persistence, JSON export/import);
+  custom drawing tools (named points/segments/angles, list editor
+  with schematic preview, click-to-place, measurements in plane/line
+  metres or pixels, movable as unit and per point, undo/redo,
+  project JSON, CSV/XLSX; static placement, not tracked; three
+  built-in examples as editable copies); Kinovea KVA import
+  (read-only, best-effort: key images/comments, mapped drawings,
+  chronometers/counters, tracks, calibration; import report lists
+  skipped/approximated items honestly; merge or replace).
+- **Playback/proxy (9b, from maintainer desktop tests)**: native
+  desktop playback through a local range-streaming HTTP server in
+  the Rust engine (loopback, ephemeral port, token URL, only
+  user-opened paths, bounded connections; `asset:` fallback), after
+  the `asset:` protocol failed on a ~10 GB H.264 file on WebKitGTK
+  despite working system GStreamer codecs. Proxy creation is faster
+  (x264 ultrafast/CRF 24, 30 fps cap, no upscale; ~2.8x measured on
+  synthetic 720p60) with a quick first-10-minutes range proxy for
+  long files, and the failure banner explains the situation with
+  progress/elapsed/ETA/cancel; GStreamer packages are presented as
+  one possible Linux cause, not the assumed one. Language detection
+  consults `navigator.languages`. Version 0.9.0.
+
+### Court/field markings (done, after phase 9, before packaging)
+
+- Regulation internal markings per sport preset (volleyball center +
+  3 m attack lines; basketball center/three-point/lane/free-throw/
+  restricted arcs; futsal penalty areas/spots; tennis service lines;
+  soccer boxes/spots/arcs), sampled polylines projected through the
+  homography (circles become perspective ellipses), toggle + opacity,
+  drawn on stage, top-down view and exports, live while dragging
+  calibration corners for visual alignment against real lines.
+- Edited plane dimensions keep regulation offsets anchored to centre
+  or nearest edge; out-of-plane parts are clipped.
+- Named anchor points with known plane coordinates addable as extra
+  calibration points, included in fit and residuals.
+
+### Packaging and releases (next, before phase 10)
+
+- Installable builds in GitHub Releases: Windows (NSIS/MSI), macOS
+  (app/DMG, Apple Silicon + Intel), Linux (deb, rpm, AppImage),
+  following the maintainer's volleyreportxls pattern (tag-triggered
+  workflow, pinned actions).
+- Git tag aligned with the software version: the release workflow
+  fails unless tag == package.json == tauri.conf.json == Cargo
+  version (check-version script).
+- Signed auto-update (Tauri updater, `latest.json` manifest in the
+  release, same signing keypair as volleyreportxls); the app checks
+  on startup and from the command palette. Linux note: the updater
+  works from the AppImage; deb/rpm update through the package
+  manager.
+- Native playback out of the box: deb/rpm packages should depend on
+  the GStreamer codec packages (`gstreamer1.0-libav`,
+  `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` on
+  Debian/Ubuntu; Fedora/Arch equivalents), and the AppImage should
+  bundle or clearly document them, so H.264 plays without a proxy
+  on a fresh install.
 
 ### Phase 10 — capture
 

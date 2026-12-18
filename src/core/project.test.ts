@@ -123,6 +123,11 @@ describe('compare project (phase 5)', () => {
         calibration: [],
         plane: { presetId: 'basketball', width: 28, height: 15 },
         tracks: [],
+        angles: [],
+        segments: [],
+        customTools: [],
+        calibrationMode: 'line',
+        lineCalibration: { a: { x: 0.1, y: 0.5 }, b: { x: 0.9, y: 0.5 }, meters: 2.43 },
         deinterlace: true,
       },
     };
@@ -132,6 +137,8 @@ describe('compare project (phase 5)', () => {
     expect(parsed?.compare?.second?.video.name).toBe('b.mp4');
     expect(parsed?.compare?.second?.plane.width).toBe(28);
     expect(parsed?.compare?.second?.deinterlace).toBe(true);
+    expect(parsed?.compare?.second?.calibrationMode).toBe('line');
+    expect(parsed?.compare?.second?.lineCalibration?.meters).toBe(2.43);
   });
 
   it('loads pre-phase-5 projects with compare null and sanitizes bad sync', () => {
@@ -231,5 +238,85 @@ describe('phase 6b project data', () => {
     const keyframeRow = lines.find((line) => line.includes(',keyframe,'));
     expect(keyframeRow).toContain('1.500');
     expect(keyframeRow).toContain('"attack, first tempo"');
+  });
+});
+
+describe('tracked angles in project file (phase 8a)', () => {
+  const mkTrack = (id: string) => ({
+    id, name: id, color: '#fff', visible: true,
+    samples: [{ time: 0, point: { x: 0.5, y: 0.5 }, source: 'manual' as const, confidence: 1 }],
+  });
+  const knee = {
+    id: 'ang-1', name: 'Knee', color: '#f5a623', visible: true,
+    vertexTrackId: 'v', armATrackId: 'a', armBTrackId: 'b', reflex: true,
+  };
+
+  it('round-trips angles and loads pre-8a files without them', () => {
+    const project = emptyProject('match.mp4', null);
+    project.tracks = [mkTrack('v'), mkTrack('a'), mkTrack('b')];
+    project.angles = [knee];
+    expect(parseProject(serializeProject(project))).toEqual(project);
+    const legacy = parseProject(JSON.stringify({ app: 'kinetika', tracks: project.tracks }));
+    expect(legacy?.angles).toEqual([]);
+  });
+
+  it('drops angles with broken track references', () => {
+    const parsed = parseProject(JSON.stringify({
+      app: 'kinetika',
+      tracks: [mkTrack('v'), mkTrack('a')],
+      angles: [knee, { ...knee, id: 'bad', vertexTrackId: 3 }],
+    }));
+    expect(parsed?.angles).toEqual([]);
+  });
+});
+
+describe('phase 8b project data', () => {
+  it('round-trips segments and calibration mode/line', () => {
+    const project = emptyProject('match.mp4', null);
+    project.tracks = [
+      { id: 'hip', name: 'Anca', color: '#fff', visible: true, samples: [] },
+      { id: 'knee', name: 'Ginocchio', color: '#fff', visible: true, samples: [] },
+    ];
+    project.segments = [
+      {
+        id: 'seg-1', name: 'Anca–Ginocchio', color: '#69f0ae', visible: true,
+        fromTrackId: 'hip', toTrackId: 'knee',
+        massFraction: 0.1416, comFraction: 0.4095,
+      },
+    ];
+    project.calibrationMode = 'line';
+    project.lineCalibration = {
+      a: { x: 0.2, y: 0.8 }, b: { x: 0.8, y: 0.8 }, meters: 3,
+    };
+    // Plane data survives alongside the line mode.
+    project.calibration = CALIBRATION;
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed).toEqual(project);
+  });
+
+  it('infers plane mode for older files and drops broken segments', () => {
+    const legacy = parseProject(JSON.stringify({
+      app: 'kinetika', annotations: [], calibration: CALIBRATION,
+    }));
+    expect(legacy?.calibrationMode).toBe('plane');
+    expect(legacy?.segments).toEqual([]);
+    expect(legacy?.lineCalibration).toBeNull();
+    const empty = parseProject(JSON.stringify({ app: 'kinetika', annotations: [] }));
+    expect(empty?.calibrationMode).toBe('none');
+    const broken = parseProject(JSON.stringify({
+      app: 'kinetika',
+      calibrationMode: 'bogus',
+      lineCalibration: { a: { x: 0, y: 0 }, b: { x: 1, y: 0 }, meters: -2 },
+      tracks: [{ id: 'hip', name: 'Anca', samples: [] }],
+      segments: [
+        { id: 'ok', fromTrackId: 'hip', toTrackId: 'hip', massFraction: 2 },
+        { id: 'bad', fromTrackId: 'hip', toTrackId: 'ghost' },
+        { nope: true },
+      ],
+    }));
+    expect(broken?.calibrationMode).toBe('none');
+    expect(broken?.lineCalibration).toBeNull();
+    expect(broken?.segments).toHaveLength(1);
+    expect(broken?.segments[0]?.massFraction).toBeUndefined();
   });
 });

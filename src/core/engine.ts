@@ -100,3 +100,127 @@ export function cacheKey(parts: readonly (string | number)[]): string {
   }
   return hash.toString(16).padStart(16, '0');
 }
+
+/** Proxy encode settings (phase 9b): fast CPU preset + fps cap. */
+export const PROXY_X264_PRESET = 'ultrafast';
+export const PROXY_CRF = 24;
+export const PROXY_MAX_FPS = 30;
+/** Above this duration the UI offers a quick range proxy too. */
+export const PROXY_LONG_FILE_SEC = 1800;
+/** Quick proxy covers at most this many seconds from the start/loop. */
+export const PROXY_QUICK_RANGE_SEC = 600;
+
+/**
+ * Rough encode-speed model for the proxy estimate shown before
+ * starting: output frames per wall-clock second on a common 4-core
+ * CPU with x264 ultrafast at 720p. Deliberately conservative; the
+ * live ETA during creation uses measured progress instead.
+ */
+export const PROXY_ESTIMATED_FPS = 90;
+
+export interface ProxyEstimate {
+  /** Seconds of video that will be encoded. */
+  encodeSec: number;
+  /** Output frames after the fps cap. */
+  frames: number;
+  /** Estimated wall-clock seconds. */
+  wallSec: number;
+}
+
+export function estimateProxy(
+  durationSec: number,
+  sourceFps: number,
+  rangeSec?: number,
+): ProxyEstimate {
+  const encodeSec = Math.max(
+    0,
+    Math.min(
+      Number.isFinite(durationSec) ? durationSec : 0,
+      rangeSec !== undefined && rangeSec > 0 ? rangeSec : Number.POSITIVE_INFINITY,
+    ),
+  );
+  const fps = Math.min(
+    PROXY_MAX_FPS,
+    sourceFps > 0 && Number.isFinite(sourceFps) ? sourceFps : PROXY_MAX_FPS,
+  );
+  const frames = Math.round(encodeSec * fps);
+  return { encodeSec, frames, wallSec: frames / PROXY_ESTIMATED_FPS };
+}
+
+export interface ProxyProgressState {
+  percent: number;
+  /** Seconds of video already encoded. */
+  processedSec: number;
+  elapsedSec: number;
+  /** Estimated seconds remaining; null until progress is measurable. */
+  etaSec: number | null;
+}
+
+/** Live proxy progress: processed video time and ETA from measured rate. */
+export function proxyProgressState(
+  percent: number,
+  encodeSec: number,
+  elapsedSec: number,
+): ProxyProgressState {
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0));
+  const processedSec = (clamped / 100) * Math.max(0, encodeSec);
+  const etaSec =
+    clamped >= 100
+      ? 0
+      : clamped > 0.5 && elapsedSec > 1
+        ? (elapsedSec / clamped) * (100 - clamped)
+        : null;
+  return { percent: clamped, processedSec, elapsedSec, etaSec };
+}
+
+/** Compact human duration for estimates: "45 s", "12 min", "1 h 05 min". */
+export function formatApproxDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '?';
+  if (seconds < 90) return `${Math.max(1, Math.round(seconds))} s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `${hours} h` : `${hours} h ${String(rest).padStart(2, '0')} min`;
+}
+
+export type HostPlatform = 'linux' | 'windows' | 'macos' | 'other';
+
+/** Honest platform guess from navigator strings (pure, tested). */
+export function detectPlatform(
+  platform: string | null | undefined,
+  userAgent: string | null | undefined,
+): HostPlatform {
+  const text = `${platform ?? ''} ${userAgent ?? ''}`.toLowerCase();
+  if (text.includes('win')) return 'windows';
+  if (text.includes('mac') || text.includes('darwin')) return 'macos';
+  if (text.includes('linux') || text.includes('x11')) return 'linux';
+  return 'other';
+}
+
+export interface LinuxCodecAdvice {
+  distro: 'debian' | 'fedora' | 'arch';
+  command: string;
+}
+
+/**
+ * Packages that give WebKitGTK/GStreamer native H.264 playback on
+ * Linux, per distro family. Shown only on Linux in the playback
+ * failure banner; an app restart is needed after installing.
+ */
+export const LINUX_CODEC_ADVICE: readonly LinuxCodecAdvice[] = [
+  {
+    distro: 'debian',
+    command:
+      'sudo apt install gstreamer1.0-libav gstreamer1.0-plugins-good gstreamer1.0-plugins-bad',
+  },
+  {
+    distro: 'fedora',
+    command:
+      'sudo dnf install gstreamer1-libav gstreamer1-plugins-good gstreamer1-plugins-bad-free',
+  },
+  {
+    distro: 'arch',
+    command: 'sudo pacman -S gst-libav gst-plugins-good gst-plugins-bad',
+  },
+];

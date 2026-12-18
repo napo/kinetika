@@ -98,13 +98,21 @@ export function makeProxy(
   targetHeight: number,
   performanceMode: PerformanceMode,
   deinterlace = false,
+  /** Quick range proxy: encode only the first N seconds (phase 9b). */
+  rangeSec: number | null = null,
 ): Promise<ProxyResult | null> {
   return invoke<ProxyResult>('make_proxy', {
     path,
     targetHeight,
     performanceMode,
     deinterlace,
+    rangeSec,
   });
+}
+
+/** Cancel the running proxy creation (phase 9b). */
+export function cancelProxy(): Promise<null> {
+  return invoke<null>('cancel_proxy');
 }
 
 // --- Annotated video export session (phase 7b) ---------------------------
@@ -144,6 +152,29 @@ export function exportVideoFinish(): Promise<ExportVideoResult | null> {
 
 export function exportVideoCancel(): Promise<void | null> {
   return invoke<void>('export_video_cancel');
+}
+
+// --- Favorite folder scan (phase 9a) -------------------------------------
+// Bounded recursive listing of video files in a user-chosen folder,
+// done in Rust so paths stay validated and no shell is involved.
+
+export interface FolderScanEntry {
+  name: string;
+  path: string;
+  relativePath: string;
+  sizeBytes: number;
+  modifiedAtMs: number;
+}
+
+export interface FolderScanResult {
+  folder: string;
+  entries: FolderScanEntry[];
+  /** True when the entry bound cut the listing short. */
+  truncated: boolean;
+}
+
+export function scanFolder(path: string): Promise<FolderScanResult | null> {
+  return invoke<FolderScanResult>('scan_folder', { path });
 }
 
 /** Subscribe to proxy encoding progress; resolves to an unsubscribe function. */
@@ -187,6 +218,9 @@ export function engineErrorKey(error: unknown): { key: TranslationKey; raw: stri
       return { key: 'engine.timeout', raw };
     case 'cache_unavailable':
       return { key: 'engine.cacheUnavailable', raw };
+    case 'folder_not_found':
+    case 'not_a_folder':
+      return { key: 'library.folderMissing', raw };
     default:
       return { key: 'engine.generic', raw };
   }

@@ -74,12 +74,26 @@ the HTML5 player alone.
   decode-and-discard to the exact timestamp), so stepping does not depend
   on webview seek precision. JPEG frames are cached on disk (bounded:
   200 files / 64 MiB, oldest evicted).
-- **Proxy creation** (`make_proxy`): 720p H.264, CPU x264 `veryfast`/CRF 23,
-  one keyframe per second for snappy scrubbing, faststart. Progress is
-  streamed to the UI (`proxy-progress` events). Proxies are cached by file
-  fingerprint (path + size + mtime), so repeat requests reuse them
-  (bounded: 4 files / 4 GiB, oldest evicted). Playback switches to the
-  proxy; the original path is kept for analysis/export.
+- **Native playback** (desktop): the user-opened file is served to the
+  webview by a local range-streaming HTTP server in the Rust engine
+  (`127.0.0.1`, ephemeral port, unguessable token, only registered
+  user-opened paths, bounded connections), because Tauri's `asset:`
+  protocol does not give the media element proper HTTP range behaviour
+  and broke playback of multi-GB files on WebKitGTK even with system
+  codecs installed. The `asset:` URL remains as fallback (server start
+  failure, or one retry if streaming playback fails).
+- **Proxy creation** (`make_proxy`): 720p H.264, CPU x264
+  `ultrafast`/CRF 24, frame rate capped at 30 fps, never upscaled, one
+  keyframe per second for snappy scrubbing, faststart (measured ~2.8x
+  faster than the previous `veryfast`/CRF 23/full-fps settings on a
+  synthetic 720p60 clip, at the cost of a larger proxy file). For long
+  files a quick range proxy (first 10 minutes) is offered next to the
+  full one; stills beyond the range still come from the original.
+  Progress is streamed to the UI (`proxy-progress` events) with
+  elapsed/ETA and cancel. Proxies are cached by file fingerprint
+  (path + size + mtime) and settings (bounded: 4 files / 4 GiB, oldest
+  evicted). Playback switches to the proxy; the original path is kept
+  for analysis/export.
 - **Auto-suggestion**: a proxy is offered when the probe shows resolution
   above 1080p, size over 2 GiB, a webview-unfriendly codec (HEVC, ProRes,
   ...), or a very long HD clip.
@@ -292,7 +306,7 @@ the webview's (desktop stills are frame-accurate); with a proxy
 active on the web the exported resolution is the proxy's. ZIP
 entries are stored uncompressed (PNG/JPEG already are).
 
-### Phase 7b — annotated video export and deinterlace (this, v0.7.0)
+### Phase 7b — annotated video export and deinterlace (v0.7.0)
 
 - **Annotated video**: range = A-B loop, whole video, or a keyframe
   slideshow (2.5 s per key image, comment caption burned in);
@@ -338,6 +352,201 @@ through the frame-accurate still path per output frame, so long
 exports take a while (progress + cancel; the 36,000-frame bound
 keeps them sane). View transform and brightness/contrast are not
 baked in, as in phase 7a.
+
+### Phase 8a — angular kinematics and multi-series charts
+
+- **Tracked angles**: a joint angle defined by three existing point
+  tracks (vertex + two arms, referenced by id), so manual and
+  semi-automatic tracking, smoothing and point editing are reused —
+  re-track a point and the angle follows. Computed per instant by
+  interpolating the three tracks over their common sampled range;
+  on the calibrated plane (meters) when calibration exists, else in
+  aspect-corrected image pixels, labeled honestly in the UI.
+  Optional reflex angle (180-360°). Angular velocity/acceleration
+  in deg/s and deg/s² by the same central differences as linear
+  kinematics. Overlay draws arms, arc and degrees at the playhead
+  (also in image/video export, same scene code); rename, recolor,
+  re-reference tracks, show/hide and delete in Measure mode, with
+  undo/redo. Deleting a referenced track deletes its angles.
+- **Multi-series chart** (subsumes the phase 4 speed chart): plot
+  any mix of per-track speed, acceleration, x, y and per-angle
+  angle / angular velocity, picked by checkbox with a live legend.
+  Series sharing a unit share the value scale; mixed units are
+  normalized per series (axis says so, legend carries true values).
+  Playhead cursor synced both ways (click/drag seeks), hover
+  readout, optional zoom to the A-B loop range, wide-format CSV of
+  the selected series.
+- **Angle-angle diagram**: two tracked angles plotted against each
+  other over time with start/end and playhead markers; click seeks.
+- **Data**: tracked angles in project JSON (per pane, older files
+  load with none; broken references dropped on load), autosave,
+  angles CSV and an Angles sheet in the XLSX export.
+
+Honest limits: the angle is only as good as its three tracks and
+their common sampled range; uncalibrated values are image-plane
+angles (perspective not corrected); angular derivatives inherit
+the smoothing window choice.
+
+### Phase 8b — segment model, line calibration, calibration quality
+
+- **Segments (stick figure)**: a segment links two existing tracks
+  (by id), named and colored, drawn on the overlay at the playhead
+  with its current length (same scene code in image/video export).
+  Length over time in plane metres with plane calibration, metres
+  with line calibration, or honest image pixels otherwise; angle
+  vs horizontal over time (plane direction angle under plane
+  calibration, image inclination otherwise). Length and angle are
+  series in the multi-series chart picker. A one-click human
+  side-view preset chains tracks matching common joint names
+  (English or Italian: shoulder/spalla, hip/anca, knee/ginocchio,
+  ankle/caviglia, …) into trunk/arm/forearm/hand/thigh/shank/foot
+  segments. CRUD with undo/redo; deleting a referenced track
+  deletes its segments; segments CSV + XLSX sheet.
+- **Center-of-mass estimate**: segments can carry a mass fraction
+  and a CoM position along the segment; the preset fills standard
+  population values (de Leva 1996, male, cited in the code). The
+  overlay marks the weighted CoM of the visible mass-bearing
+  segments, normalized by the mass actually included, and the UI
+  labels it an estimate with the included mass percentage. It is
+  a population-average model of the tracked chain only — not a
+  measurement, and not whole-body unless the whole body is tracked.
+- **Calibration modes**: none / line (1D) / plane, switchable
+  without destroying the other calibration's data. Line
+  calibration: click two points on a known distance, enter metres;
+  the scale applies to measurements (line lengths, rectangle/circle
+  dimensions), track kinematics (speed, distance), and segment
+  lengths when plane calibration is not active. It assumes motion
+  parallel to the image plane at the reference depth — perspective
+  and depth changes are not corrected; angles stay image-plane
+  (scale cancels). The panel shows px-per-metre and warns when the
+  reference segment is very short (< 80 px).
+- **Calibration quality**: plane calibration shows per-point
+  reprojection residuals (metres on the plane + image pixels,
+  color-coded), mean/max/RMS and image coverage, with warnings for
+  too few points, degenerate/near-collinear layouts, tiny coverage
+  (< 3% of the image) and high residuals, plus guidance text. The
+  top-down view marks the calibration points at their known plane
+  positions, colored by residual.
+- **Data**: segments, calibration mode and line calibration in
+  project JSON per pane; older files load with defaults (plane
+  mode inferred when plane points exist), broken segment
+  references dropped on load.
+
+Phase 8 is complete; version 0.8.0.
+
+### Phase 9a — library and workspace
+
+- **Library home**: shown on launch and reachable anytime (rail,
+  topbar, command palette). Recent videos and recent projects as
+  cards with thumbnail, duration/resolution, last-opened date and
+  an "analysis saved" badge; search by name, sort by date/name,
+  remove single entries or clear all recents. Thumbnails are
+  captured when a video opens (FFmpeg still at ~1 s on desktop,
+  video element on the web) and stored bounded: at most 24 entries
+  per list, 240 px JPEG thumbnails capped per entry, oldest
+  thumbnails dropped past a total storage budget.
+- **Reopening**: on desktop a recent video reopens by path (a
+  moved/deleted file is reported, not silently dropped). On the
+  web the browser cannot reopen files by path, so the card keeps
+  metadata/thumbnail and asks to pick the file again — stated in
+  the UI. Recent projects reopen through the project file picker.
+- **Favorite folders** (desktop): add/remove folders; video files
+  are listed by a bounded Rust scan (two levels deep, at most 500
+  entries, hidden files and symlinks skipped, only user-chosen
+  folders, no shell), with size/date and lazily generated FFmpeg
+  thumbnails (bounded in-memory cache). On the web a folder can be
+  browsed for the current session only (`webkitdirectory`); the
+  browser does not remember it, and the UI says so.
+- **Workspace restore**: while a video is open the session (video
+  paths A/B, mode, compare layout, playheads, A-B loop, sync
+  anchor/rate ratio, view settings, playback rate) is persisted
+  locally, separate from the project autosave (analysis data), so
+  the two never conflict. On launch the library offers "Reopen
+  last session" or "Start fresh" (clears the saved session and
+  project autosave, keeps recents). Desktop reopens the files at
+  the saved playheads; the web restores settings and asks to pick
+  the video again, keeping the saved playhead pending.
+- **Local-first bounds**: everything lives in localStorage on this
+  machine; no accounts, no uploads. Clearing browser storage
+  clears the library.
+
+### Phase 9b — templates, custom tools, KVA import, playback
+
+- **Style presets**: named tool+style presets (color, width, opacity,
+  label pattern with `{n}` running number, visibility duration),
+  applied in one click from the Annotate inspector, rename/delete,
+  persisted locally (bounded), export/import as a JSON file.
+- **Custom tools**: user-defined named points/segments/angles,
+  edited in a list editor with a schematic preview, placed on the
+  video by clicking the points in order. Rendered with point names,
+  segment lengths and angle values (plane metres when calibrated,
+  line-calibration metres, otherwise pixels), movable as a unit and
+  per point, visibility window, undo/redo, stored in the project
+  JSON per pane (older files load unchanged), CSV/XLSX measurement
+  rows. Three built-in examples (goniometer, side-view chain,
+  archery draw) ship as editable copies. Placement is static, like
+  annotations: custom tools are not tracked (documented limit).
+- **KVA import** (read-only, best-effort): opens a Kinovea `.kva`
+  analysis and converts key images + comments, drawings (line/arrow,
+  angle, circle, cross, label, pencil/polyline, rectangle),
+  chronometers (incl. multi-section), counters, tracks/trajectories,
+  spotlights, auto numbers, custom-posture points and plane/line
+  calibration from image pixels + stream timestamps to Kinetika's
+  normalized model. An import report lists imported counts and
+  everything skipped or approximated (unsupported drawings, posture
+  definitions that live outside the KVA file, tracked drawings kept
+  at their stored position); merge into the active pane or replace
+  its analysis. Both current (2.1) and older (2.0) field spellings
+  are accepted; the parser is hand-rolled and tested on a synthetic
+  fixture.
+- **Proxy transparency**: when native playback fails, a banner in
+  the UI language explains why, what a proxy is (light 720p copy,
+  original untouched, analysis/export on the original), that frame
+  stepping/stills/annotations already work through the FFmpeg
+  engine, and offers full vs quick range proxy with an effort
+  estimate for long files, progress %, processed vs total duration,
+  elapsed, rough ETA and cancel. On Linux the GStreamer codec
+  packages are shown as one possible cause (with copyable install
+  commands per distro family and a `gst-inspect-1.0 avdec_h264`
+  check), never as the assumed cause; no Linux advice on
+  Windows/macOS.
+- **Language detection**: the full `navigator.languages` list is
+  consulted (desktop webviews often report en-US first on Italian
+  systems); an explicit stored choice always wins.
+
+### Court/field internal markings for calibration (this)
+
+- **Regulation internal lines** for every sport preset, projected
+  through the calibration homography on the video, in the top-down
+  view and in image/video exports when visible (toggle + opacity,
+  command palette): volleyball center line and 3 m attack lines
+  (FIVB); basketball center line/circle r=1.80, three-point lines
+  (6.75 m arc, corner lines 0.90 m from the sidelines), lane
+  5.80x4.90, free-throw circles, restricted-area arcs, hoop
+  projection (FIBA); futsal halfway line, center circle r=3,
+  penalty areas, penalty spots at 6 m/10 m, corner arcs; tennis
+  singles sidelines, service lines 6.40 m from the net, center
+  service line and centre marks (ITF); soccer halfway line, center
+  circle r=9.15, penalty/goal boxes, penalty spots and arcs, corner
+  arcs (IFAB). Circles/arcs are sampled polylines, so they project
+  to the correct perspective ellipses, and they update live while
+  calibration corners are dragged: align the drawn 3 m line with the
+  real one to verify the calibration visually.
+- **Edited dimensions** keep regulation offsets anchored to the
+  centre (attack/service lines, centre circles) or to the nearest
+  end/side line (lane, boxes, spots); markings outside a shrunk
+  plane are clipped. Nothing is proportionally scaled.
+- **Known anchor points**: named line intersections/spots per preset
+  (e.g. attack-line/sideline, hoop projection, penalty spot) can be
+  added as extra calibration points with plane coordinates prefilled;
+  they join the least-squares fit and the per-point residuals, and
+  are stored in the project JSON like other calibration points
+  (older files load unchanged).
+
+Phase 9 is complete; version 0.9.0. Next: packaging and releases
+(installers for Windows/macOS/Linux deb+rpm+AppImage in GitHub
+Releases, git tag aligned with the software version, signed
+auto-update), then phase 10 capture.
 
 ## FFmpeg requirement (desktop)
 
@@ -429,12 +638,23 @@ packages generate `.ico`/`.icns` with `npm run tauri icon` from a final
    baked slow motion, keyframe pauses with captions, tempo audio)
    or WebM on the web, and per-pane yadif deinterlace in stills,
    proxy and video export (7b).
-8. **Phase 8**: advanced measurement — angular kinematics, segment
-   (stick figure) model, multi-series graphs, line calibration.
-9. **Phase 9**: library (recent files, video browser, workspace
-   restore), style templates and custom tools, KVA import.
-10. **Phase 10**: camera capture and delayed replay.
-11. **After parity**: ONNX detection on CPU (players + ball, small
+8. **Phase 8 (done, v0.8.0)**: advanced measurement — 8a tracked
+   joint angles, angular velocity/acceleration, multi-series
+   charts, angle-angle diagram; 8b segment/stick-figure model
+   with human side-view preset and labeled CoM estimate, line
+   (1D) calibration alongside plane calibration, calibration
+   quality feedback with per-point residuals.
+9. **Phase 9 (done, v0.9.0)**: library and templates — 9a library
+   home with recent videos/projects and thumbnails, favorite folders
+   (bounded Rust scan on desktop, session-only browse on the web),
+   workspace restore with reopen/start-fresh choice; 9b style
+   presets, custom tools, KVA import, native range-streaming
+   playback and transparent/faster proxy.
+10. **Packaging (next)**: installers in GitHub Releases (Windows,
+    macOS, Linux deb/rpm/AppImage), git tag aligned with the
+    software version, signed auto-update.
+11. **Phase 10**: camera capture and delayed replay.
+12. **After parity**: ONNX detection on CPU (players + ball, small
     model, stride) feeding the same track model, sport-specific event
     tagging (e.g. ball touches for volleyball, towards
     OpenVolleyScout), packaging polish (signed installers, bundled

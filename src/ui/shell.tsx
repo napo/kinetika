@@ -89,20 +89,47 @@ export interface RailProps {
   onMode: (mode: Mode) => void;
   onPalette: () => void;
   onFocus: () => void;
+  /** Phase 9a library home (recents, favorites, last session). */
+  libraryOpen: boolean;
+  onLibrary: () => void;
   t: Translate;
 }
 
 /** Slim left rail: mode switcher plus palette/focus shortcuts. */
-export function Rail({ mode, onMode, onPalette, onFocus, t }: RailProps) {
+export function Rail({ mode, onMode, onPalette, onFocus, libraryOpen, onLibrary, t }: RailProps) {
   return (
     <nav className="rail" aria-label={t('modes.label')}>
+      <button
+        type="button"
+        className={`rail-button${libraryOpen ? ' active' : ''}`}
+        title={t('library.title')}
+        aria-pressed={libraryOpen}
+        onClick={onLibrary}
+      >
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m3 10 9-7 9 7" />
+          <path d="M5 9v11h14V9" />
+          <path d="M9 20v-6h6v6" />
+        </svg>
+        <span>{t('library.open')}</span>
+      </button>
       {MODES.map((item) => (
         <button
           key={item.id}
           type="button"
-          className={`rail-button${mode === item.id ? ' active' : ''}`}
+          className={`rail-button${mode === item.id && !libraryOpen ? ' active' : ''}`}
           title={`${t(item.labelKey)} - ${t(item.hintKey)}`}
-          aria-pressed={mode === item.id}
+          aria-pressed={mode === item.id && !libraryOpen}
           onClick={() => onMode(item.id)}
         >
           <ModeIcon mode={item.id} />

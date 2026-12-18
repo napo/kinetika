@@ -203,7 +203,10 @@ export interface KinematicsPoint {
   time: number;
   /** Normalized image position (smoothed if requested). */
   image: Point;
-  /** Plane meters when calibrated, else null. */
+  /**
+   * Measured coordinates in metres when calibrated (plane meters, or
+   * line-scaled image axes), else null.
+   */
   plane: Point | null;
   /** Velocity vector in plane m/s (or normalized units/s uncalibrated). */
   velocity: Point;
@@ -215,9 +218,38 @@ export interface KinematicsPoint {
   confidence: number;
 }
 
+export interface LineScaleOptions {
+  /** Line-calibration scale, metres per image pixel (phase 8b). */
+  metersPerPixel: number;
+  imageWidth: number;
+  imageHeight: number;
+}
+
 export interface KinematicsOptions {
   /** Smoothing window (odd); 0/1 disables. Default 5. */
   smoothingWindow?: number;
+  /**
+   * Line (1D) calibration scale, used only without a homography:
+   * positions become metres in image axes (origin at the image
+   * corner), so speed/distance are metric. Assumes motion parallel
+   * to the image plane at the reference depth.
+   */
+  lineScale?: LineScaleOptions | null;
+}
+
+function measuredPosition(
+  point: Point,
+  homography: Homography | null,
+  lineScale: LineScaleOptions | null | undefined,
+): Point | null {
+  if (homography) return applyHomography(homography, point);
+  if (lineScale && lineScale.metersPerPixel > 0) {
+    return {
+      x: point.x * lineScale.imageWidth * lineScale.metersPerPixel,
+      y: point.y * lineScale.imageHeight * lineScale.metersPerPixel,
+    };
+  }
+  return { ...point };
 }
 
 /**
@@ -234,7 +266,7 @@ export function trackKinematics(
   const window = options.smoothingWindow ?? 5;
   const samples = smoothSamples(track.samples, window);
   const positions: (Point | null)[] = samples.map((s) =>
-    homography ? applyHomography(homography, s.point) : { ...s.point },
+    measuredPosition(s.point, homography, options.lineScale),
   );
   const velocities: Point[] = samples.map((sample, i) => {
     const prev = samples[i - 1];
@@ -281,7 +313,7 @@ export function trackKinematics(
     return {
       time: sample.time,
       image: sample.point,
-      plane: homography ? positions[i] ?? null : null,
+      plane: homography || options.lineScale ? positions[i] ?? null : null,
       velocity,
       speed: Math.hypot(velocity.x, velocity.y),
       acceleration,
@@ -296,12 +328,13 @@ export function trackPathLength(
   track: Track,
   homography: Homography | null,
   smoothingWindow = 5,
+  lineScale?: LineScaleOptions | null,
 ): number {
   const samples = smoothSamples(track.samples, smoothingWindow);
   let total = 0;
   let previous: Point | null = null;
   for (const sample of samples) {
-    const p = homography ? applyHomography(homography, sample.point) : sample.point;
+    const p = measuredPosition(sample.point, homography, lineScale);
     if (p && previous) total += Math.hypot(p.x - previous.x, p.y - previous.y);
     if (p) previous = p;
   }
@@ -328,15 +361,19 @@ export function tracksToCsv(
   homography: Homography | null,
   fps: number,
   smoothingWindow = 5,
+  lineScale?: LineScaleOptions | null,
 ): string {
   const header = [
     'track_id', 'track_name', 'time_s', 'frame', 'source', 'confidence',
     'image_x', 'image_y', 'plane_x_m', 'plane_y_m',
     'velocity_x', 'velocity_y', 'speed', 'acceleration',
+    // Appended in phase 8b so existing column positions stay stable.
+    'calibration',
   ];
+  const calibration = homography ? 'plane' : lineScale ? 'line' : 'none';
   const lines = [header.join(',')];
   for (const track of tracks) {
-    for (const point of trackKinematics(track, homography, { smoothingWindow })) {
+    for (const point of trackKinematics(track, homography, { smoothingWindow, lineScale })) {
       lines.push(
         [
           csvCell(track.id),
@@ -353,6 +390,7 @@ export function tracksToCsv(
           fmt(point.velocity.y, 3),
           fmt(point.speed, 3),
           fmt(point.acceleration, 3),
+          calibration,
         ].join(','),
       );
     }

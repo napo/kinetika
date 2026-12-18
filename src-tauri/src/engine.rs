@@ -38,6 +38,17 @@ const PROXY_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Proxy encode settings (phase 9b, mirrored in src/core/engine.ts):
+/// ultrafast + CRF 24 + 30 fps cap measured ~2.8x faster than the old
+/// veryfast/CRF 23/full-fps proxy on a synthetic 720p60 clip, at the
+/// cost of a larger proxy file. Analysis rarely needs 60 fps playback;
+/// frame-accurate stills still come from the original.
+const PROXY_X264_PRESET: &str = "ultrafast";
+const PROXY_CRF: &str = "24";
+const PROXY_MAX_FPS: f64 = 30.0;
+/// Set by the cancel_proxy command; checked by the proxy loop.
+static PROXY_CANCELLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const EXPORT_FINISH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Largest single composited frame accepted from the frontend.
 const EXPORT_FRAME_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -164,7 +175,7 @@ fn require_tool(name: &str) -> Result<PathBuf, String> {
 // Validation and hashing
 // ---------------------------------------------------------------------------
 
-fn validate_video_path(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_video_path(path: &str) -> Result<PathBuf, String> {
     let raw = PathBuf::from(path);
     let canonical = raw
         .canonicalize()
@@ -608,6 +619,8 @@ fn run_proxy_once(
     hardware: bool,
     duration_sec: f64,
     deinterlace: bool,
+    source_fps: f64,
+    range_sec: Option<f64>,
 ) -> Result<(), String> {
     let mut args: Vec<OsString> = vec![
         "-v".into(),
@@ -623,23 +636,29 @@ fn run_proxy_once(
     }
     args.push("-i".into());
     args.push(path.as_os_str().to_os_string());
-    // Downscale only, keep aspect, even dimensions for H.264.
+    if let Some(range) = range_sec {
+        // Quick range proxy: first N seconds only (output-side -t keeps
+        // timestamps starting at zero, so analysis time is unchanged).
+        args.push("-t".into());
+        args.push(format!("{range:.3}").into());
+    }
+    // Cap fps, downscale only, keep aspect, even dimensions for H.264.
+    let scale = format!("scale=w=-2:h='min({target_height},ih)'");
+    let chain = if source_fps > PROXY_MAX_FPS + 0.5 {
+        format!("fps={},{}", PROXY_MAX_FPS as u32, scale)
+    } else {
+        scale
+    };
     args.push("-vf".into());
-    args.push(
-        video_filter(
-            deinterlace,
-            format!("scale=w=-2:h='min({target_height},ih)'"),
-        )
-        .into(),
-    );
+    args.push(video_filter(deinterlace, chain).into());
     // CPU x264 always: encoding must work without any GPU.
     for arg in [
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        PROXY_X264_PRESET,
         "-crf",
-        "23",
+        PROXY_CRF,
         "-pix_fmt",
         "yuv420p",
         "-sc_threshold",
@@ -692,10 +711,11 @@ fn run_proxy_once(
         match line_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
                 if let Some(value) = line.strip_prefix("out_time_ms=") {
-                    if duration_sec > 0.0 {
+                    let total = range_sec.unwrap_or(duration_sec);
+                    if total > 0.0 {
                         if let Ok(out_ms) = value.trim().parse::<f64>() {
                             let percent =
-                                (out_ms / 1_000_000.0 / duration_sec * 100.0).clamp(0.0, 100.0);
+                                (out_ms / 1_000_000.0 / total * 100.0).clamp(0.0, 100.0);
                             if (percent - last_percent).abs() >= 1.0 {
                                 last_percent = percent;
                                 let _ = app.emit(
@@ -717,6 +737,11 @@ fn run_proxy_once(
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
+                if PROXY_CANCELLED.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("cancelled".to_string());
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -743,15 +768,21 @@ fn make_proxy_blocking(
     target_height: u32,
     mode: &str,
     deinterlace: bool,
+    range_sec: Option<f64>,
 ) -> Result<ProxyResult, String> {
+    PROXY_CANCELLED.store(false, std::sync::atomic::Ordering::Relaxed);
     let ffmpeg = require_tool("ffmpeg")?;
     let target_height = target_height.clamp(240, 1080);
     let dir = cache_dir(app, "proxies")?;
+    let range_key = range_sec.map(|r| format!("{r:.0}")).unwrap_or_default();
     let key = fnv1a64(&format!(
-        "{}|proxy|{}|{}",
+        "{}|proxy|{}|{}|{}|{}|{}",
         file_fingerprint(path)?,
         target_height,
-        deinterlace
+        deinterlace,
+        PROXY_X264_PRESET,
+        PROXY_CRF,
+        range_key
     ));
     let proxy_file = dir.join(format!("{key}.mp4"));
 
@@ -782,11 +813,13 @@ fn make_proxy_blocking(
         has_audio: false,
         field_order: "unknown".to_string(),
     });
-    let gop_frames = if probe.fps > 0.0 {
-        probe.fps.round().clamp(1.0, 240.0) as u32
+    // GOP follows the capped output fps (one keyframe per second).
+    let output_fps = if probe.fps > 0.0 {
+        probe.fps.min(PROXY_MAX_FPS)
     } else {
-        30
+        PROXY_MAX_FPS
     };
+    let gop_frames = output_fps.round().clamp(1.0, 240.0) as u32;
 
     let tmp_file = dir.join(format!("{key}.tmp.mp4"));
     let _ = fs::remove_file(&tmp_file);
@@ -802,8 +835,11 @@ fn make_proxy_blocking(
             true,
             probe.duration_sec,
             deinterlace,
+            probe.fps,
+            range_sec,
         ) {
             Ok(()) => true,
+            Err(error) if error == "cancelled" => return Err(error),
             Err(_) => {
                 // Hardware decode is optional: retry fully in software.
                 let _ = fs::remove_file(&tmp_file);
@@ -817,6 +853,8 @@ fn make_proxy_blocking(
                     false,
                     probe.duration_sec,
                     deinterlace,
+                    probe.fps,
+                    range_sec,
                 )?;
                 false
             }
@@ -832,6 +870,8 @@ fn make_proxy_blocking(
             false,
             probe.duration_sec,
             deinterlace,
+            probe.fps,
+            range_sec,
         )?;
         false
     };
@@ -912,13 +952,28 @@ pub async fn make_proxy(
     target_height: u32,
     performance_mode: String,
     deinterlace: bool,
+    range_sec: Option<f64>,
 ) -> Result<ProxyResult, String> {
     let path = validate_video_path(&path)?;
+    let range_sec = range_sec.filter(|r| *r > 0.0 && *r <= 24.0 * 3600.0);
     tauri::async_runtime::spawn_blocking(move || {
-        make_proxy_blocking(&app, &path, target_height, &performance_mode, deinterlace)
+        make_proxy_blocking(
+            &app,
+            &path,
+            target_height,
+            &performance_mode,
+            deinterlace,
+            range_sec,
+        )
     })
     .await
     .map_err(|e| format!("process_failed: {e}"))?
+}
+
+/// Cancel the running proxy creation, if any (phase 9b).
+#[tauri::command]
+pub fn cancel_proxy() {
+    PROXY_CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,4 +1355,177 @@ pub async fn export_video_cancel(state: State<'_, ExportState>) -> Result<(), St
         let _ = fs::remove_file(&session.tmp_file);
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Favorite folder scan (phase 9a)
+// ---------------------------------------------------------------------------
+//
+// Bounded recursive listing of video files inside a folder the user
+// explicitly chose in the native dialog. Depth and entry count are
+// capped (mirrored in src/core/library.ts), hidden entries and
+// symlinks are skipped (no escaping the chosen tree), and no process
+// is spawned. Errors are stable codes: folder_not_found/not_a_folder.
+
+const FOLDER_SCAN_MAX_ENTRIES: usize = 500;
+const FOLDER_SCAN_MAX_DEPTH: usize = 2;
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanEntry {
+    pub name: String,
+    pub path: String,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_at_ms: i64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanResult {
+    pub folder: String,
+    pub entries: Vec<FolderScanEntry>,
+    /// True when the entry bound cut the listing short.
+    pub truncated: bool,
+}
+
+fn is_video_file_name(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    name.contains('.') && VIDEO_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    entries: &mut Vec<FolderScanEntry>,
+    truncated: &mut bool,
+) {
+    if entries.len() >= FOLDER_SCAN_MAX_ENTRIES {
+        *truncated = true;
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for child in children {
+        if entries.len() >= FOLDER_SCAN_MAX_ENTRIES {
+            *truncated = true;
+            return;
+        }
+        let name = child
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = child.symlink_metadata().map(|m| m.file_type()) else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if depth < FOLDER_SCAN_MAX_DEPTH {
+                scan_dir(root, &child, depth + 1, entries, truncated);
+            }
+            continue;
+        }
+        if !file_type.is_file() || !is_video_file_name(&name) {
+            continue;
+        }
+        let meta = fs::metadata(&child).ok();
+        let modified_at_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        entries.push(FolderScanEntry {
+            name,
+            path: child.to_string_lossy().into_owned(),
+            relative_path: child
+                .strip_prefix(root)
+                .unwrap_or(&child)
+                .to_string_lossy()
+                .into_owned(),
+            size_bytes: meta.map(|m| m.len()).unwrap_or(0),
+            modified_at_ms,
+        });
+    }
+}
+
+fn scan_folder_impl(path: &str) -> Result<FolderScanResult, String> {
+    let canonical = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| "folder_not_found".to_string())?;
+    if !canonical.is_dir() {
+        return Err("not_a_folder".to_string());
+    }
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    scan_dir(&canonical, &canonical, 0, &mut entries, &mut truncated);
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(FolderScanResult {
+        folder: canonical.to_string_lossy().into_owned(),
+        entries,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn scan_folder(path: String) -> Result<FolderScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_folder_impl(&path))
+        .await
+        .map_err(|e| format!("folder_not_found: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_names_match_extensions_only() {
+        assert!(is_video_file_name("match.mp4"));
+        assert!(is_video_file_name("clip.MOV"));
+        assert!(!is_video_file_name("notes.txt"));
+        assert!(!is_video_file_name("mp4"));
+    }
+
+    #[test]
+    fn scan_is_bounded_and_skips_hidden_and_non_video() {
+        let root = std::env::temp_dir().join(format!(
+            "kinetika-scan-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub/deep/deeper")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        for rel in [
+            "a.mp4",
+            "notes.txt",
+            "sub/b.mkv",
+            "sub/deep/c.webm",
+            "sub/deep/deeper/d.mp4",
+            ".hidden/e.mp4",
+            ".dot.mp4",
+        ] {
+            fs::write(root.join(rel), b"x").unwrap();
+        }
+        let result = scan_folder_impl(root.to_str().unwrap()).unwrap();
+        let names: Vec<&str> = result
+            .entries
+            .iter()
+            .map(|e| e.relative_path.as_str())
+            .collect();
+        // Depth 2 from the root: sub/deep is listed, deeper is not.
+        assert_eq!(names, vec!["a.mp4", "sub/b.mkv", "sub/deep/c.webm"]);
+        assert!(!result.truncated);
+        assert!(scan_folder_impl("/definitely/not/here").is_err());
+        assert!(scan_folder_impl(root.join("a.mp4").to_str().unwrap()).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

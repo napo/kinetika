@@ -20,20 +20,16 @@ export interface PlaneSpec {
 
 export interface PlanePreset extends PlaneSpec {
   id: string;
-  /** Vertical marking lines at these x positions (meters), if trivial. */
-  markingLinesX: readonly number[];
-  /** Horizontal marking lines at these y positions (meters), if trivial. */
-  markingLinesY: readonly number[];
 }
 
 /** Common playing surfaces; dimensions are editable after choosing one. */
 export const PLANE_PRESETS: readonly PlanePreset[] = [
-  { id: 'volleyball', width: 18, height: 9, markingLinesX: [6, 9, 12], markingLinesY: [] },
-  { id: 'basketball', width: 28, height: 15, markingLinesX: [14], markingLinesY: [] },
-  { id: 'futsal', width: 40, height: 20, markingLinesX: [20], markingLinesY: [] },
-  { id: 'tennis-doubles', width: 23.77, height: 10.97, markingLinesX: [11.885], markingLinesY: [] },
-  { id: 'soccer', width: 105, height: 68, markingLinesX: [52.5], markingLinesY: [] },
-  { id: 'custom', width: 10, height: 10, markingLinesX: [], markingLinesY: [] },
+  { id: 'volleyball', width: 18, height: 9 },
+  { id: 'basketball', width: 28, height: 15 },
+  { id: 'futsal', width: 40, height: 20 },
+  { id: 'tennis-doubles', width: 23.77, height: 10.97 },
+  { id: 'soccer', width: 105, height: 68 },
+  { id: 'custom', width: 10, height: 10 },
 ];
 
 export function planePreset(id: string): PlanePreset {
@@ -79,28 +75,21 @@ export function calibrationTargets(spec: PlaneSpec): CalibrationTarget[] {
 export interface PlaneSegment {
   from: Point;
   to: Point;
-  kind: 'boundary' | 'marking' | 'grid';
+  kind: 'boundary' | 'grid';
 }
 
-/** Strong lines: plane boundary plus preset markings. */
-export function planeLines(spec: PlaneSpec, preset?: PlanePreset): PlaneSegment[] {
+/**
+ * Plane boundary segments. Internal court/field markings for sport
+ * presets live in courts.ts (regulation templates).
+ */
+export function planeLines(spec: PlaneSpec): PlaneSegment[] {
   const { width: w, height: h } = spec;
-  const segments: PlaneSegment[] = [
+  return [
     { from: { x: 0, y: 0 }, to: { x: w, y: 0 }, kind: 'boundary' },
     { from: { x: w, y: 0 }, to: { x: w, y: h }, kind: 'boundary' },
     { from: { x: w, y: h }, to: { x: 0, y: h }, kind: 'boundary' },
     { from: { x: 0, y: h }, to: { x: 0, y: 0 }, kind: 'boundary' },
   ];
-  // Markings only make sense at the preset's own size.
-  if (preset && preset.width === w && preset.height === h) {
-    for (const x of preset.markingLinesX) {
-      segments.push({ from: { x, y: 0 }, to: { x, y: h }, kind: 'marking' });
-    }
-    for (const y of preset.markingLinesY) {
-      segments.push({ from: { x: 0, y }, to: { x: w, y }, kind: 'marking' });
-    }
-  }
-  return segments;
 }
 
 /**

@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Maurizio Napolitano <maurizio.napolitano@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { cacheKey, formatFileSize, formatFps, parseFrameRate, proxyDecision } from './engine';
+import {
+  LINUX_CODEC_ADVICE,
+  cacheKey,
+  detectPlatform,
+  estimateProxy,
+  formatApproxDuration,
+  formatFileSize,
+  formatFps,
+  parseFrameRate,
+  proxyDecision,
+  proxyProgressState,
+} from './engine';
 
 describe('frame rate parsing', () => {
   it('parses ffprobe rationals', () => {
@@ -61,5 +72,43 @@ describe('cache key', () => {
       cacheKey(['/a/b.mp4', 124, 'proxy', 720]),
     );
     expect(cacheKey(['x'])).toMatch(/^[0-9a-f]{16}$/);
+  });
+});
+
+describe('proxy estimate and progress (phase 9b)', () => {
+  it('caps fps at 30 in the estimate', () => {
+    const estimate = estimateProxy(8000, 60);
+    expect(estimate.frames).toBe(8000 * 30);
+    expect(estimate.wallSec).toBeGreaterThan(1800);
+    const quick = estimateProxy(8000, 60, 600);
+    expect(quick.encodeSec).toBe(600);
+    expect(quick.wallSec).toBeLessThan(estimate.wallSec / 10);
+  });
+  it('computes processed time and ETA from measured progress', () => {
+    const state = proxyProgressState(25, 8000, 600);
+    expect(state.processedSec).toBe(2000);
+    expect(state.etaSec).toBe(1800);
+    expect(proxyProgressState(0, 8000, 10).etaSec).toBeNull();
+    expect(proxyProgressState(100, 8000, 10).etaSec).toBe(0);
+  });
+  it('formats approximate durations', () => {
+    expect(formatApproxDuration(45)).toBe('45 s');
+    expect(formatApproxDuration(720)).toBe('12 min');
+    expect(formatApproxDuration(7500)).toBe('2 h 05 min');
+  });
+});
+
+describe('platform detection for codec advice', () => {
+  it('detects linux, windows and macos honestly', () => {
+    expect(detectPlatform('Linux x86_64', 'Mozilla/5.0 (X11; Linux x86_64)')).toBe('linux');
+    expect(detectPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0)')).toBe('windows');
+    expect(detectPlatform('MacIntel', 'Mozilla/5.0 (Macintosh)')).toBe('macos');
+    expect(detectPlatform(null, null)).toBe('other');
+  });
+  it('ships install commands per distro family', () => {
+    expect(LINUX_CODEC_ADVICE.map((a) => a.distro)).toEqual(['debian', 'fedora', 'arch']);
+    for (const advice of LINUX_CODEC_ADVICE) {
+      expect(advice.command).toContain('gst');
+    }
   });
 });

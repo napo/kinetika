@@ -23,6 +23,7 @@ import {
   type Homography,
   type Point,
 } from '../core/homography';
+import { courtMarkings } from '../core/courts';
 import {
   planeGridLines,
   planeLines,
@@ -40,6 +41,45 @@ import {
 /** Annotation plus an optional pre-localized measurement label. */
 export type OverlayAnnotation = Annotation & { displayLabel?: string };
 
+/** Tracked joint angle resolved at the scene time (phase 8a). */
+export interface OverlayTrackedAngle {
+  id: string;
+  name: string;
+  color: string;
+  selected: boolean;
+  /** Interpolated normalized image positions. */
+  vertex: Point;
+  armA: Point;
+  armB: Point;
+  degrees: number;
+  reflex: boolean;
+}
+
+/** Stick-figure segment resolved at the scene time (phase 8b). */
+export interface OverlaySegment {
+  id: string;
+  name: string;
+  color: string;
+  selected: boolean;
+  from: Point;
+  to: Point;
+  /** Pre-localized length label, e.g. "0.42 m". */
+  label: string;
+}
+
+/** Placed custom tool resolved with measurement labels (phase 9b). */
+export interface OverlayCustomTool {
+  id: string;
+  name: string;
+  color: string;
+  lineWidth: number;
+  opacity: number;
+  selected: boolean;
+  points: { name: string; point: Point }[];
+  segments: { from: Point; to: Point; label: string }[];
+  angles: { vertex: Point; armA: Point; armB: Point; label: string }[];
+}
+
 export interface OverlayScene {
   annotations: OverlayAnnotation[];
   draft: {
@@ -53,6 +93,10 @@ export interface OverlayScene {
   calibration: CalibrationPoint[];
   calibrating: boolean;
   showGrid: boolean;
+  /** Regulation court/field internal markings (courts.ts). */
+  showMarkings?: boolean;
+  /** Marking opacity 0..1 (default 0.9). */
+  markingOpacity?: number;
   plane: PlaneSpec;
   preset: PlanePreset;
   /** Plane -> image homography for grid projection (null if uncalibrated). */
@@ -71,6 +115,20 @@ export interface OverlayScene {
   smoothingWindow: number;
   /** Image -> plane homography for speed coloring (null = normalized). */
   homography: Homography | null;
+  /** Tracked joint angles at the scene time (phase 8a). */
+  trackedAngles?: OverlayTrackedAngle[];
+  /** Stick-figure segments at the scene time (phase 8b). */
+  segments?: OverlaySegment[];
+  /** Estimated center of mass marker (phase 8b), pre-localized label. */
+  centerOfMass?: { point: Point; label: string } | null;
+  /** Line-calibration reference being edited (phase 8b). */
+  lineCalibration?: { a: Point; b: Point; label: string } | null;
+  /** Line-calibration scale for speed coloring without a homography. */
+  lineMetersPerPixel?: number | null;
+  /** Placed custom tools visible at the scene time (phase 9b). */
+  customTools?: OverlayCustomTool[];
+  /** Custom tool being placed: clicked points + next point name. */
+  customDraft?: { points: Point[]; nextName: string; color: string } | null;
 }
 
 /**
@@ -87,40 +145,77 @@ export function drawOverlayScene(
 ): void {
   const {
     annotations, draft, selectedId, calibration, calibrating,
-    showGrid, plane, preset, planeToImage, cursor,
+    showGrid, showMarkings = true, markingOpacity = 0.9,
+    plane, preset, planeToImage, cursor,
     tracks, selectedTrackId, time, trailSeconds, speedColor,
-    smoothingWindow, homography,
+    smoothingWindow, homography, trackedAngles = [], segments = [],
+    centerOfMass = null, lineCalibration = null, lineMetersPerPixel = null,
+    customTools = [], customDraft = null,
   } = scene;
   // No clearRect here: export composites over the video frame;
   // the on-screen overlay clears its own canvas before calling.
   const px = (p: Point): Point => ({ x: p.x * w, y: p.y * h });
 
-  // Projected plane grid + markings.
-  if (showGrid && planeToImage) {
-    const drawSegment = (
-      from: Point, to: Point, style: string, lineWidth: number,
+  // Projected plane grid (faint), boundary and regulation court
+  // markings (bright). Markings are sampled polylines in plane
+  // metres, so circles project to correct perspective ellipses and
+  // update live while calibration corners are dragged.
+  if ((showGrid || showMarkings) && planeToImage) {
+    const project = (points: Point[]): Point[] | null => {
+      const projected: Point[] = [];
+      for (const point of points) {
+        const mapped = applyHomography(planeToImage, point);
+        if (!mapped) return null;
+        projected.push(px(mapped));
+      }
+      return projected;
+    };
+    const strokePolyline = (
+      points: Point[], style: string, lineWidth: number, closed = false,
     ) => {
-      const a = applyHomography(planeToImage, from);
-      const b = applyHomography(planeToImage, to);
-      if (!a || !b) return;
-      const pa = px(a);
-      const pb = px(b);
+      const projected = project(points);
+      if (!projected || projected.length < 2) return;
       ctx.strokeStyle = style;
       ctx.lineWidth = lineWidth;
+      ctx.lineJoin = 'round';
       ctx.beginPath();
-      ctx.moveTo(pa.x, pa.y);
-      ctx.lineTo(pb.x, pb.y);
+      projected.forEach((point, index) => {
+        if (index === 0) ctx.moveTo(point.x, point.y);
+        else ctx.lineTo(point.x, point.y);
+      });
+      if (closed) ctx.closePath();
       ctx.stroke();
     };
-    for (const seg of planeGridLines(plane)) {
-      drawSegment(seg.from, seg.to, 'rgba(255,255,255,0.22)', scale);
+    if (showGrid) {
+      for (const seg of planeGridLines(plane)) {
+        strokePolyline([seg.from, seg.to], 'rgba(255,255,255,0.20)', scale);
+      }
     }
-    for (const seg of planeLines(plane, preset)) {
-      drawSegment(
-        seg.from, seg.to,
-        seg.kind === 'boundary' ? 'rgba(245,166,35,0.95)' : 'rgba(255,255,255,0.75)',
-        (seg.kind === 'boundary' ? 2.5 : 1.8) * scale,
-      );
+    if (showMarkings) {
+      const alpha = Math.max(0, Math.min(1, markingOpacity));
+      // Dark underlay keeps white court lines readable on bright video.
+      for (const marking of courtMarkings(preset.id, plane)) {
+        if (marking.spot) continue;
+        strokePolyline(marking.points, `rgba(0,0,0,${0.45 * alpha})`,
+          3.4 * scale, marking.closed);
+      }
+      for (const marking of courtMarkings(preset.id, plane)) {
+        if (marking.spot) {
+          const projected = project(marking.points);
+          const at = projected?.[0];
+          if (!at) continue;
+          ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+          ctx.beginPath();
+          ctx.arc(at.x, at.y, 3 * scale, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
+        strokePolyline(marking.points, `rgba(255,255,255,${alpha})`,
+          2 * scale, marking.closed);
+      }
+    }
+    for (const seg of planeLines(plane)) {
+      strokePolyline([seg.from, seg.to], 'rgba(245,166,35,0.95)', 2.5 * scale);
     }
   }
 
@@ -360,7 +455,12 @@ export function drawOverlayScene(
     const selected = track.id === selectedTrackId;
     const samples = smoothSamples(track.samples, smoothingWindow);
     const kinematics = speedColor
-      ? trackKinematics(track, homography, { smoothingWindow })
+      ? trackKinematics(track, homography, {
+          smoothingWindow,
+          lineScale: lineMetersPerPixel
+            ? { metersPerPixel: lineMetersPerPixel, imageWidth: w, imageHeight: h }
+            : null,
+        })
       : null;
     const maxSpeed = kinematics
       ? Math.max(1e-9, ...kinematics.map((k) => k.speed))
@@ -413,6 +513,241 @@ export function drawOverlayScene(
       ctx.arc(p.x, p.y, 2 * scale, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+
+  // Tracked joint angles: arms, arc and degree label at the vertex.
+  for (const angle of trackedAngles) {
+    const vertex = px(angle.vertex);
+    const armA = px(angle.armA);
+    const armB = px(angle.armB);
+    ctx.strokeStyle = angle.color;
+    ctx.globalAlpha = angle.selected ? 1 : 0.85;
+    ctx.lineWidth = (angle.selected ? 3 : 2.2) * scale;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(armA.x, armA.y);
+    ctx.lineTo(vertex.x, vertex.y);
+    ctx.lineTo(armB.x, armB.y);
+    ctx.stroke();
+    // Arc between the arms (minor arc, or major when reflex), radius
+    // bounded by the shorter arm so it stays on the joint.
+    const radius = Math.max(
+      10 * scale,
+      Math.min(
+        42 * scale,
+        0.45 * Math.min(
+          Math.hypot(armA.x - vertex.x, armA.y - vertex.y),
+          Math.hypot(armB.x - vertex.x, armB.y - vertex.y),
+        ),
+      ),
+    );
+    const start = Math.atan2(armA.y - vertex.y, armA.x - vertex.x);
+    const end = Math.atan2(armB.y - vertex.y, armB.x - vertex.x);
+    let sweep = end - start;
+    while (sweep > Math.PI) sweep -= Math.PI * 2;
+    while (sweep < -Math.PI) sweep += Math.PI * 2;
+    const anticlockwise = angle.reflex ? sweep > 0 : sweep < 0;
+    ctx.beginPath();
+    ctx.arc(vertex.x, vertex.y, radius, start, end, anticlockwise);
+    ctx.stroke();
+    for (const joint of [vertex, armA, armB]) {
+      ctx.fillStyle = angle.color;
+      ctx.beginPath();
+      ctx.arc(joint.x, joint.y, 3.6 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const label = `${angle.name} ${angle.degrees.toFixed(1)}°`;
+    drawLabel(label, { x: vertex.x + 10 * scale, y: vertex.y - 10 * scale }, angle.color);
+    ctx.globalAlpha = 1;
+  }
+
+  // Stick-figure segments: thick limb line, joint dots, length label.
+  for (const segment of segments) {
+    const from = px(segment.from);
+    const to = px(segment.to);
+    ctx.strokeStyle = segment.color;
+    ctx.globalAlpha = segment.selected ? 1 : 0.9;
+    ctx.lineWidth = (segment.selected ? 5 : 4) * scale;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+    for (const joint of [from, to]) {
+      ctx.fillStyle = segment.color;
+      ctx.beginPath();
+      ctx.arc(joint.x, joint.y, 4.4 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(joint.x, joint.y, 1.8 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+    drawLabel(
+      `${segment.name} ${segment.label}`,
+      { x: mid.x + 8 * scale, y: mid.y - 8 * scale },
+      segment.color,
+    );
+    ctx.globalAlpha = 1;
+  }
+
+
+  // Placed custom tools: segments with length labels, angle arcs with
+  // degree labels, named points (phase 9b).
+  for (const tool of customTools) {
+    ctx.strokeStyle = tool.color;
+    ctx.fillStyle = tool.color;
+    ctx.globalAlpha = tool.opacity * (tool.selected ? 1 : 0.92);
+    ctx.lineWidth = tool.lineWidth * scale * (tool.selected ? 1.25 : 1);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const segment of tool.segments) {
+      const from = px(segment.from);
+      const to = px(segment.to);
+      // drawLabel clobbers stroke style: reset for every segment.
+      ctx.strokeStyle = tool.color;
+      ctx.lineWidth = tool.lineWidth * scale * (tool.selected ? 1.25 : 1);
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      if (segment.label) {
+        const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+        drawLabel(segment.label, { x: mid.x + 8 * scale, y: mid.y - 8 * scale }, tool.color);
+      }
+    }
+    for (const angle of tool.angles) {
+      ctx.strokeStyle = tool.color;
+      ctx.lineWidth = tool.lineWidth * scale * (tool.selected ? 1.25 : 1);
+      const vertex = px(angle.vertex);
+      const armA = px(angle.armA);
+      const armB = px(angle.armB);
+      const radius = Math.max(
+        10 * scale,
+        Math.min(
+          40 * scale,
+          0.45 * Math.min(
+            Math.hypot(armA.x - vertex.x, armA.y - vertex.y),
+            Math.hypot(armB.x - vertex.x, armB.y - vertex.y),
+          ),
+        ),
+      );
+      const start = Math.atan2(armA.y - vertex.y, armA.x - vertex.x);
+      const end = Math.atan2(armB.y - vertex.y, armB.x - vertex.x);
+      let sweep = end - start;
+      while (sweep > Math.PI) sweep -= Math.PI * 2;
+      while (sweep < -Math.PI) sweep += Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(vertex.x, vertex.y, radius, start, end, sweep < 0);
+      ctx.stroke();
+      if (angle.label) {
+        drawLabel(
+          angle.label,
+          { x: vertex.x + 10 * scale, y: vertex.y - 10 * scale },
+          tool.color,
+        );
+      }
+    }
+    for (const entry of tool.points) {
+      const p = px(entry.point);
+      ctx.fillStyle = tool.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, (tool.selected ? 5 : 4) * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 1.7 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = tool.color;
+      if (entry.name) {
+        drawLabel(entry.name, { x: p.x + 8 * scale, y: p.y + 12 * scale }, tool.color);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (customDraft && customDraft.points.length > 0) {
+    ctx.strokeStyle = customDraft.color;
+    ctx.fillStyle = customDraft.color;
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 2.2 * scale;
+    ctx.setLineDash([6 * scale, 4 * scale]);
+    ctx.beginPath();
+    customDraft.points.forEach((point, index) => {
+      const p = px(point);
+      if (index === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const point of customDraft.points) {
+      const p = px(point);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.4 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const last = px(customDraft.points[customDraft.points.length - 1] as Point);
+    if (customDraft.nextName) {
+      drawLabel(
+        customDraft.nextName,
+        { x: last.x + 10 * scale, y: last.y - 10 * scale },
+        customDraft.color,
+      );
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Estimated center of mass: ring + crosshair (an estimate, labeled).
+  if (centerOfMass) {
+    const p = px(centerOfMass.point);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.2 * scale;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 9 * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(p.x - 13 * scale, p.y);
+    ctx.lineTo(p.x + 13 * scale, p.y);
+    ctx.moveTo(p.x, p.y - 13 * scale);
+    ctx.lineTo(p.x, p.y + 13 * scale);
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    drawLabel(centerOfMass.label, { x: p.x + 14 * scale, y: p.y - 10 * scale }, '#ffffff');
+  }
+
+  // Line-calibration reference distance being edited.
+  if (lineCalibration) {
+    const a = px(lineCalibration.a);
+    const b = px(lineCalibration.b);
+    ctx.strokeStyle = '#f5a623';
+    ctx.lineWidth = 2.4 * scale;
+    ctx.setLineDash([8 * scale, 5 * scale]);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    [a, b].forEach((p, index) => {
+      ctx.fillStyle = '#f5a623';
+      ctx.strokeStyle = '#101418';
+      ctx.lineWidth = 2 * scale;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 8 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#101418';
+      ctx.font = `700 ${11 * scale}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(index === 0 ? 'A' : 'B', p.x, p.y);
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
+    });
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    drawLabel(lineCalibration.label, { x: mid.x + 8 * scale, y: mid.y - 10 * scale }, '#f5a623');
   }
 
   // Calibration handles.

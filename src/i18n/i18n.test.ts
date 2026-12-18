@@ -33,4 +33,11 @@ describe('detectLanguage', () => {
     expect(detectLanguage(null, 'de-DE')).toBe('en');
     expect(detectLanguage('fr', undefined)).toBe('en');
   });
+
+  it('finds Italian in the languages list (desktop webviews)', () => {
+    expect(detectLanguage(null, ['en-US', 'it-IT'])).toBe('it');
+    expect(detectLanguage(null, ['it-IT', 'en-US'])).toBe('it');
+    expect(detectLanguage(null, ['en-US', 'de-DE'])).toBe('en');
+    expect(detectLanguage('en', ['it-IT'])).toBe('en');
+  });
 });

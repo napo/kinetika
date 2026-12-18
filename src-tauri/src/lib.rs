@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod engine;
+mod stream;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -11,15 +12,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         // One annotated video export session at a time (phase 7b).
         .manage(engine::ExportState::default())
+        // Local range-streaming server for native playback (phase 9b).
+        .manage(stream::StreamState::default())
         .invoke_handler(tauri::generate_handler![
             engine::engine_status,
             engine::probe_video,
             engine::extract_frame,
             engine::make_proxy,
+            engine::cancel_proxy,
             engine::export_video_begin,
             engine::export_video_write_frame,
             engine::export_video_finish,
-            engine::export_video_cancel
+            engine::export_video_cancel,
+            engine::scan_folder,
+            stream::register_video_url
         ])
         .run(tauri::generate_context!())
         .expect("Kinetika could not start");

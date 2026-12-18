@@ -24,13 +24,10 @@ describe('plane presets', () => {
     expect(planePreset('unknown').id).toBe('custom');
   });
 
-  it('draws boundary and preset markings only at preset size', () => {
-    const volleyball = planePreset('volleyball');
-    const lines = planeLines(volleyball, volleyball);
-    expect(lines.filter((l) => l.kind === 'boundary')).toHaveLength(4);
-    expect(lines.filter((l) => l.kind === 'marking')).toHaveLength(3);
-    const resized = planeLines({ width: 20, height: 10 }, volleyball);
-    expect(resized.filter((l) => l.kind === 'marking')).toHaveLength(0);
+  it('draws the plane boundary (markings live in courts.ts)', () => {
+    const lines = planeLines({ width: 18, height: 9 });
+    expect(lines).toHaveLength(4);
+    expect(lines.every((l) => l.kind === 'boundary')).toBe(true);
   });
 
   it('adapts grid step to plane size', () => {

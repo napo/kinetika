@@ -15,10 +15,17 @@ import {
 } from './annotations';
 import type { Homography } from './homography';
 import { sortKeyframes, type Keyframe } from './keyframes';
+import { angleSeries, type TrackedAngle } from './angles';
+import { segmentSeries, type TrackedSegment } from './segments';
+import {
+  measureCustomTool,
+  type PlacedCustomTool,
+} from './customTools';
 import { formatTimecode } from './playback';
 import {
   trackKinematics,
   trackPathLength,
+  type LineScaleOptions,
   type Track,
 } from './tracks';
 import type { CellValue, XlsxSheet } from './xlsx';
@@ -214,13 +221,21 @@ export interface ExportDataInput {
   annotations: readonly Annotation[];
   keyframes: readonly Keyframe[];
   tracks: readonly Track[];
+  /** Tracked angles (phase 8a); absent = no angle sheet rows. */
+  angles?: readonly TrackedAngle[];
+  /** Stick-figure segments (phase 8b); absent = no segment rows. */
+  segments?: readonly TrackedSegment[];
+  /** Placed custom tools (phase 9b); absent = no custom-tool rows. */
+  customTools?: readonly PlacedCustomTool[];
   homography: Homography | null;
+  /** Line-calibration scale, used only without a homography. */
+  lineScale?: LineScaleOptions | null;
   imageWidth: number;
   imageHeight: number;
   fps: number;
   smoothingWindow: number;
   /** Localized sheet names. */
-  sheetNames: { annotations: string; keyframes: string; tracks: string };
+  sheetNames: { annotations: string; keyframes: string; tracks: string; angles: string; segments: string; customTools?: string };
 }
 
 /**
@@ -239,6 +254,7 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
   for (const annotation of sorted) {
     const measurement = measureAnnotation(
       annotation, input.homography, input.imageWidth, input.imageHeight,
+      input.lineScale?.metersPerPixel ?? null,
     );
     annotation.points.forEach((point, index) => {
       annotationRows.push([
@@ -281,12 +297,18 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
     [
       'track_id', 'track_name', 'time_s', 'frame', 'source', 'confidence',
       'image_x', 'image_y', 'plane_x_m', 'plane_y_m',
-      'velocity_x', 'velocity_y', 'speed', 'acceleration',
+      'velocity_x', 'velocity_y', 'speed', 'acceleration', 'calibration',
     ],
   ];
+  const trackCalibration = input.homography
+    ? 'plane'
+    : input.lineScale
+      ? 'line'
+      : 'none';
   for (const track of input.tracks) {
     for (const point of trackKinematics(track, input.homography, {
       smoothingWindow: input.smoothingWindow,
+      lineScale: input.lineScale,
     })) {
       trackRows.push([
         track.id,
@@ -303,6 +325,96 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
         round(point.velocity.y),
         round(point.speed),
         round(point.acceleration),
+        trackCalibration,
+      ]);
+    }
+  }
+
+  const angleRows: CellValue[][] = [
+    [
+      'angle_id', 'angle_name', 'time_s', 'frame', 'angle_deg',
+      'angular_velocity_deg_s', 'angular_acceleration_deg_s2',
+      'reflex', 'calibrated',
+      'vertex_track_id', 'arm_a_track_id', 'arm_b_track_id',
+    ],
+  ];
+  for (const angle of input.angles ?? []) {
+    const samples = angleSeries(angle, input.tracks, input.homography, {
+      smoothingWindow: input.smoothingWindow,
+      imageWidth: input.imageWidth,
+      imageHeight: input.imageHeight,
+    });
+    for (const sample of samples) {
+      angleRows.push([
+        angle.id,
+        angle.name,
+        round(sample.time),
+        input.fps > 0 ? Math.round(sample.time * input.fps) : null,
+        round(sample.degrees, 2),
+        round(sample.angularVelocity, 2),
+        round(sample.angularAcceleration, 2),
+        angle.reflex ? 1 : 0,
+        sample.calibrated ? 1 : 0,
+        angle.vertexTrackId,
+        angle.armATrackId,
+        angle.armBTrackId,
+      ]);
+    }
+  }
+
+  const segmentRows: CellValue[][] = [
+    [
+      'segment_id', 'segment_name', 'time_s', 'frame',
+      'length', 'unit', 'calibration', 'angle_deg',
+      'from_track_id', 'to_track_id', 'mass_fraction', 'com_fraction',
+    ],
+  ];
+  for (const segment of input.segments ?? []) {
+    const samples = segmentSeries(segment, input.tracks, input.homography, {
+      smoothingWindow: input.smoothingWindow,
+      imageWidth: input.imageWidth,
+      imageHeight: input.imageHeight,
+      lineMetersPerPixel: input.lineScale?.metersPerPixel ?? null,
+    });
+    for (const sample of samples) {
+      segmentRows.push([
+        segment.id,
+        segment.name,
+        round(sample.time),
+        input.fps > 0 ? Math.round(sample.time * input.fps) : null,
+        round(sample.length, 4),
+        sample.unit,
+        sample.calibration,
+        round(sample.angleDeg, 2),
+        segment.fromTrackId,
+        segment.toTrackId,
+        segment.massFraction !== undefined ? round(segment.massFraction, 4) : null,
+        segment.comFraction !== undefined ? round(segment.comFraction, 4) : null,
+      ]);
+    }
+  }
+
+  const customToolRows: CellValue[][] = [
+    [
+      'time_s', 'end_time_s', 'tool', 'id', 'kind', 'label',
+      'value', 'unit', 'calibration',
+    ],
+  ];
+  for (const placed of input.customTools ?? []) {
+    for (const m of measureCustomTool(
+      placed, input.homography, input.imageWidth, input.imageHeight,
+      input.lineScale?.metersPerPixel ?? null,
+    )) {
+      customToolRows.push([
+        round(placed.time),
+        placed.endTime === null ? null : round(placed.endTime),
+        placed.definition.name,
+        placed.id,
+        m.kind,
+        m.label,
+        round(m.value, 4),
+        m.unit,
+        m.calibration,
       ]);
     }
   }
@@ -311,6 +423,9 @@ export function buildSpreadsheetSheets(input: ExportDataInput): XlsxSheet[] {
     { name: input.sheetNames.annotations, rows: annotationRows },
     { name: input.sheetNames.keyframes, rows: keyframeRows },
     { name: input.sheetNames.tracks, rows: trackRows },
+    { name: input.sheetNames.angles, rows: angleRows },
+    { name: input.sheetNames.segments, rows: segmentRows },
+    { name: input.sheetNames.customTools ?? 'Custom tools', rows: customToolRows },
   ];
 }
 
@@ -331,11 +446,12 @@ export function summarizeTracks(
   tracks: readonly Track[],
   homography: Homography | null,
   smoothingWindow: number,
+  lineScale?: LineScaleOptions | null,
 ): TrackSummary[] {
   return tracks
     .filter((track) => track.samples.length > 0)
     .map((track) => {
-      const kinematics = trackKinematics(track, homography, { smoothingWindow });
+      const kinematics = trackKinematics(track, homography, { smoothingWindow, lineScale });
       const speeds = kinematics.map((k) => k.speed);
       const first = track.samples[0] as (typeof track.samples)[number];
       const last = track.samples[track.samples.length - 1] as typeof first;
@@ -343,14 +459,14 @@ export function summarizeTracks(
         name: track.name,
         samples: track.samples.length,
         durationSec: Math.max(0, last.time - first.time),
-        pathLength: trackPathLength(track, homography, smoothingWindow),
+        pathLength: trackPathLength(track, homography, smoothingWindow, lineScale),
         maxSpeed: speeds.length > 0 ? Math.max(...speeds) : 0,
         meanSpeed:
           speeds.length > 0
             ? speeds.reduce((sum, s) => sum + s, 0) / speeds.length
             : 0,
-        lengthUnit: homography ? 'm' : 'img',
-        speedUnit: homography ? 'm/s' : 'img/s',
+        lengthUnit: homography || lineScale ? 'm' : 'img',
+        speedUnit: homography || lineScale ? 'm/s' : 'img/s',
       };
     });
 }

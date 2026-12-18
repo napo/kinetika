@@ -5,8 +5,14 @@ import type { VideoSource } from '../player/types';
 /**
  * Opening a video, abstracted over web and Tauri desktop.
  * Web: <input type=file> / drag-drop File objects -> blob: URL.
- * Tauri: native dialog -> absolute path + asset: URL (convertFileSrc).
- * The path is what the FFmpeg/Rust engine consumes directly.
+ * Tauri: native dialog -> absolute path + a local range-streaming
+ * http://127.0.0.1 URL from the Rust engine (phase 9b: the asset:
+ * protocol does not give the webview media element proper HTTP range
+ * behaviour, which broke native playback of multi-GB files on
+ * WebKitGTK even with system codecs installed). The asset: URL stays
+ * as fallback when the streaming server cannot start, and App retries
+ * it once if streaming playback fails. The path is what the
+ * FFmpeg/Rust engine consumes directly.
  */
 
 export function isTauri(): boolean {
@@ -28,25 +34,43 @@ export function looksLikeVideo(file: File): boolean {
 /** Native open dialog under Tauri; returns null on web or when cancelled. */
 export async function pickVideoNative(): Promise<VideoSource | null> {
   if (!isTauri()) return null;
-  const [{ open }, { convertFileSrc }] = await Promise.all([
-    import('@tauri-apps/plugin-dialog'),
-    import('@tauri-apps/api/core'),
-  ]);
+  const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
     multiple: false,
     filters: [{ name: 'Video', extensions: VIDEO_EXTENSIONS }],
   });
   if (!selected || typeof selected !== 'string') return null;
-  const name = selected.split(/[\\/]/).pop() ?? selected;
-  return { name, url: convertFileSrc(selected), path: selected };
+  return sourceFromPath(selected);
 }
 
-/** Build a playable source from an absolute path (original or proxy file). */
-export async function sourceFromPath(path: string, name?: string): Promise<VideoSource> {
+/** Native folder dialog under Tauri (favorite folders, phase 9a). */
+export async function pickFolderNative(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({ multiple: false, directory: true });
+  return typeof selected === 'string' ? selected : null;
+}
+
+/** asset: protocol URL for a path (fallback playback route). */
+export async function assetUrlForPath(path: string): Promise<string> {
   const { convertFileSrc } = await import('@tauri-apps/api/core');
-  return {
-    name: name ?? path.split(/[\\/]/).pop() ?? path,
-    url: convertFileSrc(path),
-    path,
-  };
+  return convertFileSrc(path);
+}
+
+/**
+ * Build a playable source from an absolute path (original or proxy
+ * file): local range-streaming URL first, asset: fallback.
+ */
+export async function sourceFromPath(path: string, name?: string): Promise<VideoSource> {
+  const displayName = name ?? path.split(/[\\/]/).pop() ?? path;
+  if (isTauri()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const url = await invoke<string>('register_video_url', { path });
+      if (url) return { name: displayName, url, path };
+    } catch {
+      // Streaming server unavailable: fall through to asset:.
+    }
+  }
+  return { name: displayName, url: await assetUrlForPath(path), path };
 }

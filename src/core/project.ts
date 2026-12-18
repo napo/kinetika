@@ -13,6 +13,17 @@ import {
   type AnnotationType,
 } from './annotations';
 import type { Track, TrackSample } from './tracks';
+import type { TrackedAngle } from './angles';
+import type { TrackedSegment } from './segments';
+import {
+  parsePlacedCustomTools,
+  type PlacedCustomTool,
+} from './customTools';
+import {
+  isCalibrationMode,
+  type CalibrationMode,
+  type LineCalibration,
+} from './calibration';
 import {
   MAX_COMMENT_CHARS,
   MAX_THUMBNAIL_CHARS,
@@ -56,6 +67,16 @@ export interface PaneProject {
   calibration: CalibrationPoint[];
   plane: PlaneSettings;
   tracks: Track[];
+  /** Tracked joint angles over this pane's tracks (phase 8a). */
+  angles: TrackedAngle[];
+  /** Stick-figure segments over this pane's tracks (phase 8b). */
+  segments: TrackedSegment[];
+  /** Placed custom tools (phase 9b). */
+  customTools: PlacedCustomTool[];
+  /** Which calibration drives measurements (phase 8b). */
+  calibrationMode: CalibrationMode;
+  /** Line (1D) calibration data, kept across mode switches. */
+  lineCalibration: LineCalibration | null;
   /** Deinterlace this video in the FFmpeg engine (phase 7b). */
   deinterlace: boolean;
 }
@@ -82,6 +103,16 @@ export interface ProjectFile {
   plane: PlaneSettings;
   /** Point tracks (phase 4); absent in older project files. */
   tracks: Track[];
+  /** Tracked joint angles (phase 8a); absent in older project files. */
+  angles: TrackedAngle[];
+  /** Stick-figure segments (phase 8b); absent in older files. */
+  segments: TrackedSegment[];
+  /** Placed custom tools (phase 9b); absent in older files. */
+  customTools: PlacedCustomTool[];
+  /** Calibration mode (phase 8b); absent = infer from plane points. */
+  calibrationMode: CalibrationMode;
+  /** Line (1D) calibration (phase 8b); absent/null = none set. */
+  lineCalibration: LineCalibration | null;
   /** Comparison state (phase 5); null in single-video projects. */
   compare: CompareProject | null;
   /** Key images on the pane A timeline (phase 6b); absent in older files. */
@@ -100,6 +131,11 @@ export function emptyPaneProject(
     calibration: [],
     plane: { presetId: 'volleyball', width: 18, height: 9 },
     tracks: [],
+    angles: [],
+    segments: [],
+    customTools: [],
+    calibrationMode: 'none',
+    lineCalibration: null,
     deinterlace: false,
   };
 }
@@ -113,6 +149,11 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     calibration: [],
     plane: { presetId: 'volleyball', width: 18, height: 9 },
     tracks: [],
+    angles: [],
+    segments: [],
+    customTools: [],
+    calibrationMode: 'none',
+    lineCalibration: null,
     compare: null,
     keyframes: [],
     deinterlace: false,
@@ -252,6 +293,105 @@ function parseTrack(value: unknown): Track | null {
   };
 }
 
+function parseTrackedAngle(value: unknown): TrackedAngle | null {
+  if (!isRecord(value)) return null;
+  const { id, vertexTrackId, armATrackId, armBTrackId } = value;
+  if (typeof id !== 'string' || id.length === 0) return null;
+  if (
+    typeof vertexTrackId !== 'string' || vertexTrackId.length === 0 ||
+    typeof armATrackId !== 'string' || armATrackId.length === 0 ||
+    typeof armBTrackId !== 'string' || armBTrackId.length === 0
+  ) {
+    return null;
+  }
+  return {
+    id,
+    name: typeof value.name === 'string' ? value.name : id,
+    color: typeof value.color === 'string' ? value.color : '#f5a623',
+    visible: value.visible !== false,
+    vertexTrackId,
+    armATrackId,
+    armBTrackId,
+    reflex: value.reflex === true,
+  };
+}
+
+/** Angles whose referenced tracks all exist (broken refs dropped). */
+function parseAngles(value: unknown, tracks: Track[]): TrackedAngle[] {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set(tracks.map((track) => track.id));
+  return value
+    .map(parseTrackedAngle)
+    .filter((angle): angle is TrackedAngle => angle !== null)
+    .filter(
+      (angle) =>
+        ids.has(angle.vertexTrackId) &&
+        ids.has(angle.armATrackId) &&
+        ids.has(angle.armBTrackId),
+    );
+}
+
+function parseTrackedSegment(value: unknown): TrackedSegment | null {
+  if (!isRecord(value)) return null;
+  const { id, fromTrackId, toTrackId } = value;
+  if (typeof id !== 'string' || id.length === 0) return null;
+  if (
+    typeof fromTrackId !== 'string' || fromTrackId.length === 0 ||
+    typeof toTrackId !== 'string' || toTrackId.length === 0
+  ) {
+    return null;
+  }
+  const massFraction = optionalNumber(value.massFraction);
+  const comFraction = optionalNumber(value.comFraction);
+  return {
+    id,
+    name: typeof value.name === 'string' ? value.name : id,
+    color: typeof value.color === 'string' ? value.color : '#f5a623',
+    visible: value.visible !== false,
+    fromTrackId,
+    toTrackId,
+    ...(massFraction !== undefined && massFraction > 0 && massFraction <= 1
+      ? { massFraction }
+      : {}),
+    ...(comFraction !== undefined
+      ? { comFraction: Math.min(1, Math.max(0, comFraction)) }
+      : {}),
+  };
+}
+
+/** Segments whose referenced tracks both exist (broken refs dropped). */
+function parseSegments(value: unknown, tracks: Track[]): TrackedSegment[] {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set(tracks.map((track) => track.id));
+  return value
+    .map(parseTrackedSegment)
+    .filter((segment): segment is TrackedSegment => segment !== null)
+    .filter(
+      (segment) => ids.has(segment.fromTrackId) && ids.has(segment.toTrackId),
+    );
+}
+
+function parseLineCalibration(value: unknown): LineCalibration | null {
+  if (!isRecord(value)) return null;
+  const a = parsePoint(value.a);
+  const b = parsePoint(value.b);
+  if (!a || !b) return null;
+  if (typeof value.meters !== 'number' || !(value.meters > 0)) return null;
+  return { a, b, meters: value.meters };
+}
+
+/**
+ * Stored calibration mode, inferred for older files: plane points
+ * present means the plane calibration was in use.
+ */
+function parseCalibrationMode(
+  value: unknown,
+  calibration: CalibrationPoint[],
+): CalibrationMode {
+  if (isCalibrationMode(value)) return value;
+  return calibration.length > 0 ? 'plane' : 'none';
+}
+
 /**
  * Parse a project file defensively: unknown fields are ignored, broken
  * entries dropped. Returns null only when the payload is not a Kinetika
@@ -269,6 +409,14 @@ function parsePlane(value: unknown): PlaneSettings {
 function parsePane(value: unknown): PaneProject | null {
   if (!isRecord(value)) return null;
   const video = isRecord(value.video) ? value.video : {};
+  const paneTracks = Array.isArray(value.tracks)
+    ? value.tracks.map(parseTrack).filter((t): t is Track => t !== null)
+    : [];
+  const paneCalibration = Array.isArray(value.calibration)
+    ? value.calibration
+        .map(parseCalibrationPoint)
+        .filter((c): c is CalibrationPoint => c !== null)
+    : [];
   return {
     video: {
       name: typeof video.name === 'string' ? video.name : '',
@@ -279,15 +427,14 @@ function parsePane(value: unknown): PaneProject | null {
           .map(parseAnnotation)
           .filter((a): a is Annotation => a !== null)
       : [],
-    calibration: Array.isArray(value.calibration)
-      ? value.calibration
-          .map(parseCalibrationPoint)
-          .filter((c): c is CalibrationPoint => c !== null)
-      : [],
+    calibration: paneCalibration,
     plane: parsePlane(value.plane),
-    tracks: Array.isArray(value.tracks)
-      ? value.tracks.map(parseTrack).filter((t): t is Track => t !== null)
-      : [],
+    tracks: paneTracks,
+    angles: parseAngles(value.angles, paneTracks),
+    segments: parseSegments(value.segments, paneTracks),
+    customTools: parsePlacedCustomTools(value.customTools),
+    calibrationMode: parseCalibrationMode(value.calibrationMode, paneCalibration),
+    lineCalibration: parseLineCalibration(value.lineCalibration),
     deinterlace: value.deinterlace === true,
   };
 }
@@ -340,6 +487,11 @@ export function parseProject(json: string): ProjectFile | null {
     annotations,
     calibration,
     tracks,
+    angles: parseAngles(data.angles, tracks),
+    segments: parseSegments(data.segments, tracks),
+    customTools: parsePlacedCustomTools(data.customTools),
+    calibrationMode: parseCalibrationMode(data.calibrationMode, calibration),
+    lineCalibration: parseLineCalibration(data.lineCalibration),
     compare: parseCompare(data.compare),
     deinterlace: data.deinterlace === true,
     keyframes: boundKeyframes(
@@ -386,6 +538,7 @@ export function annotationsToCsv(
   imageWidth: number,
   imageHeight: number,
   keyframes: Keyframe[] = [],
+  lineMetersPerPixel?: number | null,
 ): string {
   const header = [
     'time_s', 'end_time_s', 'type', 'id', 'label', 'point_index',
@@ -395,7 +548,7 @@ export function annotationsToCsv(
   const lines = [header.join(',')];
   const sorted = [...annotations].sort((a, b) => a.time - b.time);
   for (const annotation of sorted) {
-    const measurement = measureAnnotation(annotation, homography, imageWidth, imageHeight);
+    const measurement = measureAnnotation(annotation, homography, imageWidth, imageHeight, lineMetersPerPixel);
     annotation.points.forEach((point, index) => {
       const plane = homography ? applyHomography(homography, point) : null;
       lines.push(

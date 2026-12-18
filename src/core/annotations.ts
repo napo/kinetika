@@ -333,8 +333,10 @@ export function nearestPointIndex(
 export interface Measurement {
   value: number;
   unit: 'm' | 'px' | 'deg';
-  /** True when the value comes from the calibrated plane. */
+  /** True when the value comes from plane or line calibration. */
   calibrated: boolean;
+  /** Which calibration produced the value (phase 8b). */
+  calibration: 'plane' | 'line' | 'none';
   /**
    * Second dimension for rectangle/ellipse (depth / vertical diameter),
    * same unit as `value`. Absent for single-value measurements.
@@ -345,19 +347,28 @@ export interface Measurement {
 /**
  * Measure an annotation: line/arrow length, freehand/polygon perimeter,
  * angle at the vertex, rectangle width x depth, ellipse diameters.
- * With a homography, points are mapped to plane meters first; without
- * one, normalized points are scaled to image pixels. Markers, crosses,
- * text, stopwatches and counters have no measurement.
+ * With a homography, points are mapped to plane meters first; with a
+ * line-calibration scale (metres per pixel, phase 8b) image pixels
+ * are scaled to metres; otherwise normalized points are scaled to
+ * image pixels. Angles stay image-plane under line calibration (the
+ * scale cancels). Markers, crosses, text, stopwatches and counters
+ * have no measurement.
  */
 export function measureAnnotation(
   annotation: Annotation,
   homography: Homography | null,
   imageWidth: number,
   imageHeight: number,
+  lineMetersPerPixel?: number | null,
 ): Measurement | null {
+  const lineScale =
+    !homography && lineMetersPerPixel && lineMetersPerPixel > 0
+      ? lineMetersPerPixel
+      : null;
   const mapPoint = (p: Point): Point | null => {
     if (homography) return applyHomography(homography, p);
-    return { x: p.x * imageWidth, y: p.y * imageHeight };
+    const factor = lineScale ?? 1;
+    return { x: p.x * imageWidth * factor, y: p.y * imageHeight * factor };
   };
   const pts: Point[] = [];
   for (const p of annotation.points) {
@@ -365,20 +376,21 @@ export function measureAnnotation(
     if (!mapped) return null;
     pts.push(mapped);
   }
-  const unit = homography ? 'm' : 'px';
-  const calibrated = homography !== null;
+  const unit = homography || lineScale ? 'm' : 'px';
+  const calibrated = homography !== null || lineScale !== null;
+  const calibration = homography ? 'plane' : lineScale ? 'line' : 'none';
   switch (annotation.type) {
     case 'line':
     case 'arrow':
       if (pts.length < 2) return null;
-      return { value: distance(pts[0] as Point, pts[1] as Point), unit, calibrated };
+      return { value: distance(pts[0] as Point, pts[1] as Point), unit, calibrated, calibration };
     case 'freehand': {
       if (pts.length < 2) return null;
       let total = 0;
       for (let i = 0; i + 1 < pts.length; i++) {
         total += distance(pts[i] as Point, pts[i + 1] as Point);
       }
-      return { value: total, unit, calibrated };
+      return { value: total, unit, calibrated, calibration };
     }
     case 'polygon': {
       if (pts.length < 3) return null;
@@ -386,7 +398,7 @@ export function measureAnnotation(
       for (let i = 0; i < pts.length; i++) {
         total += distance(pts[i] as Point, pts[(i + 1) % pts.length] as Point);
       }
-      return { value: total, unit, calibrated };
+      return { value: total, unit, calibrated, calibration };
     }
     case 'angle': {
       if (pts.length < 3) return null;
@@ -401,6 +413,7 @@ export function measureAnnotation(
         value: (Math.acos(cos) * 180) / Math.PI,
         unit: 'deg',
         calibrated,
+        calibration,
       };
     }
     case 'rectangle':
@@ -430,6 +443,7 @@ export function measureAnnotation(
         secondaryValue: (distance(tl, bl) + distance(tr, br)) / 2,
         unit,
         calibrated,
+        calibration,
       };
     }
     default:

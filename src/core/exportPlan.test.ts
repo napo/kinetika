@@ -136,9 +136,24 @@ describe('buildSpreadsheetSheets', () => {
       imageHeight: 720,
       fps: 30,
       smoothingWindow: 1,
-      sheetNames: { annotations: 'Annotazioni', keyframes: 'Keyframe', tracks: 'Tracce' },
+      customTools: [{
+        id: 'ct1',
+        definition: {
+          id: 'def1', name: 'Goniometro', color: '#40c4ff', lineWidth: 2.5, opacity: 1,
+          points: [{ id: 'a', name: 'A' }, { id: 'v', name: 'V' }, { id: 'b', name: 'B' }],
+          segments: [{ fromId: 'v', toId: 'a' }],
+          angles: [{ vertexId: 'v', armAId: 'a', armBId: 'b' }],
+        },
+        points: [{ x: 0.5, y: 0.1 }, { x: 0.5, y: 0.5 }, { x: 0.9, y: 0.5 }],
+        time: 1, endTime: null,
+      }],
+      sheetNames: { annotations: 'Annotazioni', keyframes: 'Keyframe', tracks: 'Tracce', angles: 'Angoli', segments: 'Segmenti', customTools: 'Strumenti' },
     });
-    expect(sheets.map((s) => s.name)).toEqual(['Annotazioni', 'Keyframe', 'Tracce']);
+    expect(sheets.map((s) => s.name)).toEqual(['Annotazioni', 'Keyframe', 'Tracce', 'Angoli', 'Segmenti', 'Strumenti']);
+    const custom = sheets[5]?.rows ?? [];
+    expect(custom).toHaveLength(3); // header + segment + angle
+    expect(custom[2]?.[4]).toBe('angle');
+    expect(custom[2]?.[6]).toBe(90);
     const ann = sheets[0]?.rows ?? [];
     expect(ann).toHaveLength(3); // header + 2 points
     expect(ann[1]?.[0]).toBe(1);
