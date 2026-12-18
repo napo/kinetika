@@ -155,13 +155,21 @@ the HTML5 player alone.
   sample is recorded and the video auto-advances (1/2/5 frames). Arrow
   keys nudge the last point (Shift = fine), Backspace deletes it.
   Multiple tracks with name, color, visibility; jump to last sample.
-- **Semi-automatic tracking**: seed from the last manual sample, then
-  frame-by-frame normalized-cross-correlation template matching in pure
-  TypeScript on a downscaled grayscale frame (max 640 px wide, CPU only),
-  searching around a velocity-predicted position. Template size and
-  similarity threshold are configurable; when similarity drops below the
-  threshold the target is flagged lost and tracking stops for manual
-  correction. Cancellable, with progress; frames come from the FFmpeg
+- **Semi-automatic tracking**: seed from a manual sample, then
+  frame-by-frame color normalized-cross-correlation template matching
+  in pure TypeScript on CPU, at native resolution (up to 1280 px wide —
+  downscaling loses a small ball). Behavior informed by studying
+  Kinovea's tracker (GPL-2.0; independent reimplementation, Kinetika is
+  AGPL-3.0-or-later): elliptical mask so background corners do not
+  dominate, template replacement only on "fair" matches (good matches
+  keep the reference, avoiding drift), parabolic subpixel refinement,
+  continuing past a lost frame. Kinetika adds velocity prediction with
+  an optional gravity term for ball flight, multi-scale search,
+  second-peak confidence, widening re-acquisition after occlusion with
+  honestly flagged interpolated gap samples, and backward tracking.
+  Template size, search window and similarity threshold are
+  configurable; low-confidence samples are hollow rings on the
+  trajectory. Cancellable, with progress; frames come from the FFmpeg
   stills on desktop and from the video element on the web.
 - **Trajectories**: polyline with sample dots (past solid, future faint),
   optional trail length, optional speed-colored segments, interpolated

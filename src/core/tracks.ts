@@ -15,7 +15,7 @@ import {
   type Point,
 } from './homography';
 
-export type SampleSource = 'manual' | 'auto';
+export type SampleSource = 'manual' | 'auto' | 'interpolated';
 
 export interface TrackSample {
   /** Time in seconds. */

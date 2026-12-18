@@ -278,7 +278,10 @@ function parseTrackSample(value: unknown): TrackSample | null {
   return {
     time: value.time,
     point,
-    source: value.source === 'auto' ? 'auto' : 'manual',
+    source:
+      value.source === 'auto' || value.source === 'interpolated'
+        ? value.source
+        : 'manual',
     confidence:
       typeof value.confidence === 'number' && Number.isFinite(value.confidence)
         ? Math.min(1, Math.max(0, value.confidence))

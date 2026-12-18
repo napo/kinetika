@@ -541,11 +541,21 @@ export function drawOverlayScene(
     for (const sample of samples) {
       if (trailSeconds > 0 && sample.time < time - trailSeconds) continue;
       const p = px(sample.point);
-      ctx.fillStyle = track.color;
+      // Low-confidence and interpolated samples are hollow rings:
+      // measured points are solid, guesses must look like guesses.
+      const uncertain =
+        sample.source === 'interpolated' || sample.confidence < 0.65;
       ctx.globalAlpha = sample.time > time ? 0.35 : 0.95;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, (sample.source === 'auto' ? 2.4 : 3.2) * scale, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.arc(p.x, p.y, (sample.source === 'manual' ? 3.2 : 2.6) * scale, 0, Math.PI * 2);
+      if (uncertain) {
+        ctx.strokeStyle = track.color;
+        ctx.lineWidth = 1.4 * scale;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = track.color;
+        ctx.fill();
+      }
     }
     ctx.globalAlpha = 1;
     const here = interpolateAt(samples, time);

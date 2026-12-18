@@ -239,7 +239,7 @@ import {
   upsertSample,
   type Track,
 } from './core/tracks';
-import { extractTemplate, matchTemplate } from './core/matcher';
+import { createTracker, interpolateGap, stepTracker } from './core/tracker';
 import {
   DEFAULT_SYNC,
   clampedTimeAForB,
@@ -251,7 +251,7 @@ import {
   type CompareLayout,
   type SyncModel,
 } from './core/sync';
-import { captureFrameGray, captureThumbnail } from './platform/frameCapture';
+import { captureFrameColor, captureThumbnail } from './platform/frameCapture';
 import {
   adjacentKeyframeTime,
   boundKeyframes,
@@ -674,8 +674,10 @@ export default function App() {
   const [smoothingWindow, setSmoothingWindow] = useState(5);
   const [trailSeconds, setTrailSeconds] = useState(0);
   const [speedColor, setSpeedColor] = useState(false);
-  const [templateSize, setTemplateSize] = useState(31);
-  const [matchThreshold, setMatchThreshold] = useState(0.6);
+  const [templateSize, setTemplateSize] = useState(25);
+  const [matchThreshold, setMatchThreshold] = useState(0.5);
+  const [searchRadius, setSearchRadius] = useState(40);
+  const [gravityFlight, setGravityFlight] = useState(false);
   const [autoTracking, setAutoTracking] = useState(false);
   const autoCancelRef = useRef(false);
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
@@ -2609,12 +2611,15 @@ export default function App() {
   );
 
   /**
-   * Semi-automatic tracking: seed template from the last sample, then
-   * frame-by-frame NCC matching around a velocity-predicted position.
-   * Chunked with awaits so the UI stays responsive; cancellable; stops
-   * when similarity drops below the threshold (lost target).
+   * Semi-automatic tracking (Kinovea-grade template matching on CPU):
+   * color NCC with elliptical mask at native resolution, velocity +
+   * optional gravity prediction, multi-scale search, fair-match
+   * template replacement, loss/re-acquisition with widening window
+   * and honest gap interpolation. Direction: forward from the last
+   * sample, backward from the first. Correcting a point manually and
+   * re-running re-seeds from there.
    */
-  const runAutoTrack = useCallback(async () => {
+  const runAutoTrack = useCallback(async (direction: 1 | -1 = 1) => {
     const track = selectedTrack;
     const pane = activePane;
     const paneSource = pane === 'A' ? source : sourceB;
@@ -2622,7 +2627,9 @@ export default function App() {
     const paneVideoRef = pane === 'A' ? videoRef : videoRefB;
     const paneFps = pane === 'A' ? fps : fpsB;
     const paneDuration = pane === 'A' ? duration : durationB;
-    const seed = track.samples[track.samples.length - 1];
+    const seed = direction === 1
+      ? track.samples[track.samples.length - 1]
+      : track.samples[0];
     if (!seed) {
       setNotice(t('tracks.needSeed'));
       return;
@@ -2631,21 +2638,35 @@ export default function App() {
       (pane === 'A' ? proxyPathRef.current : proxyPathBRef.current) ??
       paneSource.path ??
       null;
-    const seedTime = seed.time;
-    const seedGray = await captureFrameGray(
-      paneVideoRef.current, path, seedTime, perfModeRef.current,
+    const seedFrame = await captureFrameColor(
+      paneVideoRef.current, path, seed.time, perfModeRef.current,
     ).catch(() => null);
-    if (!seedGray) {
+    if (!seedFrame) {
       setNotice(t('tracks.captureFailed'));
       return;
     }
-    const template = extractTemplate(
-      seedGray,
-      seed.point.x * seedGray.width,
-      seed.point.y * seedGray.height,
-      Math.round((templateSize / 640) * seedGray.width),
+    // Initial velocity from the neighbouring manual samples, if any.
+    const neighbour = direction === 1
+      ? track.samples[track.samples.length - 2]
+      : track.samples[1];
+    const frameStep = Math.max(1, trackStep);
+    let velocity = { vx: 0, vy: 0 };
+    if (neighbour && Math.abs(seed.time - neighbour.time) > 1e-6) {
+      const dtFrames = Math.abs(seed.time - neighbour.time) * paneFps;
+      velocity = {
+        vx: ((seed.point.x - neighbour.point.x) * seedFrame.width) / dtFrames * frameStep,
+        vy: ((seed.point.y - neighbour.point.y) * seedFrame.height) / dtFrames * frameStep,
+      };
+      if (direction === -1) velocity = { vx: -velocity.vx, vy: -velocity.vy };
+    }
+    let tracker = createTracker(
+      seedFrame,
+      seed.point.x * seedFrame.width,
+      seed.point.y * seedFrame.height,
+      Math.round((templateSize / 854) * seedFrame.width),
+      velocity,
     );
-    if (!template) {
+    if (!tracker) {
       setNotice(t('tracks.flatSeed'));
       return;
     }
@@ -2654,25 +2675,25 @@ export default function App() {
     setAutoTracking(true);
     (pane === 'A' ? playerRef : playerRefB).current?.pause();
     let reason: 'end' | 'lost' | 'cancelled' = 'end';
-    let current = { ...seed.point };
-    let previous: Point | null =
-      track.samples.length >= 2
-        ? (track.samples[track.samples.length - 2]?.point ?? null)
-        : null;
-    let currentTime = seedTime;
-    const frameStep = Math.max(1, trackStep);
+    let currentTime = seed.time;
+    let lastMeasured = { time: seed.time, x: seed.point.x, y: seed.point.y };
+    const lostTimes: number[] = [];
+    // Gravity in px/frame^2, scaled to the capture height; prediction
+    // only, measurements still come from the image.
+    const gravity = gravityFlight
+      ? direction * 0.45 * (seedFrame.height / 480) * frameStep * frameStep
+      : 0;
     try {
       for (;;) {
         if (autoCancelRef.current) {
           reason = 'cancelled';
           break;
         }
-        const nextTime = currentTime + frameStep / paneFps;
-        if (paneDuration > 0 && nextTime > paneDuration) {
+        const nextTime = currentTime + (direction * frameStep) / paneFps;
+        if (nextTime < 0 || (paneDuration > 0 && nextTime > paneDuration)) {
           reason = 'end';
           break;
         }
-        // Web path: seek the element and wait for the frame.
         if (!path || !isTauri()) {
           const video = paneVideoRef.current;
           if (!video) break;
@@ -2683,46 +2704,70 @@ export default function App() {
             window.setTimeout(done, 500);
           });
         }
-        const gray = await captureFrameGray(
+        const frame = await captureFrameColor(
           paneVideoRef.current, path, nextTime, perfModeRef.current,
         ).catch(() => null);
-        if (!gray) {
+        if (!frame) {
           reason = 'lost';
           break;
         }
-        const predicted = previous
-          ? {
-              x: current.x + (current.x - previous.x),
-              y: current.y + (current.y - previous.y),
-            }
-          : current;
-        const radius = Math.max(12, Math.round(gray.width * 0.06));
-        const match = matchTemplate(
-          gray, template, predicted.x * gray.width, predicted.y * gray.height, radius,
-        );
-        if (!match || match.score < matchThreshold) {
-          reason = 'lost';
-          break;
-        }
-        previous = current;
-        current = { x: match.x / gray.width, y: match.y / gray.height };
+        const step = stepTracker(tracker, frame, {
+          searchRadius: Math.round((searchRadius / 854) * frame.width),
+          threshold: matchThreshold,
+          gravity,
+          dt: frameStep,
+        });
+        tracker = step.state;
         currentTime = nextTime;
-        const sample = {
-          time: nextTime,
-          point: current,
-          source: 'auto' as const,
-          confidence: Math.max(0, Math.min(1, match.score)),
-        };
-        updateTrack(track.id, (currentTrack) => upsertSample(currentTrack, sample), pane);
+        if (step.status === 'gave-up') {
+          reason = 'lost';
+          break;
+        }
+        if (step.status === 'lost') {
+          lostTimes.push(nextTime);
+          setNotice(t('tracks.autoSearching', {
+            frame: Math.round(nextTime * paneFps),
+          }));
+        } else if (step.x !== null && step.y !== null) {
+          const point = { x: step.x / frame.width, y: step.y / frame.height };
+          // Fill the occlusion gap honestly: interpolated, low confidence.
+          if (lostTimes.length > 0) {
+            const gap = interpolateGap(
+              lastMeasured,
+              { time: nextTime, x: point.x, y: point.y },
+              lostTimes,
+            );
+            for (const g of gap) {
+              const gapSample = {
+                time: g.time,
+                point: { x: g.x, y: g.y },
+                source: 'interpolated' as const,
+                confidence: 0.3,
+              };
+              updateTrack(track.id, (ct) => upsertSample(ct, gapSample), pane);
+            }
+            lostTimes.length = 0;
+            setNotice(t('tracks.autoReacquired', {
+              frame: Math.round(nextTime * paneFps),
+              confidence: step.confidence.toFixed(2),
+            }));
+          } else {
+            setNotice(t('tracks.autoProgress', {
+              frame: Math.round(nextTime * paneFps),
+              confidence: step.confidence.toFixed(2),
+            }));
+          }
+          const sample = {
+            time: nextTime,
+            point,
+            source: 'auto' as const,
+            confidence: Math.max(0, Math.min(1, step.confidence)),
+          };
+          updateTrack(track.id, (ct) => upsertSample(ct, sample), pane);
+          lastMeasured = { time: nextTime, x: point.x, y: point.y };
+        }
         if (pane === 'A') seekTo(nextTime);
         else seekB(nextTime);
-        setNotice(
-          t('tracks.autoProgress', {
-            frame: Math.round(nextTime * paneFps),
-            confidence: match.score.toFixed(2),
-          }),
-        );
-        // Yield so progress paints and cancel clicks land.
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
     } finally {
@@ -2742,10 +2787,9 @@ export default function App() {
     }
   }, [
     selectedTrack, source, sourceB, autoTracking, templateSize, trackStep, fps,
-    fpsB, duration, durationB, matchThreshold, pushHistory, updateTrack, seekTo,
-    seekB, t, activePane,
+    fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight,
+    pushHistory, updateTrack, seekTo, seekB, t, activePane,
   ]);
-
 
   // --- Phase 9b: style presets, custom tools, KVA import ------------------
 
@@ -6547,7 +6591,7 @@ export default function App() {
                   value={templateSize}
                   onChange={(e) => setTemplateSize(Number(e.target.value))}
                 >
-                  {[21, 31, 41, 61].map((size) => (
+                  {[15, 21, 25, 31, 41].map((size) => (
                     <option key={size} value={size}>
                       {size}px
                     </option>
@@ -6567,16 +6611,44 @@ export default function App() {
                   ))}
                 </select>
               </label>
+              <label className="field">
+                {t('tracks.searchRadius')}
+                <select
+                  value={searchRadius}
+                  onChange={(e) => setSearchRadius(Number(e.target.value))}
+                >
+                  {[25, 40, 60, 90].map((radius) => (
+                    <option key={radius} value={radius}>
+                      {radius}px
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <input
+                  type="checkbox"
+                  checked={gravityFlight}
+                  onChange={(e) => setGravityFlight(e.target.checked)}
+                />
+                {t('tracks.gravityFlight')}
+              </label>
               <button
                 type="button"
                 className={autoTracking ? 'active' : ''}
                 disabled={!activeSource || !selectedTrack}
                 onClick={() => {
                   if (autoTracking) autoCancelRef.current = true;
-                  else void runAutoTrack();
+                  else void runAutoTrack(1);
                 }}
               >
                 {autoTracking ? t('tracks.autoStop') : t('tracks.auto')}
+              </button>
+              <button
+                type="button"
+                disabled={!activeSource || !selectedTrack || autoTracking}
+                onClick={() => void runAutoTrack(-1)}
+              >
+                {t('tracks.autoBackward')}
               </button>
               <p className="hint-text">{t('tracks.keysHint')}</p>
             </div>
