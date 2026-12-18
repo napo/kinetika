@@ -189,7 +189,7 @@ function parsePoint(value: unknown): Point | null {
 
 const ANNOTATION_TYPES: readonly AnnotationType[] = [
   'marker', 'line', 'arrow', 'cross', 'angle', 'ellipse', 'rectangle',
-  'polygon', 'freehand', 'text', 'stopwatch', 'counter',
+  'polygon', 'freehand', 'text', 'stopwatch', 'counter', 'spotlight', 'grid',
 ];
 
 function optionalNumber(value: unknown): number | undefined {

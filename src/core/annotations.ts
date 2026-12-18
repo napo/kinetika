@@ -34,7 +34,9 @@ export type AnnotationType =
   | 'freehand'
   | 'text'
   | 'stopwatch'
-  | 'counter';
+  | 'counter'
+  | 'spotlight'
+  | 'grid';
 
 export interface Annotation {
   id: string;
@@ -58,6 +60,15 @@ export interface Annotation {
   stopwatchEnd?: number | null;
   /** Counter: current value (defaults to 0). */
   counterValue?: number;
+  /** Fade-in duration in seconds from `time` (drawing fade). */
+  fadeInSec?: number;
+  /** Fade-out duration in seconds before `endTime`. */
+  fadeOutSec?: number;
+  /** Stopwatch calibration: displayed seconds per video second. */
+  stopwatchFactor?: number;
+  /** Grid: number of columns/rows inside the rectangle. */
+  gridCols?: number;
+  gridRows?: number;
 }
 
 /** Points needed to complete each tool. Freehand/polygon are open-ended. */
@@ -74,6 +85,8 @@ export const TOOL_POINT_COUNT: Record<AnnotationType, number> = {
   text: 1,
   stopwatch: 1,
   counter: 1,
+  spotlight: 2,
+  grid: 2,
 };
 
 export const ANNOTATION_COLORS = [
@@ -118,7 +131,13 @@ export function stopwatchElapsed(annotation: Annotation, time: number): number {
   const start = annotation.stopwatchStart ?? annotation.time;
   const end = annotation.stopwatchEnd ?? null;
   const effective = end === null ? time : Math.min(time, end);
-  return Math.max(0, effective - start);
+  const factor =
+    typeof annotation.stopwatchFactor === 'number' &&
+    Number.isFinite(annotation.stopwatchFactor) &&
+    annotation.stopwatchFactor > 0
+      ? annotation.stopwatchFactor
+      : 1;
+  return Math.max(0, effective - start) * factor;
 }
 
 /** `MM:SS.mmm` display for the stopwatch tool. */
@@ -150,6 +169,38 @@ export function visibleAnnotations(
   time: number,
 ): Annotation[] {
   return annotations.filter((a) => isVisibleAt(a, time));
+}
+
+
+/**
+ * Effective opacity at `time`, applying drawing fade in/out on top
+ * of the style opacity. Zero outside the visible window.
+ */
+export function annotationOpacityAt(annotation: Annotation, time: number): number {
+  if (!isVisibleAt(annotation, time)) return 0;
+  let factor = 1;
+  const fadeIn = annotation.fadeInSec ?? 0;
+  if (fadeIn > 0) factor = Math.min(factor, (time - annotation.time) / fadeIn);
+  const fadeOut = annotation.fadeOutSec ?? 0;
+  if (fadeOut > 0 && annotation.endTime !== null) {
+    factor = Math.min(factor, (annotation.endTime - time) / fadeOut);
+  }
+  return annotationStyle(annotation).opacity * Math.min(1, Math.max(0, factor));
+}
+
+/**
+ * Angle of a segment against horizontal and vertical, degrees in
+ * [0, 90], aspect-corrected (goniometer reference readout).
+ */
+export function segmentReferenceAngles(
+  a: Point,
+  b: Point,
+  aspect: number,
+): { toHorizontal: number; toVertical: number } {
+  const dx = Math.abs(b.x - a.x) * (aspect > 0 ? aspect : 1);
+  const dy = Math.abs(b.y - a.y);
+  const toHorizontal = (Math.atan2(dy, dx) * 180) / Math.PI;
+  return { toHorizontal, toVertical: 90 - toHorizontal };
 }
 
 /** Translate every point by a normalized delta (select/move tool). */
@@ -224,6 +275,7 @@ function annotationDistance(
       if (pts[2]) dist = Math.min(dist, pointSegmentDistance(target, vertex, pts[2]));
       return Math.min(dist, distance(target, vertex));
     }
+    case 'grid':
     case 'rectangle': {
       if (pts.length < 2) return distance(target, first);
       const { min, max } = boundingBox(first, pts[1] as Point);
@@ -243,6 +295,7 @@ function annotationDistance(
         ),
       );
     }
+    case 'spotlight':
     case 'ellipse': {
       if (pts.length < 2) return distance(target, first);
       const { min, max } = boundingBox(first, pts[1] as Point);
@@ -417,6 +470,7 @@ export function measureAnnotation(
       };
     }
     case 'rectangle':
+    case 'spotlight':
     case 'ellipse': {
       if (annotation.points.length < 2) return null;
       // Map all four bounding-box corners so perspective is honored:

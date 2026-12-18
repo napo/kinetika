@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TranslationKey } from '../i18n';
 import { isDefaultView, type ViewState } from '../core/viewTransform';
 
-export type Mode = 'observe' | 'annotate' | 'measure' | 'compare' | 'export';
+export type Mode = 'observe' | 'annotate' | 'measure' | 'compare' | 'export' | 'capture';
 
 export type Translate = (
   key: TranslationKey,
@@ -30,6 +30,7 @@ export const MODES: readonly {
   { id: 'measure', labelKey: 'modes.measure', hintKey: 'modes.measureHint' },
   { id: 'compare', labelKey: 'modes.compare', hintKey: 'modes.compareHint' },
   { id: 'export', labelKey: 'modes.export', hintKey: 'modes.exportHint' },
+  { id: 'capture', labelKey: 'modes.capture', hintKey: 'modes.captureHint' },
 ];
 
 function ModeIcon({ mode }: { mode: Mode }) {
@@ -79,6 +80,14 @@ function ModeIcon({ mode }: { mode: Mode }) {
           <path d="M12 3v12" />
           <path d="m7 10 5 5 5-5" />
           <path d="M4 21h16" />
+        </svg>
+      );
+    case 'capture':
+      return (
+        <svg {...common}>
+          <rect x="3" y="7" width="13" height="11" rx="2" />
+          <path d="m16 11 5-3v9l-5-3" />
+          <circle cx="9.5" cy="12.5" r="2.5" />
         </svg>
       );
   }

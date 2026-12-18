@@ -18,7 +18,7 @@ import { storageGet, storageSet } from '../platform/storage';
 export type ToolId =
   | 'select' | 'pan' | 'marker' | 'line' | 'arrow' | 'cross' | 'angle'
   | 'ellipse' | 'rectangle' | 'polygon' | 'freehand' | 'text'
-  | 'stopwatch' | 'counter' | 'custom' | 'eraser' | 'calibrate' | 'track';
+  | 'stopwatch' | 'counter' | 'spotlight' | 'grid' | 'custom' | 'eraser' | 'calibrate' | 'track';
 
 export interface ToolDef {
   id: ToolId;
@@ -45,6 +45,8 @@ export const TOOL_DEFS: readonly ToolDef[] = [
   { id: 'custom', labelKey: 'tools.custom', hintKey: 'tools.hintCustomNone', shortcut: 'U' },
   { id: 'stopwatch', labelKey: 'tools.stopwatch', hintKey: 'tools.hintStopwatch', shortcut: 'S' },
   { id: 'counter', labelKey: 'tools.counter', hintKey: 'tools.hintCounter', shortcut: 'N' },
+  { id: 'spotlight', labelKey: 'tools.spotlight', hintKey: 'tools.hintSpotlight', shortcut: 'Q' },
+  { id: 'grid', labelKey: 'tools.grid', hintKey: 'tools.hintGrid', shortcut: 'W' },
   { id: 'calibrate', labelKey: 'tools.calibrate', hintKey: 'calibration.dragHint', shortcut: 'Y' },
   { id: 'track', labelKey: 'tools.track', hintKey: 'tools.hintTrack', shortcut: 'J' },
 ];
@@ -64,7 +66,7 @@ export interface ToolGroup {
 export const TOOL_GROUPS: readonly ToolGroup[] = [
   { id: 'select', labelKey: 'tools.groupSelect', tools: ['select', 'pan', 'eraser'] },
   { id: 'draw', labelKey: 'tools.groupDraw', tools: ['marker', 'line', 'arrow', 'cross', 'freehand', 'text'] },
-  { id: 'shapes', labelKey: 'tools.groupShapes', tools: ['ellipse', 'rectangle', 'polygon'], secondary: true },
+  { id: 'shapes', labelKey: 'tools.groupShapes', tools: ['ellipse', 'rectangle', 'polygon', 'spotlight', 'grid'], secondary: true },
   { id: 'measure', labelKey: 'tools.groupMeasure', tools: ['angle', 'custom'] },
   { id: 'time', labelKey: 'tools.groupTime', tools: ['stopwatch', 'counter'], secondary: true },
   { id: 'track', labelKey: 'tools.groupTrack', tools: ['calibrate', 'track'] },
@@ -77,6 +79,7 @@ const MODE_GROUP_ORDER: Record<string, readonly string[]> = {
   measure: ['track', 'select', 'measure', 'draw', 'shapes', 'time'],
   compare: ['select', 'draw', 'shapes', 'measure', 'time', 'track'],
   export: ['select', 'draw', 'shapes', 'measure', 'time', 'track'],
+  capture: ['select', 'draw', 'shapes', 'measure', 'time', 'track'],
 };
 
 const OPEN_STATE_KEY = 'kinetika-tool-groups-open';
@@ -109,6 +112,8 @@ const ICON_PATHS: Record<ToolId, string> = {
   custom: 'M5 5h6v6H5zM13 13h6v6h-6zM11 8h6M16 11v2',
   stopwatch: 'M12 8a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM12 12v4l3 2M9 3h6M12 3v5',
   counter: 'M5 5h14v14H5zM9 15V9l-2 2',
+  spotlight: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  grid: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
   calibrate: 'M4 20L8 6h8l4 14M6.5 13h11M12 6v14',
   track: 'M4 18c5-8 9-9 16-12M4 18h.01M9 13.5h.01M14 10h.01M20 6h.01',
 };

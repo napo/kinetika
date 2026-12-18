@@ -38,7 +38,7 @@ export const MAX_LABEL_PATTERN_CHARS = 80;
 
 const ANNOTATION_TYPES: readonly AnnotationType[] = [
   'marker', 'line', 'arrow', 'cross', 'angle', 'ellipse', 'rectangle',
-  'polygon', 'freehand', 'text', 'stopwatch', 'counter',
+  'polygon', 'freehand', 'text', 'stopwatch', 'counter', 'spotlight', 'grid',
 ];
 
 const DURATION_OPTIONS = ['1', '3', '5', '10', 'always'];

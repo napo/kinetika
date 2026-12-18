@@ -12,6 +12,7 @@
  */
 
 import {
+  annotationOpacityAt,
   annotationStyle,
   boundingBox,
   formatStopwatch,
@@ -312,7 +313,7 @@ export function drawOverlayScene(
     const pts = points.map(px);
     const first = pts[0] as Point;
     ctx.save();
-    ctx.globalAlpha = style.opacity;
+    ctx.globalAlpha = annotationOpacityAt(annotation, time);
     ctx.strokeStyle = style.color;
     ctx.fillStyle = style.color;
     ctx.lineWidth = (style.lineWidth + (selected ? 1 : 0)) * scale;
@@ -368,6 +369,49 @@ export function drawOverlayScene(
     if (type === 'counter') {
       drawChip(first, String(annotation.counterValue ?? 0), style.color, 18);
       labelAt(annotation.text, { x: first.x + 26 * scale, y: first.y - 14 * scale });
+      ctx.restore();
+      return;
+    }
+
+    if (type === 'spotlight' || type === 'grid') {
+      const second = pts[1] ?? (cursor ? px(cursor) : undefined);
+      if (second) {
+        const { min, max } = boundingBox(first, second);
+        const w = max.x - min.x;
+        const h = max.y - min.y;
+        if (type === 'spotlight') {
+          // Dim everything outside the ellipse (Kinovea spotlight).
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, w, h);
+          ctx.ellipse(min.x + w / 2, min.y + h / 2,
+            Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2, true);
+          ctx.fillStyle = '#000000';
+          ctx.globalAlpha = 0.55 * annotationOpacityAt(annotation, time);
+          ctx.fill('evenodd');
+          ctx.restore();
+          ctx.beginPath();
+          ctx.ellipse(min.x + w / 2, min.y + h / 2,
+            Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          const cols = Math.min(20, Math.max(1, annotation.gridCols ?? 4));
+          const rows = Math.min(20, Math.max(1, annotation.gridRows ?? 4));
+          ctx.beginPath();
+          for (let i = 0; i <= cols; i += 1) {
+            const x = min.x + (w * i) / cols;
+            ctx.moveTo(x, min.y); ctx.lineTo(x, max.y);
+          }
+          for (let i = 0; i <= rows; i += 1) {
+            const y = min.y + (h * i) / rows;
+            ctx.moveTo(min.x, y); ctx.lineTo(max.x, y);
+          }
+          ctx.stroke();
+        }
+        labelAt(annotation.displayLabel ?? annotation.text,
+          { x: min.x, y: min.y - 8 * scale });
+      }
+      drawHandles();
       ctx.restore();
       return;
     }

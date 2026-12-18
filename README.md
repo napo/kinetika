@@ -586,7 +586,11 @@ Phase 9 and court markings are complete; version 0.9.0. Packaging and
 releases are in place (installers in GitHub Releases, tag aligned with
 the version, signed auto-update, web build on GitHub Pages as an
 installable PWA); the first packaged release follows the maintainer
-steps in [docs/builds.md](docs/builds.md). Next: phase 10 capture.
+steps in [docs/builds.md](docs/builds.md). Phase 10 capture is done:
+webcam/USB camera preview, recording and 0-30 s delayed replay via
+standard getUserMedia (driver-based machine-vision cameras are out
+of scope). The honest feature-by-feature Kinovea parity matrix is
+in [docs/PARITY.md](docs/PARITY.md).
 
 ## FFmpeg requirement (desktop)
 
@@ -694,15 +698,15 @@ from `assets/logo.png`); if they are missing in a fresh clone,
 10. **Packaging (next)**: installers in GitHub Releases (Windows,
     macOS, Linux deb/rpm/AppImage), git tag aligned with the
     software version, signed auto-update.
-11. **Phase 10**: camera capture and delayed replay.
+11. **Phase 10 (done)**: webcam/USB capture, recording, delayed replay.
 12. **After parity**: ONNX detection on CPU (players + ball, small
     model, stride) feeding the same track model, sport-specific event
     tagging (e.g. ball touches for volleyball, towards
     OpenVolleyScout), packaging polish (signed installers, bundled
     FFmpeg, auto-update).
 
-Full rationale, parity matrix and interface direction:
-[docs/ROADMAP.md](docs/ROADMAP.md).
+Full rationale and interface direction: [docs/ROADMAP.md](docs/ROADMAP.md);
+feature-by-feature parity matrix: [docs/PARITY.md](docs/PARITY.md).
 
 ## License
 

@@ -58,6 +58,9 @@ import {
   type PlacedCustomTool,
 } from './core/customTools';
 import { parseKva, type KvaImport } from './core/kva';
+import { parseCsvTrack, parseSrt } from './core/importers';
+import { dominantFrequency } from './core/signal';
+import { CaptureView } from './ui/capture';
 import {
   DEFAULT_LINE_WIDTH,
   DEFAULT_OPACITY,
@@ -347,11 +350,12 @@ const MODE_TOOLS: Record<Mode, readonly Tool[]> = {
   annotate: [
     'select', 'marker', 'line', 'arrow', 'cross', 'angle', 'ellipse',
     'rectangle', 'polygon', 'freehand', 'text', 'stopwatch', 'counter',
-    'custom', 'eraser',
+    'spotlight', 'grid', 'custom', 'eraser',
   ],
   measure: ['select', 'calibrate', 'track'],
   compare: ['select', 'pan'],
   export: ['select'],
+  capture: ['select'],
 };
 
 /** Home mode of a tool, used when a tool is picked from the palette. */
@@ -369,6 +373,8 @@ const TOOL_MODE: Partial<Record<Tool, Mode>> = {
   text: 'annotate',
   stopwatch: 'annotate',
   counter: 'annotate',
+  spotlight: 'annotate',
+  grid: 'annotate',
   custom: 'annotate',
   eraser: 'annotate',
   calibrate: 'measure',
@@ -846,7 +852,7 @@ export default function App() {
     | { kind: 'calibration'; index: number; pane: PaneId }
     | { kind: 'lineCalibration'; endpoint: 'a' | 'b'; pane: PaneId }
     | { kind: 'freehand'; pane: PaneId }
-    | { kind: 'shape'; tool: 'ellipse' | 'rectangle'; start: Point; pane: PaneId }
+    | { kind: 'shape'; tool: 'ellipse' | 'rectangle' | 'spotlight' | 'grid'; start: Point; pane: PaneId }
     | { kind: 'customTool'; id: string; last: Point; pane: PaneId }
     | { kind: 'customPoint'; id: string; index: number; pane: PaneId }
     | null
@@ -3205,6 +3211,72 @@ export default function App() {
     [activePane, fps, fpsB, t],
   );
 
+  const csvInputRef = useRef<HTMLInputElement>(null);
+  const srtInputRef = useRef<HTMLInputElement>(null);
+
+  const importCsvTrack = useCallback(
+    async (file: File) => {
+      const metaForPane = activePane === 'A' ? meta : metaB;
+      const result = parseCsvTrack(
+        await file.text(),
+        metaForPane
+          ? { width: metaForPane.width, height: metaForPane.height }
+          : undefined,
+      );
+      if (result.samples.length === 0) {
+        setNotice(t('import.csvFailed'));
+        return;
+      }
+      pushHistory(activePane);
+      const count = activeBundle.tracks.length;
+      const track = {
+        ...emptyTrack(
+          file.name.replace(/\.csv$/i, ''),
+          activePalette[count % activePalette.length] as string,
+        ),
+        samples: result.samples,
+      };
+      updateBundle(activePane, (bundle) => ({
+        ...bundle,
+        tracks: [...bundle.tracks, track],
+        selectedTrackId: track.id,
+      }));
+      setNotice(
+        t('import.csvDone', {
+          count: result.samples.length,
+          note: result.normalizedFromPixels ? t('import.csvPixels') : '',
+        }),
+      );
+    },
+    [activePane, meta, metaB, pushHistory, activeBundle.tracks.length, activePalette, updateBundle, t],
+  );
+
+  const importSrt = useCallback(
+    async (file: File) => {
+      const cues = parseSrt(await file.text());
+      if (cues.length === 0) {
+        setNotice(t('import.srtFailed'));
+        return;
+      }
+      pushHistory('A');
+      setKeyframes((prev) =>
+        boundKeyframes(
+          cues.reduce(
+            (acc, cue) =>
+              upsertKeyframe(acc, {
+                id: newKeyframeId(),
+                time: cue.time,
+                comment: cue.text,
+              }),
+            prev,
+          ),
+        ),
+      );
+      setNotice(t('import.srtDone', { count: cues.length }));
+    },
+    [pushHistory, t],
+  );
+
   const applyKva = useCallback(
     (replace: boolean) => {
       if (!kvaReport) return;
@@ -3495,7 +3567,7 @@ export default function App() {
         setDraftPoints([point]);
         return;
       }
-      if (tool === 'ellipse' || tool === 'rectangle') {
+      if (tool === 'ellipse' || tool === 'rectangle' || tool === 'spotlight' || tool === 'grid') {
         dragRef.current = { kind: 'shape', tool, start: point, pane };
         setDraftPoints([point]);
         return;
@@ -5417,6 +5489,23 @@ export default function App() {
       run: () => kvaInputRef.current?.click(),
     },
     {
+      id: 'capture',
+      label: t('command.capture'),
+      run: () => switchMode('capture'),
+    },
+    {
+      id: 'import-csv-track',
+      label: t('command.importCsvTrack'),
+      disabled: !activeSource,
+      run: () => csvInputRef.current?.click(),
+    },
+    {
+      id: 'import-srt',
+      label: t('command.importSrt'),
+      disabled: !activeSource,
+      run: () => srtInputRef.current?.click(),
+    },
+    {
       id: 'export-presets',
       label: t('command.exportPresets'),
       disabled: presets.length === 0,
@@ -5656,8 +5745,17 @@ export default function App() {
               </div>
             </div>
           )}
+          {mode === 'capture' && !libraryOpen && (
+            <CaptureView
+              t={t}
+              onOpenRecording={(file) => {
+                loadSource(sourceFromFile(file));
+                switchMode('observe');
+              }}
+            />
+          )}
           <div
-            className={`panes layout-${sourceB ? layout : 'single'}${libraryOpen ? ' panes-hidden' : ''}`}
+            className={`panes layout-${sourceB ? layout : 'single'}${libraryOpen || mode === 'capture' ? ' panes-hidden' : ''}`}
           >
             {(['A', 'B'] as PaneId[]).map((pane) => {
                 const bundle = pane === 'A' ? bundleA : paneB;
@@ -5879,7 +5977,7 @@ export default function App() {
           {dragging && <div className="drop-overlay">{t('drop.release')}</div>}
         </main>
 
-        {!focusMode && !libraryOpen && (
+        {!focusMode && !libraryOpen && mode !== 'capture' && (
         <aside className="sidepanel">
           {mode === 'observe' && (
             <>
@@ -6497,6 +6595,33 @@ export default function App() {
                 {t('tools.redo')}
               </button>
             </span>
+          </section>
+
+          <section className="group-box" aria-label={t('measure.importTitle')}>
+            <h3>{t('measure.importTitle')}</h3>
+            <p className="hint-text">{t('measure.importHint')}</p>
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => csvInputRef.current?.click()}>
+                CSV
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => srtInputRef.current?.click()}>
+                SRT
+              </button>
+            </span>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (() => {
+              const freq = dominantFrequency(
+                selectedTrack.samples.map((sample) => sample.time),
+                selectedTrack.samples.map((sample) => sample.point.y),
+              );
+              return freq ? (
+                <p className="hint-text">
+                  {t('measure.dominantFrequency', {
+                    hz: freq.hz.toFixed(2),
+                    period: freq.periodSec.toFixed(2),
+                  })}
+                </p>
+              ) : null;
+            })()}
           </section>
 
           <MeasureSection
@@ -8245,7 +8370,9 @@ export default function App() {
       )}
       {(() => {
         const guidance =
-          mode === 'measure' && activeBundle.tracks.length === 0 && source
+          mode === 'capture'
+            ? { id: 'capture', text: t('guidance.capture') }
+            : mode === 'measure' && activeBundle.tracks.length === 0 && source
             ? { id: 'measure-track', text: t('guidance.measureTrack') }
             : mode === 'annotate' && activeBundle.annotations.length === 0 && source
               ? { id: 'annotate', text: t('guidance.annotate') }
@@ -8628,6 +8755,28 @@ export default function App() {
           t={t}
         />
       )}
+      <input
+        ref={csvInputRef}
+        type="file"
+        accept=".csv,text/csv"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importCsvTrack(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={srtInputRef}
+        type="file"
+        accept=".srt"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importSrt(file);
+          e.target.value = '';
+        }}
+      />
       <input
         ref={kvaInputRef}
         type="file"

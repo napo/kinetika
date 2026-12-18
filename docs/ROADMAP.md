@@ -41,7 +41,7 @@ Kinovea is functional inspiration only; no Kinovea code is copied
 | Comparison | dual screen, synchronization, overlay | two videos, anchor sync, rate ratio, overlay/difference layouts |
 | Export | annotated video, images, image sequences, spreadsheets, project file | frame/keyframe/sequence images, contact sheet, PDF report, XLSX, project JSON, CSV (7a); annotated MP4/WebM with baked speed and keyframe pauses (7b); compare composite deferred |
 | Library | file explorer, recent files, workspaces | library home with recents + thumbnails, favorite folders, workspace restore (9a); style presets, custom tools, KVA import (9b) |
-| Capture | camera capture, delayed replay | missing |
+| Capture | camera capture, delayed replay | webcam/USB capture, recording, 0-30 s delayed replay (phase 10); driver-based cameras out of scope |
 
 ## Interface direction
 
@@ -217,13 +217,18 @@ screenshots, CI on the three platforms), like phases 1-5.
   binaries, add the updater signing secrets, tag v0.9.0
   (docs/builds.md).
 
-### Phase 10 — capture
+### Phase 10 — capture (done)
 
-- Webcam/USB camera capture with preview, recording to file,
-  delayed replay (configurable delay) for training feedback.
-- Two-camera synchronized capture where the hardware allows;
-  network/IP cameras only if they fit the CPU-first budget.
-- Honest hardware matrix: what is tested, what is best-effort.
+- Webcam/USB camera capture via standard getUserMedia (web and
+  desktop webview): device/resolution choice, live preview,
+  MediaRecorder recording with negotiated mime, open the clip
+  straight in analysis for frame stepping.
+- Delayed replay 0-30 s from a bounded ring buffer for training
+  feedback.
+- Maintainer decision (2026-12-18): no camera drivers or
+  machine-vision SDKs (Basler, IDS, GenICam, IP cameras out of
+  scope this pass); dual capture and capture triggers remain
+  missing. Full honest matrix: docs/PARITY.md.
 
 ### After parity — automatic detection
 
