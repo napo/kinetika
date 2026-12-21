@@ -27,6 +27,8 @@ export interface TrackSample {
   source: SampleSource;
   /** Matcher similarity 0..1 for auto samples; 1 for manual clicks. */
   confidence: number;
+  /** Detection box (normalized center + size), when known. */
+  box?: { x: number; y: number; width: number; height: number };
 }
 
 export type TrackKind = 'ball' | 'person' | 'generic';

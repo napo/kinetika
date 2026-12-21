@@ -783,6 +783,17 @@ export default function App() {
   const [smoothingWindow, setSmoothingWindow] = useState(5);
   const [trailSeconds, setTrailSeconds] = useState(0);
   const [speedColor, setSpeedColor] = useState(false);
+  // Live data overlay toggles, persisted across relaunches.
+  const [dataOverlay, setDataOverlay] = useState<{ arrows: boolean; labels: boolean; boxes: boolean; hud: boolean }>(() => {
+    try {
+      const raw = localStorage.getItem('kinetika-data-overlay-v1');
+      if (raw) return { arrows: true, labels: true, boxes: true, hud: true, ...JSON.parse(raw) };
+    } catch { /* defaults */ }
+    return { arrows: true, labels: true, boxes: true, hud: true };
+  });
+  useEffect(() => {
+    try { localStorage.setItem('kinetika-data-overlay-v1', JSON.stringify(dataOverlay)); } catch { /* best effort */ }
+  }, [dataOverlay]);
   const [templateSize, setTemplateSize] = useState(DEFAULT_TEMPLATE_SIZE);
   const [matchThreshold, setMatchThreshold] = useState(0.5);
   const [searchRadius, setSearchRadius] = useState(DEFAULT_SEARCH_RADIUS);
@@ -806,6 +817,7 @@ export default function App() {
   // Automatic detection (YOLO/ONNX): model session is lazy; the model
   // is downloaded only on explicit click and cached locally.
   const [detectModelName, setDetectModelName] = useState<string | null>(null);
+  const [detectModelChecking, setDetectModelChecking] = useState(true);
   const [detectProvider, setDetectProvider] = useState<string | null>(null);
   const [detectBusy, setDetectBusy] = useState(false);
   const [detectDownloadPct, setDetectDownloadPct] = useState<number | null>(null);
@@ -847,9 +859,13 @@ export default function App() {
   const detectCancelRef = useRef(false);
   const detectModelInputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
-    void loadCachedModel().then((cached) => {
-      if (cached) setDetectModelName(cached.name);
-    });
+    // Startup model status: a cached model must be visible without
+    // any download/reload at every relaunch.
+    void loadCachedModel()
+      .then((cached) => {
+        if (cached) setDetectModelName(cached.name);
+      })
+      .finally(() => setDetectModelChecking(false));
   }, []);
   const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
   const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
@@ -3469,7 +3485,8 @@ export default function App() {
         (fraction) => setDetectDownloadPct(fraction === null ? null : Math.round(fraction * 100)),
         model.sha256,
       );
-      await cacheModel(model.name, bytes);
+      const cachedOk = await cacheModel(model.name, bytes);
+      if (!cachedOk) setNotice(t('detect.cacheFailed'));
       await detectSessionRef.current?.dispose().catch(() => undefined);
       detectSessionRef.current = null;
       const session = await createDetectionSession(
@@ -3503,7 +3520,8 @@ export default function App() {
     setDetectBusy(true);
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      await cacheModel(file.name, bytes);
+      const cachedOk = await cacheModel(file.name, bytes);
+      if (!cachedOk) setNotice(t('detect.cacheFailed'));
       await detectSessionRef.current?.dispose().catch(() => undefined);
       detectSessionRef.current = null;
       const session = await createDetectionSession(
@@ -4775,10 +4793,20 @@ export default function App() {
         speedColor,
         smoothingWindow,
         homography: paneHomography,
+        dataOverlay: {
+          ...dataOverlay,
+          hudText: t('overlay.hudText', {
+            tracks: bundle.tracks.filter((track) => track.visible).length,
+            samples: bundle.tracks.reduce((n, track) => n + track.samples.length, 0),
+            ball: bundle.tracks.filter((track) => track.kind === 'ball').length,
+          }),
+          planeSpeedUnit: 'm/s',
+          imageSpeedUnit: t('overlay.imageSpeedUnit'),
+        },
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [bundleOf, meta, metaB, homographyA, homographyB, lineScaleA, lineScaleB, showGrid, showMarkings, markingOpacity, trailSeconds, speedColor, smoothingWindow, overlayAnglesFor, overlaySegmentsFor, overlayComFor, overlayCustomToolsFor, motionOffsetFor, resolvedOverlaysFor, metronomeScene],
+    [bundleOf, meta, metaB, homographyA, homographyB, lineScaleA, lineScaleB, showGrid, showMarkings, markingOpacity, trailSeconds, speedColor, smoothingWindow, dataOverlay, t, overlayAnglesFor, overlaySegmentsFor, overlayComFor, overlayCustomToolsFor, motionOffsetFor, resolvedOverlaysFor, metronomeScene],
   );
 
   /**
@@ -7295,6 +7323,16 @@ export default function App() {
                         speedColor={speedColor}
                         smoothingWindow={smoothingWindow}
                         homography={paneHomography}
+                        dataOverlay={{
+                          ...dataOverlay,
+                          hudText: t('overlay.hudText', {
+                            tracks: bundle.tracks.filter((track) => track.visible).length,
+                            samples: bundle.tracks.reduce((n, track) => n + track.samples.length, 0),
+                            ball: bundle.tracks.filter((track) => track.kind === 'ball').length,
+                          }),
+                          planeSpeedUnit: 'm/s',
+                          imageSpeedUnit: t('overlay.imageSpeedUnit'),
+                        }}
                         imageOverlays={resolvedOverlaysFor(bundle, paneTime, (pane === 'A' ? meta : metaB).width || 1280)}
                         metronome={metronomeScene(paneTime)}
                         lensGrid={bundle.lens?.enabled ? { k1: bundle.lens.k1, k2: bundle.lens.k2 } : null}
@@ -8709,6 +8747,16 @@ export default function App() {
                 />
                 {t('tracks.speedColor')}
               </label>
+              {(['arrows', 'labels', 'boxes', 'hud'] as const).map((key) => (
+                <label className="field" key={key}>
+                  <input
+                    type="checkbox"
+                    checked={dataOverlay[key]}
+                    onChange={(e) => setDataOverlay((prev) => ({ ...prev, [key]: e.target.checked }))}
+                  />
+                  {t(`overlay.${key}` as TranslationKey)}
+                </label>
+              ))}
               <label className="field">
                 {t('tracks.templateSize')}
                 <select
@@ -9092,7 +9140,9 @@ export default function App() {
                 )}
                 </PanelSubsection>
                 <PanelSubsection title={t('detect.groupParams')} open={detectGroups.params} onToggle={() => toggleDetectGroup('params')}>
-                {detectModelName ? (
+                {detectModelChecking ? (
+                  <p className="hint-text" role="status">{t('detect.modelChecking')}</p>
+                ) : detectModelName ? (
                   <p className="hint-text" role="status">
                     {detectProvider
                       ? t('detect.modelReady', {
@@ -9105,6 +9155,7 @@ export default function App() {
                 ) : (
                   <>
                     <p className="hint-text">{t('detect.modelNone')}</p>
+                    <p className="hint-text">{t('detect.cacheOriginNote', { origin: window.location.origin })}</p>
                     <p className="hint-text">
                       {t('detect.license', {
                         name: CURATED_MODELS[0]?.name ?? '',

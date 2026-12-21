@@ -380,6 +380,7 @@ export function associateDetections(
         point: { x: detection.x, y: detection.y },
         source: 'auto',
         confidence: detection.confidence,
+        box: { x: detection.x, y: detection.y, width: detection.width, height: detection.height },
       });
       track.boxes.push(detection);
       track.lastDetection = detection;
@@ -395,6 +396,7 @@ export function associateDetections(
           point: { x: detection.x, y: detection.y },
           source: 'auto',
           confidence: detection.confidence,
+          box: { x: detection.x, y: detection.y, width: detection.width, height: detection.height },
         }],
         boxes: [detection],
         lastDetection: detection,

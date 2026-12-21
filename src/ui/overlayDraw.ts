@@ -160,6 +160,24 @@ export interface OverlayScene {
   metronome?: { bpm: number; phase: number; label: string } | null;
   /** Lens-distortion preview grid (radial k1/k2), drawn distorted. */
   lensGrid?: { k1: number; k2: number } | null;
+  /**
+   * Live data overlay over the image (maintainer, 2026-12-21):
+   * collected tracking data drawn on the stage — direction arrows,
+   * current-point labels (name, confidence, speed), detection
+   * boxes, ball segment markers, HUD summary. Same rendering in
+   * exports, so exported frames match the stage.
+   */
+  dataOverlay?: {
+    arrows: boolean;
+    labels: boolean;
+    boxes: boolean;
+    hud: boolean;
+    /** Pre-localized HUD line, e.g. counts summary. */
+    hudText?: string;
+    /** Unit suffixes pre-localized by the caller. */
+    planeSpeedUnit?: string;
+    imageSpeedUnit?: string;
+  } | null;
 }
 
 /**
@@ -640,7 +658,7 @@ export function drawOverlayScene(
     if (!track.visible || track.samples.length === 0) continue;
     const selected = track.id === selectedTrackId;
     const samples = smoothSamples(track.samples, smoothingWindow);
-    const kinematics = speedColor
+    const kinematics = (speedColor || scene.dataOverlay?.labels)
       ? trackKinematics(track, homography, {
           smoothingWindow,
           planeSize: plane,
@@ -699,6 +717,32 @@ export function drawOverlayScene(
       ctx.lineTo(pb.x, pb.y);
       ctx.stroke();
       ctx.setLineDash([]);
+      // Direction arrowheads along the trajectory (time order).
+      if (scene.dataOverlay?.arrows && !future && i % 6 === 3) {
+        const angle = Math.atan2(pb.y - pa.y, pb.x - pa.x);
+        const head = 9 * scale;
+        ctx.fillStyle = track.color;
+        ctx.beginPath();
+        ctx.moveTo(pb.x, pb.y);
+        ctx.lineTo(pb.x - head * Math.cos(angle - Math.PI / 7), pb.y - head * Math.sin(angle - Math.PI / 7));
+        ctx.lineTo(pb.x - head * Math.cos(angle + Math.PI / 7), pb.y - head * Math.sin(angle + Math.PI / 7));
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Ball flight segment boundary (touch): diamond marker where
+      // measured samples give way to interpolated gap samples.
+      if (isBallTrack(track) && a.source !== 'interpolated' && b.source === 'interpolated') {
+        ctx.save();
+        ctx.translate(pb.x, pb.y);
+        ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = track.color;
+        ctx.lineWidth = 1.6 * scale;
+        const r = 5 * scale;
+        ctx.fillRect(-r, -r, r * 2, r * 2);
+        ctx.strokeRect(-r, -r, r * 2, r * 2);
+        ctx.restore();
+      }
     }
     ctx.globalAlpha = 1;
     for (const sample of samples) {
@@ -743,7 +787,58 @@ export function drawOverlayScene(
       ctx.beginPath();
       ctx.arc(p.x, p.y, 2 * scale, 0, Math.PI * 2);
       ctx.fill();
+      // Detection box of the nearest sample in time.
+      if (scene.dataOverlay?.boxes) {
+        let nearest: (typeof samples)[number] | null = null;
+        for (const sample of samples) {
+          if (!sample.box) continue;
+          if (!nearest || Math.abs(sample.time - time) < Math.abs(nearest.time - time)) nearest = sample;
+        }
+        if (nearest?.box && Math.abs(nearest.time - time) <= 0.25) {
+          const tl = px({ x: nearest.box.x - nearest.box.width / 2, y: nearest.box.y - nearest.box.height / 2 });
+          const br = px({ x: nearest.box.x + nearest.box.width / 2, y: nearest.box.y + nearest.box.height / 2 });
+          ctx.strokeStyle = track.color;
+          ctx.lineWidth = 1.8 * scale;
+          ctx.setLineDash([6 * scale, 4 * scale]);
+          ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+          ctx.setLineDash([]);
+        }
+      }
+      // Current-point data label: name, confidence, speed (plane
+      // m/s when valid, image units otherwise — never invented).
+      if (scene.dataOverlay?.labels) {
+        let idx = 0;
+        for (let i = 0; i < samples.length; i++) {
+          if (Math.abs((samples[i] as (typeof samples)[number]).time - time) <
+              Math.abs((samples[idx] as (typeof samples)[number]).time - time)) idx = i;
+        }
+        const sample = samples[idx] as (typeof samples)[number];
+        const kin = kinematics?.[idx];
+        const speedText = kin && Number.isFinite(kin.speed)
+          ? ` · ${kin.speed.toFixed(2)} ${scene.dataOverlay.planeSpeedUnit ?? 'm/s'}`
+          : kin && Number.isFinite(kin.imageSpeed)
+            ? ` · ${kin.imageSpeed.toFixed(2)} ${scene.dataOverlay.imageSpeedUnit ?? 'img/s'}`
+            : '';
+        const text = `${track.name} · ${Math.round(sample.confidence * 100)}%${speedText}`;
+        ctx.font = `600 ${12 * scale}px system-ui, sans-serif`;
+        const width = ctx.measureText(text).width;
+        const lx = Math.min(p.x + 10 * scale, w - width - 14 * scale);
+        const ly = Math.max(18 * scale, p.y - 12 * scale);
+        ctx.fillStyle = 'rgba(6,20,44,0.82)';
+        ctx.fillRect(lx - 5 * scale, ly - 14 * scale, width + 10 * scale, 19 * scale);
+        ctx.fillStyle = track.color;
+        ctx.fillText(text, lx, ly);
+      }
     }
+  }
+  // HUD summary, top-left over the image.
+  if (scene.dataOverlay?.hud && scene.dataOverlay.hudText) {
+    ctx.font = `600 ${13 * scale}px system-ui, sans-serif`;
+    const width = ctx.measureText(scene.dataOverlay.hudText).width;
+    ctx.fillStyle = 'rgba(6,20,44,0.82)';
+    ctx.fillRect(10 * scale, 10 * scale, width + 16 * scale, 24 * scale);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(scene.dataOverlay.hudText, 18 * scale, 26 * scale);
   }
 
   // Tracked joint angles: arms, arc and degree label at the vertex.

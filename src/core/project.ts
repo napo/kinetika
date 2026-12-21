@@ -322,6 +322,11 @@ function parseTrackSample(value: unknown): TrackSample | null {
       typeof value.confidence === 'number' && Number.isFinite(value.confidence)
         ? Math.min(1, Math.max(0, value.confidence))
         : 1,
+    ...(isRecord(value.box) &&
+    typeof value.box.x === 'number' && typeof value.box.y === 'number' &&
+    typeof value.box.width === 'number' && typeof value.box.height === 'number'
+      ? { box: { x: value.box.x, y: value.box.y, width: value.box.width, height: value.box.height } }
+      : {}),
   };
 }
 

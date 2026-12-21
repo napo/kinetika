@@ -28,7 +28,8 @@ Two methods, selectable in the panel (default: both):
 1. **Model, one click.** Measure → step 2 · Track → *Automatic
    detection (YOLO)*. "Download recommended model" fetches the
    curated model (below) with progress, verifies its SHA-256, and
-   caches it in IndexedDB on this device. No searching, no manual
+   caches it in IndexedDB on this device (write verified by
+   read-back, persistent-storage requested). No searching, no manual
    file hunting. Loading your own `.onnx` file stays available as an
    advanced option.
 2. **Sampling.** Frames are sampled at a configurable rate (default
@@ -191,3 +192,15 @@ produce no track.
 - Sampling matters: at 2 samples/s a 0.5s flight is 1-2 points and
   cannot be linked; 8-15 samples/s on an A-B loop is the sweet
   spot. The panel diagnostics say how many candidates were seen.
+
+## Model cache persistence
+
+The cached model must survive relaunches. IndexedDB is
+**origin-scoped**: `localhost:5173` and `localhost:5174` are two
+different caches, so changing the dev port makes the model look
+missing (the panel shows the current origin when no model is
+cached). Keep the same address to reuse the cache. On desktop the
+model also lives in the app-data `models/` directory, probed at
+startup (`cached_model`) independently of the webview origin, and
+mirrored back into IndexedDB. A failed cache write is reported in
+the UI instead of failing silently.

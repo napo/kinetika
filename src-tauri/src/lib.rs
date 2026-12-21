@@ -32,6 +32,7 @@ pub fn run() {
             engine::scan_folder,
             stream::register_video_url,
             model::download_model,
+            model::cached_model,
             remote::download_video_url
         ])
         .run(tauri::generate_context!())

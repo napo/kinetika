@@ -152,6 +152,54 @@ pub async fn download_model(
     })
 }
 
+/// Startup probe: return the newest cached .onnx in app data, if
+/// any, so a desktop relaunch never asks for the model again even
+/// when the webview IndexedDB was cleared or origin-scoped away.
+#[tauri::command]
+pub async fn cached_model(app: AppHandle) -> Result<Option<DownloadedModel>, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "download_unknown".to_string())?
+        .join("models");
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_onnx = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+            if !is_onnx {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    let Some((_, path)) = best else { return Ok(None) };
+    let bytes = std::fs::read(&path).map_err(|_| "download_unknown".to_string())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_MODEL_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(DownloadedModel {
+        name: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.onnx")
+            .to_string(),
+        size_bytes: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+        base64: base64_encode(&bytes),
+        from_cache: true,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

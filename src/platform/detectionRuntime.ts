@@ -187,33 +187,66 @@ function openModelDb(): Promise<IDBDatabase | null> {
   });
 }
 
+interface NativeDownloadedModel {
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  base64: string;
+  fromCache: boolean;
+}
+
 interface CachedModel {
   name: string;
   bytes: ArrayBuffer;
+  /** Metadata added 2026-12-21; legacy entries lack it (migration). */
+  savedAt?: number;
+  sizeBytes?: number;
+}
+
+export interface CachedModelInfo {
+  name: string;
+  bytes: Uint8Array;
+  sizeBytes: number;
+  savedAt: number | null;
+  source: 'indexeddb' | 'desktop-cache';
 }
 
 /** Persist the loaded model locally so it survives reloads (bounded). */
-export async function cacheModel(name: string, bytes: Uint8Array): Promise<void> {
+export async function cacheModel(name: string, bytes: Uint8Array): Promise<boolean> {
+  // Ask the browser to keep this origin's storage (best effort):
+  // without it, IndexedDB may be evicted under storage pressure.
+  try {
+    await navigator.storage?.persist?.();
+  } catch { /* best effort */ }
   const db = await openModelDb();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
+  if (!db) return false;
+  const written = await new Promise<boolean>((resolve) => {
     try {
       const tx = db.transaction(MODEL_STORE, 'readwrite');
       tx.objectStore(MODEL_STORE).put(
-        { name, bytes: bytes.slice().buffer } satisfies CachedModel,
+        {
+          name,
+          bytes: bytes.slice().buffer,
+          savedAt: Date.now(),
+          sizeBytes: bytes.length,
+        } satisfies CachedModel,
         MODEL_KEY,
       );
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
-      resolve();
+      resolve(false);
     }
   });
+  if (!written) return false;
+  // Verify by reading back: a silently failed write used to make
+  // the model "disappear" at every relaunch with no explanation.
+  const back = await loadCachedModel();
+  return back !== null && back.name === name && back.bytes.length === bytes.length;
 }
 
-export async function loadCachedModel(): Promise<
-  { name: string; bytes: Uint8Array } | null
-> {
+async function loadIndexedDbModel(): Promise<CachedModelInfo | null> {
   const db = await openModelDb();
   if (!db) return null;
   return new Promise((resolve) => {
@@ -222,17 +255,52 @@ export async function loadCachedModel(): Promise<
       const request = tx.objectStore(MODEL_STORE).get(MODEL_KEY);
       request.onsuccess = () => {
         const value = request.result as CachedModel | undefined;
-        resolve(
-          value
-            ? { name: value.name, bytes: new Uint8Array(value.bytes) }
-            : null,
-        );
+        if (!value?.bytes || value.bytes.byteLength === 0) return resolve(null);
+        const bytes = new Uint8Array(value.bytes);
+        resolve({
+          name: value.name,
+          bytes,
+          sizeBytes: value.sizeBytes ?? bytes.length,
+          savedAt: value.savedAt ?? null,
+          source: 'indexeddb',
+        });
       };
       request.onerror = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
+}
+
+/**
+ * Cached model lookup. IndexedDB is origin-scoped: the same app on
+ * localhost:5173 and localhost:5174 has two separate caches, which
+ * is why changing the dev port made the model vanish. On desktop
+ * the app-data cache is origin-independent and is consulted as a
+ * fallback, then mirrored into IndexedDB.
+ */
+export async function loadCachedModel(): Promise<CachedModelInfo | null> {
+  const local = await loadIndexedDbModel();
+  if (local) return local;
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const result = await invoke<NativeDownloadedModel | null>('cached_model');
+    if (!result) return null;
+    const binary = atob(result.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    void cacheModel(result.name, bytes);
+    return {
+      name: result.name,
+      bytes,
+      sizeBytes: result.sizeBytes,
+      savedAt: null,
+      source: 'desktop-cache',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function clearCachedModel(): Promise<void> {
@@ -260,14 +328,6 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)]
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-}
-
-interface NativeDownloadedModel {
-  name: string;
-  sizeBytes: number;
-  sha256: string;
-  base64: string;
-  fromCache: boolean;
 }
 
 /**
