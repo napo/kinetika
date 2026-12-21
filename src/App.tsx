@@ -289,11 +289,13 @@ import {
   type Track,
 } from './core/tracks';
 import {
+  adaptiveAttempts,
   createTracker,
   DEFAULT_SEARCH_RADIUS,
   DEFAULT_TEMPLATE_SIZE,
   initialVelocity,
   interpolateGap,
+  planSeedPasses,
   seedSelfSimilarity,
   stepTracker,
   type AutoTrackStopReason,
@@ -598,6 +600,12 @@ export default function App() {
   // visibly finish — banner with summary, progress 100%, optional
   // sound (off by default), aria-live announcement.
   const [trackingDone, setTrackingDone] = useState<string | null>(null);
+  // Per-frame match scores of the last manual run, shown in Results
+  // when nothing was measured so the failure is diagnosable.
+  const [trackRunLog, setTrackRunLog] = useState<{
+    time: number; score: number; secondScore: number;
+    confidence: number; status: string;
+  }[]>([]);
   const [trackingSound, setTrackingSound] = useState<boolean>(() => {
     try { return localStorage.getItem('kinetika-tracking-sound') === '1'; } catch { return false; }
   });
@@ -3380,68 +3388,68 @@ export default function App() {
       setNotice(t('tracks.captureFailed'));
       return;
     }
-    // Initial velocity from the neighbouring manual samples, if any.
-    const neighbour = direction === 1
-      ? track.samples[track.samples.length - 2]
-      : track.samples[1];
     const frameStep = Math.max(1, trackStep);
-    const velocity = initialVelocity(
-      { time: seed.time, x: seed.point.x, y: seed.point.y },
-      neighbour
-        ? { time: neighbour.time, x: neighbour.point.x, y: neighbour.point.y }
-        : null,
-      paneFps,
-      seedFrame.width,
-      seedFrame.height,
-      frameStep,
-      direction,
-    );
-    let tracker = createTracker(
-      seedFrame,
-      seed.point.x * seedFrame.width,
-      seed.point.y * seedFrame.height,
-      Math.round((templateSize / 854) * seedFrame.width),
-      velocity,
-    );
-    if (!tracker) {
-      autoRunRef.current = false;
-      setAutoTracking(false);
-      setNotice(t('tracks.flatSeed'));
-      return;
-    }
-    // Seed sanity: template must match its own frame near-perfectly.
-    const seedSimilarity = seedSelfSimilarity(tracker, seedFrame);
-    if (seedSimilarity < 0.6) {
-      setNotice(t('tracks.seedWeak', { similarity: seedSimilarity.toFixed(2) }));
-    }
     pushHistory(pane);
     (pane === 'A' ? playerRef : playerRefB).current?.pause();
     let reason: AutoTrackStopReason = 'end';
-    let lastScore = seedSimilarity;
+    let lastScore = 0;
     let currentTime = seed.time;
-    let lastMeasured = { time: seed.time, x: seed.point.x, y: seed.point.y };
-    const lostTimes: number[] = [];
-    // Gravity in px/frame^2, scaled to the capture height; prediction
-    // only, measurements still come from the image.
-    const gravity = gravityFlight
-      ? direction * 0.45 * (seedFrame.height / 480) * frameStep * frameStep
-      : 0;
+    const runLog: { time: number; score: number; secondScore: number; confidence: number; status: string }[] = [];
+    setTrackRunLog([]);
+    const intervalForPlan = detectLoopOnly && pane === 'A' ? range : null;
     try {
+      // Adaptive ladder: if a pass measures nothing, retry with a
+      // smaller template and lower threshold (small ball case).
+      for (const attempt of adaptiveAttempts(templateSize, matchThreshold)) {
+        const samplesBeforeAttempt = samplesAdded;
+        // Seed alignment: cover the whole chosen interval from the
+        // seed frame, forward and backward as needed — a seed near
+        // B must not report 0 samples.
+        for (const passDirection of planSeedPasses(seed.time, intervalForPlan, direction)) {
+          if (autoCancelRef.current) { reason = 'cancelled'; break; }
+          const neighbour = passDirection === 1
+            ? track.samples[track.samples.length - 2]
+            : track.samples[1];
+          const velocity = initialVelocity(
+            { time: seed.time, x: seed.point.x, y: seed.point.y },
+            neighbour
+              ? { time: neighbour.time, x: neighbour.point.x, y: neighbour.point.y }
+              : null,
+            paneFps, seedFrame.width, seedFrame.height, frameStep, passDirection,
+          );
+          let tracker = createTracker(
+            seedFrame,
+            seed.point.x * seedFrame.width,
+            seed.point.y * seedFrame.height,
+            Math.round((attempt.templateSize / 854) * seedFrame.width),
+            velocity,
+          );
+          if (!tracker) continue;
+          lastScore = seedSelfSimilarity(tracker, seedFrame);
+          if (lastScore < 0.6) {
+            setNotice(t('tracks.seedWeak', { similarity: lastScore.toFixed(2) }));
+          }
+          currentTime = seed.time;
+          let lastMeasured = { time: seed.time, x: seed.point.x, y: seed.point.y };
+          const lostTimes: number[] = [];
+          const gravity = gravityFlight
+            ? passDirection * 0.45 * (seedFrame.height / 480) * frameStep * frameStep
+            : 0;
       for (;;) {
         if (autoCancelRef.current) {
           reason = 'cancelled';
           break;
         }
-        const nextTime = currentTime + (direction * frameStep) / paneFps;
+        const nextTime = currentTime + (passDirection * frameStep) / paneFps;
         // Pipeline: tracking runs inside the chosen A-B interval.
         const interval = detectLoopOnly && pane === 'A' ? range : null;
         if (
           interval &&
-          ((direction === 1 && nextTime > interval.end) ||
-            (direction === -1 && nextTime < interval.start))
+          ((passDirection === 1 && nextTime > interval.end) ||
+            (passDirection === -1 && nextTime < interval.start))
         ) {
           reason = 'interval-end';
-          currentTime = direction === 1 ? interval.end : interval.start;
+          currentTime = passDirection === 1 ? interval.end : interval.start;
           break;
         }
         if (nextTime < 0 || (paneDuration > 0 && nextTime > paneDuration)) {
@@ -3467,13 +3475,14 @@ export default function App() {
         }
         const step = stepTracker(tracker, frame, {
           searchRadius: Math.round((searchRadius / 854) * frame.width),
-          threshold: matchThreshold,
+          threshold: attempt.threshold,
           gravity,
           dt: frameStep,
         });
         tracker = step.state;
         currentTime = nextTime;
         lastScore = step.score;
+        if (runLog.length < 240) runLog.push({ time: nextTime, score: step.score, secondScore: step.secondScore, confidence: step.confidence, status: step.status });
         setTrackDiagnostics({
           frame: Math.round(nextTime * paneFps),
           similarity: step.score,
@@ -3535,9 +3544,13 @@ export default function App() {
         else seekB(nextTime);
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
+        }
+        if (samplesAdded > samplesBeforeAttempt || autoCancelRef.current) break;
+      }
     } finally {
       autoRunRef.current = false;
       setAutoTracking(false);
+      setTrackRunLog(runLog);
       openResultsSection();
       finishTracking(t('measure.trackingDoneSummary', {
         tracks: 1, flights: 0,
@@ -9471,6 +9484,25 @@ export default function App() {
               <div className="detect-panel">
                 {!detectDiagnostics && !motionDiagnostics && activeBundle.tracks.length === 0 && (
                   <p className="hint-text">{t('detect.resultsEmpty')}</p>
+                )}
+                {trackRunLog.length > 0 &&
+                  !trackRunLog.some((entry) => entry.status === 'tracked' || entry.status === 'reacquired') && (
+                  <div role="alert">
+                    <p className="hint-text">{t('tracks.runLogTitle')}</p>
+                    <ul className="hint-text">
+                      {trackRunLog.slice(0, 30).map((entry, index) => (
+                        <li key={index}>
+                          {formatTimecode(entry.time).slice(3)}
+                          {' · '}{t('tracks.runLogScore', {
+                            score: entry.score.toFixed(2),
+                            second: entry.secondScore.toFixed(2),
+                            confidence: entry.confidence.toFixed(2),
+                            status: entry.status,
+                          })}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
                 {activeBundle.tracks.length > 0 && (
                   <p className="hint-text" role="status">

@@ -111,9 +111,13 @@ const I18nContext = createContext<I18nContextValue>({
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<Language>(() =>
     detectLanguage(
-      (typeof localStorage !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEY)
-        : null) ?? readLanguageCookie(),
+      // Cookie wins: it is port-independent, while a stale
+      // localStorage 'en' on a new dev port must not override the
+      // maintainer's Italian choice (and then overwrite the cookie).
+      readLanguageCookie() ??
+        (typeof localStorage !== 'undefined'
+          ? localStorage.getItem(STORAGE_KEY)
+          : null),
       typeof navigator !== 'undefined'
         ? (navigator.languages?.length ? navigator.languages : navigator.language)
         : null,

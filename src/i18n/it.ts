@@ -232,6 +232,8 @@ export const it: Record<TranslationKey, string> = {
   'tracks.auto': 'Auto-tracking in avanti',
   'tracks.autoStop': 'Ferma auto-tracking',
   'tracks.autoProgress': 'Auto-tracking: fotogramma {frame}, confidenza {confidence}',
+  'tracks.runLogTitle': 'Il tracking manuale non ha misurato nulla. Punteggio di match per fotogramma:',
+  'tracks.runLogScore': 'punteggio {score} (secondo picco {second}, confidenza {confidence}) {status}',
   'tracks.autoDone': 'Auto-tracking fermato a {time} ({reason}).',
   'tracks.reasonEnd': 'fine del video',
   'tracks.reasonIntervalEnd': 'fine dell’intervallo scelto',

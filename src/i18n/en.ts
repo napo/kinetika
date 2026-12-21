@@ -235,6 +235,8 @@ export const en = {
   'tracks.auto': 'Auto-track forward',
   'tracks.autoStop': 'Stop auto-tracking',
   'tracks.autoProgress': 'Auto-tracking: frame {frame}, confidence {confidence}',
+  'tracks.runLogTitle': 'Manual tracking measured nothing. Match score per frame:',
+  'tracks.runLogScore': 'score {score} (second peak {second}, confidence {confidence}) {status}',
   'tracks.autoDone': 'Auto-tracking stopped at {time} ({reason}).',
   'tracks.reasonEnd': 'end of video',
   'tracks.reasonIntervalEnd': 'end of the chosen interval',

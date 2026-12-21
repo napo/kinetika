@@ -298,18 +298,29 @@ export function matchMulti(
         if (score > coarseBest.score) coarseBest = { x, y, score };
       }
     }
-    // Fine pass around the coarse peak.
+    // Fine pass around the best coarse cells, not only the peak: a
+    // ~10 px ball can sit between coarse samples (step 4) so its
+    // cell ranks below background cells, yet its true peak wins.
     let bx = coarseBest.x;
     let by = coarseBest.y;
     let bs = coarseBest.score;
     if (step > 1) {
-      for (let y = Math.max(minCy, by - step); y <= Math.min(maxCy, by + step); y++) {
-        for (let x = Math.max(minCx, bx - step); x <= Math.min(maxCx, bx + step); x++) {
-          const score = scoreAt(x, y);
-          if (score > bs) {
-            bs = score;
-            bx = x;
-            by = y;
+      const seeds = [...cells]
+        .sort((a, b) => b.score - a.score)
+        .filter((cell, index, all) =>
+          all.slice(0, index).every(
+            (other) => Math.max(Math.abs(other.x - cell.x), Math.abs(other.y - cell.y)) > step * 2,
+          ))
+        .slice(0, 6);
+      for (const seedCell of seeds) {
+        for (let y = Math.max(minCy, seedCell.y - step); y <= Math.min(maxCy, seedCell.y + step); y++) {
+          for (let x = Math.max(minCx, seedCell.x - step); x <= Math.min(maxCx, seedCell.x + step); x++) {
+            const score = scoreAt(x, y);
+            if (score > bs) {
+              bs = score;
+              bx = x;
+              by = y;
+            }
           }
         }
       }
@@ -386,6 +397,8 @@ export interface TrackerStep {
   y: number | null;
   confidence: number;
   score: number;
+  /** Best score away from the peak (ambiguity), -1 when no match. */
+  secondScore: number;
   predictedX: number;
   predictedY: number;
   radiusUsed: number;
@@ -506,11 +519,22 @@ export function stepTracker(
       state.lostFrames * options.searchRadius * 0.55,
   );
   const match = matchMulti(frame, state.template, predictedX, predictedY, radius);
+  // Adaptive acceptance for small fast targets: a modest absolute
+  // score with a clearly distinctive peak (well above the second
+  // peak) is a real match even below the nominal threshold — a
+  // 10 px ball inside a 21 px template rarely reaches 0.5.
+  const distinctive =
+    match !== null &&
+    match.score >= Math.max(0.36, options.threshold - 0.14) &&
+    match.score - match.secondScore >= 0.25 &&
+    Math.hypot(match.x - predictedX, match.y - predictedY) <=
+      options.searchRadius * 0.4 + speed;
   const accepted =
     match !== null &&
     // Re-acquisition after loss demands a stronger score, otherwise
     // the widening window eventually hooks onto background clutter.
-    match.score >= options.threshold + (state.lostFrames > 0 ? 0.12 : 0) &&
+    (match.score >= options.threshold + (state.lostFrames > 0 ? 0.12 : 0) ||
+      (state.lostFrames === 0 && distinctive)) &&
     // A match far from the prediction needs a stronger score: this is
     // what stops the tracker jumping onto a similar-looking player.
     (Math.hypot(match.x - predictedX, match.y - predictedY) <=
@@ -537,6 +561,7 @@ export function stepTracker(
       y: null,
       confidence: match?.confidence ?? 0,
       score: match?.score ?? -1,
+      secondScore: match?.secondScore ?? -1,
       predictedX,
       predictedY,
       radiusUsed: radius,
@@ -570,6 +595,7 @@ export function stepTracker(
     y: match.y,
     confidence: match.confidence,
     score: match.score,
+    secondScore: match.secondScore,
     predictedX,
     predictedY,
     radiusUsed: radius,
@@ -597,4 +623,44 @@ export function interpolateGap(
         y: from.y + (to.y - from.y) * f,
       };
     });
+}
+
+/**
+ * Passes needed to cover the chosen interval from the seed frame.
+ * A seed clicked near the interval end (the maintainer's case: seed
+ * at B) leaves almost nothing forward; tracking must also run
+ * backward from the seed to A instead of reporting 0 samples.
+ */
+export function planSeedPasses(
+  seedTime: number,
+  interval: { start: number; end: number } | null,
+  direction: 1 | -1,
+): (1 | -1)[] {
+  if (!interval) return [direction];
+  const eps = 1e-6;
+  const passes: (1 | -1)[] = [];
+  if (seedTime < interval.end - eps) passes.push(1);
+  if (seedTime > interval.start + eps) passes.push(-1);
+  if (passes.length === 0) return [direction];
+  // Requested direction first.
+  return passes.sort((a, b) => (a === direction ? -1 : b === direction ? 1 : 0));
+}
+
+/**
+ * Retry ladder when a run measures nothing: smaller template (less
+ * background around a small ball) and a lower threshold. Only sizes
+ * below the configured one are retried.
+ */
+export function adaptiveAttempts(
+  templateSize: number,
+  threshold: number,
+): { templateSize: number; threshold: number }[] {
+  const attempts = [{ templateSize, threshold }];
+  for (const retry of [
+    { templateSize: 13, threshold: 0.38 },
+    { templateSize: 9, threshold: 0.32 },
+  ]) {
+    if (retry.templateSize < templateSize) attempts.push(retry);
+  }
+  return attempts;
 }

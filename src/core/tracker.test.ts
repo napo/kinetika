@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
 import {
+  adaptiveAttempts,
   createTracker,
   DEFAULT_SEARCH_RADIUS,
   DEFAULT_TEMPLATE_SIZE,
   initialVelocity,
   interpolateGap,
+  planSeedPasses,
   rgbaToColorFrame,
   seedSelfSimilarity,
   stepTracker,
@@ -257,5 +259,40 @@ describe('semi-automatic tracker', () => {
     const sim = seedSelfSimilarity(state, f);
     expect(sim).toBeGreaterThan(0.6);
     expect(sim).toBeLessThanOrEqual(1);
+  });
+
+  it('plans seed passes covering the interval from a seed at B', () => {
+    // Maintainer case: seed clicked at the interval end.
+    expect(planSeedPasses(52.033, { start: 51.467, end: 52.033 }, 1)).toEqual([-1]);
+    expect(planSeedPasses(51.467, { start: 51.467, end: 52.033 }, 1)).toEqual([1]);
+    expect(planSeedPasses(51.75, { start: 51.467, end: 52.033 }, 1)).toEqual([1, -1]);
+    expect(planSeedPasses(51.75, null, -1)).toEqual([-1]);
+  });
+
+  it('adaptive ladder shrinks template and threshold only downward', () => {
+    expect(adaptiveAttempts(21, 0.5)).toEqual([
+      { templateSize: 21, threshold: 0.5 },
+      { templateSize: 13, threshold: 0.38 },
+      { templateSize: 9, threshold: 0.32 },
+    ]);
+    expect(adaptiveAttempts(9, 0.5)).toEqual([{ templateSize: 9, threshold: 0.5 }]);
+  });
+
+  it('tracks a small ball with the adaptive small template', () => {
+    // ~10 px ball (r=5) at native 854x480, fast horizontal flight.
+    let state = createTracker(frame(854, 480, 200, 150, 5), 200, 150, 13) as TrackerState;
+    let tracked = 0;
+    for (let i = 1; i <= 10; i++) {
+      const x = 200 + i * 18;
+      const y = 150 - i * 4;
+      const step = stepTracker(state, frame(854, 480, x, y, 5), {
+        searchRadius: DEFAULT_SEARCH_RADIUS,
+        threshold: 0.38,
+      });
+      state = step.state;
+      if (step.status === 'tracked' || step.status === 'reacquired') tracked++;
+      if (step.x !== null) expect(Math.abs(step.x - x)).toBeLessThan(5);
+    }
+    expect(tracked).toBeGreaterThanOrEqual(8);
   });
 });
