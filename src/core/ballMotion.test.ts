@@ -7,6 +7,7 @@ import {
   detectBallMotion,
   downscaleRgba,
   motionSegmentsToTracks,
+  type BallSegment,
   type MotionFrame,
 } from './ballMotion';
 import { isBallTrack, pinBallTracksFirst, type Track } from './tracks';
@@ -523,5 +524,46 @@ describe('motion ball detector', () => {
       const last = seg[seg.length - 1] as typeof seg[number];
       if (first.time >= 0.9) expect(last.point.x).toBeLessThan(first.point.x);
     }
+  });
+
+  it('garbage stitch: low-quality and teleporting segments never draw a zigzag', () => {
+    // Maintainer screenshot 2026-12-21: 5 flights stitched into a
+    // pink zigzag, Flight 2 residual 10.2px confidence 0.62.
+    const seg = (
+      t0: number, x0: number, residualPx: number, meanConfidence: number,
+    ): BallSegment => ({
+      samples: Array.from({ length: 6 }, (_, i) => ({
+        time: t0 + i / 15,
+        point: { x: x0 + i * 0.03, y: 0.4 - i * 0.02 },
+        source: 'auto' as const,
+        confidence: meanConfidence,
+      })),
+      residualPx,
+      gravityPx: 210,
+      meanConfidence,
+      measuredPoints: 6,
+      durationSeconds: 5 / 15,
+    });
+    const good = seg(0, 0.2, 2.8, 0.78);
+    const garbage = seg(0.4, 0.78, 10.2, 0.62); // below quality bar
+    const teleport = seg(0.4, 0.05, 3.0, 0.8); // quality ok, jump impossible
+    const overlap = seg(0.1, 0.6, 3.0, 0.8); // interleaved in time
+    const tracks = motionSegmentsToTracks(
+      [good, garbage, teleport, overlap], (i) => `Ball (motion) ${i}`,
+    );
+    // Garbage dropped; teleport/overlap split, never one zigzag.
+    for (const track of tracks) {
+      const auto = track.samples.filter((x) => x.source === 'auto');
+      for (let i = 1; i < auto.length; i++) {
+        const a = auto[i - 1] as typeof auto[number];
+        const b = auto[i] as typeof auto[number];
+        const jump = Math.hypot(b.point.x - a.point.x, (b.point.y - a.point.y) * (9 / 16));
+        expect(jump / Math.max(b.time - a.time, 1 / 30)).toBeLessThanOrEqual(2.5);
+      }
+      expect(track.flight?.residualPx).toBeLessThanOrEqual(6.5);
+      expect(track.flight?.meanConfidence).toBeGreaterThanOrEqual(0.65);
+    }
+    const allPoints = tracks.flatMap((t) => t.samples);
+    expect(allPoints.some((x) => Math.abs(x.point.x - 0.78) < 1e-9)).toBe(false);
   });
 });

@@ -843,6 +843,7 @@ export default function App() {
   const [motionDiagnostics, setMotionDiagnostics] = useState<{
     candidates: number; frames: number; segments: number; inliers: number;
     nearMiss: import('./core/ballMotion').BallNearMiss | null;
+    rejectedSegments: import('./core/ballMotion').BallRejectedSegment[];
   } | null>(null);
   // Ball flights must never get lost among person trajectories
   // (maintainer, 2026-12-21: 22 tracks, ball not identifiable):
@@ -3690,6 +3691,7 @@ export default function App() {
           segments: motion.segments.length,
           inliers: motion.diagnostics.inliers,
           nearMiss: motion.diagnostics.nearMiss,
+          rejectedSegments: motion.diagnostics.rejectedSegments,
         });
         const yoloBall = associated.filter((entry) => entry.classId === SPORTS_BALL_CLASS);
         const freshSegments = motion.segments.filter((segment) => {
@@ -9373,6 +9375,20 @@ export default function App() {
                       inliers: motionDiagnostics.inliers,
                     })}
                     {motionDiagnostics.segments === 0 && ` ${t('detect.motionNoneHint')}`}
+                  </p>
+                )}
+                {motionDiagnostics && motionDiagnostics.rejectedSegments.length > 0 && (
+                  <p className="hint-text" role="status">
+                    {t('detect.motionRejected', {
+                      count: motionDiagnostics.rejectedSegments.length,
+                      reasons: motionDiagnostics.rejectedSegments
+                        .flatMap((seg) => seg.failures.map((failure) =>
+                          t(`detect.gate.${failure.gate}`, {
+                            value: failure.value.toFixed(2),
+                            threshold: failure.threshold.toFixed(2),
+                          })))
+                        .join('; '),
+                    })}
                   </p>
                 )}
                 {motionDiagnostics?.nearMiss && (

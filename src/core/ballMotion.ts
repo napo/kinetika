@@ -82,7 +82,17 @@ export interface BallSegment {
 
 export type BallGateName =
   | 'density' | 'blobScore' | 'travel' | 'meanSpeed' | 'residual'
-  | 'sizeConstancy' | 'medianSpeed' | 'monotonicity';
+  | 'sizeConstancy' | 'medianSpeed' | 'monotonicity'
+  | 'stepSpeed' | 'confidence' | 'selfCrossing' | 'adjacency' | 'overlap';
+
+/** A segment refused during extraction/stitching, with its reasons. */
+export interface BallRejectedSegment {
+  points: number;
+  durationSeconds: number;
+  residualPx: number;
+  meanConfidence: number;
+  failures: BallGateFailure[];
+}
 
 /** One failed acceptance gate: measured value vs its threshold. */
 export interface BallGateFailure {
@@ -119,6 +129,8 @@ export interface BallMotionResult {
     analysisHeight: number;
     /** Closest rejected flight; null when a flight passed. */
     nearMiss: BallNearMiss | null;
+    /** Segments refused by quality/adjacency/stitch gates. */
+    rejectedSegments: BallRejectedSegment[];
   };
 }
 
@@ -134,6 +146,14 @@ const BACKGROUND_MAX_FRAMES = 31;
 // old cap of 12 (552 candidates / 46 frames), so RANSAC drowned in
 // limb clutter. 8 keeps the saturated ball and cuts a third.
 const MAX_CANDIDATES_PER_FRAME = 8;
+// Stitch/quality bar (maintainer screenshot 2026-12-21: 5 false
+// flights stitched into a pink zigzag across the court, one with
+// residual 10.2px / confidence 0.62). Continuation segments meet
+// the SAME residual/confidence bar as the primary flight; a ball
+// never teleports between consecutive samples.
+export const BALL_MAX_RESIDUAL_PX = 6.5;
+export const BALL_MIN_SEGMENT_CONFIDENCE = 0.65;
+export const BALL_MAX_STEP_SPEED_WIDTHS = 2.5;
 
 /** Nearest-neighbour downscale of an RGBA frame (no-op if smaller). */
 export function downscaleRgba(
@@ -517,7 +537,14 @@ interface SegmentSearchOptions {
    * continuation segments use fewer points without opening the
    * door to unrelated clutter parabolas elsewhere in the frame.
    */
-  adjacentTo?: readonly { time: number; x: number; y: number }[];
+  adjacentTo?: readonly {
+    time: number; x: number; y: number; vx: number; vy: number;
+    /** 'end' = flight arrival (continuation starts here),
+     *  'start' = flight departure (continuation ends here). */
+    side: 'start' | 'end';
+  }[];
+  /** Time ranges of accepted flights: no interleaved segments. */
+  acceptedRanges?: readonly { start: number; end: number }[];
 }
 
 function findSegment(
@@ -550,15 +577,45 @@ function findSegment(
     const lastTime = (inliers[inliers.length - 1] as PxCandidate).time;
     const span = lastTime - firstTime;
     if (span < (search.minSpan ?? 0.25)) return;
+    // No interleaving: a continuation lives before or after an
+    // accepted flight, never threaded through its time range —
+    // interleaved segments are what drew the teleport zigzag.
+    if (search.acceptedRanges?.some(
+      (range) => firstTime < range.end - 0.08 && lastTime > range.start + 0.08,
+    )) return;
     if (search.adjacentTo && search.adjacentTo.length > 0) {
-      const ends = [inliers[0] as PxCandidate, inliers[inliers.length - 1] as PxCandidate];
-      const adjacent = ends.some((end) =>
-        (search.adjacentTo as readonly { time: number; x: number; y: number }[]).some(
-          (anchor) =>
-            Math.abs(end.time - anchor.time) <= 1.2 &&
-            Math.hypot(end.x - anchor.x, end.y - anchor.y) <= 0.3 * analysisWidth,
-        ),
-      );
+      // Strict adjacency: touch gap <=0.45s, endpoint near the
+      // anchor's velocity-extrapolated position, and the gap
+      // displacement aligned with this segment's endpoint velocity
+      // (direction continuity; a touch may reverse the ball, but
+      // it cannot teleport it sideways).
+      const first = inliers[0] as PxCandidate;
+      const last = inliers[inliers.length - 1] as PxCandidate;
+      const velocityAt = (time: number) => ({
+        vx: parabola.vx,
+        vy: 2 * parabola.a * (time - parabola.t0) + parabola.b,
+      });
+      const adjacent = search.adjacentTo.some((anchor) => {
+        const end = anchor.side === 'end' ? first : last;
+        const gap = anchor.side === 'end'
+          ? end.time - anchor.time
+          : anchor.time - end.time;
+        if (gap < -0.08 || gap > 0.45) return false;
+        const predictedX = anchor.x + anchor.vx * gap * (anchor.side === 'end' ? 1 : -1);
+        const predictedY = anchor.y + anchor.vy * gap * (anchor.side === 'end' ? 1 : -1);
+        if (Math.hypot(end.x - predictedX, end.y - predictedY) > 0.14 * analysisWidth) return false;
+        if (Math.hypot(end.x - anchor.x, end.y - anchor.y) > 0.22 * analysisWidth) return false;
+        if (gap > 0.05) {
+          const dispX = anchor.side === 'end' ? end.x - anchor.x : anchor.x - end.x;
+          const dispY = anchor.side === 'end' ? end.y - anchor.y : anchor.y - end.y;
+          const vel = velocityAt(end.time);
+          const dispLen = Math.hypot(dispX, dispY);
+          const velLen = Math.hypot(vel.vx, vel.vy);
+          if (dispLen > 0.03 * analysisWidth && velLen > 1 &&
+              (dispX * vel.vx + dispY * vel.vy) / (dispLen * velLen) < 0) return false;
+        }
+        return true;
+      });
       if (!adjacent) return;
     }
     // Acceptance gates, recalibrated 2026-12-21 after the tightened
@@ -593,7 +650,7 @@ function findSegment(
     if (meanSpeed < 0.08) failures.push({ gate: 'meanSpeed', value: meanSpeed, threshold: 0.08 });
     const diameters = inliers.map((c) => c.diameter).sort((x, y) => x - y);
     const medianDiameter = diameters[Math.floor(diameters.length / 2)] as number;
-    const residualThreshold = Math.max(3.5, 0.35 * medianDiameter);
+    const residualThreshold = Math.min(6.5 * (analysisWidth / 854), Math.max(3.5, 0.35 * medianDiameter));
     if (residualPx > residualThreshold) {
       failures.push({ gate: 'residual', value: residualPx, threshold: residualThreshold });
     }
@@ -619,8 +676,45 @@ function findSegment(
     const medianSpeed = (stepSpeeds[Math.floor(stepSpeeds.length / 2)] ?? 0) / analysisWidth;
     if (medianSpeed < 0.07) failures.push({ gate: 'medianSpeed', value: medianSpeed, threshold: 0.07 });
     const monotonicity = directionSteps >= 4 ? sameDirection / directionSteps : 1;
-    if (monotonicity < 0.7) {
-      failures.push({ gate: 'monotonicity', value: monotonicity, threshold: 0.7 });
+    if (monotonicity < 0.8) {
+      failures.push({ gate: 'monotonicity', value: monotonicity, threshold: 0.8 });
+    }
+    // No teleport steps inside a segment.
+    const maxStepSpeed = stepSpeeds.length > 0
+      ? Math.max(...stepSpeeds) / analysisWidth : 0;
+    if (maxStepSpeed > BALL_MAX_STEP_SPEED_WIDTHS) {
+      failures.push({ gate: 'stepSpeed', value: maxStepSpeed, threshold: BALL_MAX_STEP_SPEED_WIDTHS });
+    }
+    // Same confidence bar for primary and continuation segments.
+    const fitQuality = Math.max(0, 1 - residualPx / tolerancePx);
+    const meanConfidence = 0.55 * meanScore + 0.45 * fitQuality;
+    if (meanConfidence < BALL_MIN_SEGMENT_CONFIDENCE) {
+      failures.push({ gate: 'confidence', value: meanConfidence, threshold: BALL_MIN_SEGMENT_CONFIDENCE });
+    }
+    // Polyline sanity: a parabola does not cross itself and its
+    // vertical direction turns at most once (apex).
+    let crossings = 0;
+    const orient = (a: PxCandidate, b: PxCandidate, c: PxCandidate) =>
+      Math.sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    for (let i = 0; i + 1 < inliers.length; i++) {
+      for (let j = i + 2; j + 1 < inliers.length; j++) {
+        const a = inliers[i] as PxCandidate, b = inliers[i + 1] as PxCandidate;
+        const c = inliers[j] as PxCandidate, d = inliers[j + 1] as PxCandidate;
+        if (orient(a, b, c) * orient(a, b, d) < 0 &&
+            orient(c, d, a) * orient(c, d, b) < 0) crossings += 1;
+      }
+    }
+    let yTurns = 0;
+    let lastDySign = 0;
+    for (let i = 1; i < inliers.length; i++) {
+      const dy = (inliers[i] as PxCandidate).y - (inliers[i - 1] as PxCandidate).y;
+      if (Math.abs(dy) < 2) continue;
+      const sign = Math.sign(dy);
+      if (lastDySign !== 0 && sign !== lastDySign) yTurns += 1;
+      lastDySign = sign;
+    }
+    if (crossings > 0 || yTurns > 2) {
+      failures.push({ gate: 'selfCrossing', value: crossings + Math.max(0, yTurns - 2), threshold: 0 });
     }
     if (failures.length > 0) {
       // Near miss: fewest failed gates, then most inliers. Only
@@ -745,7 +839,7 @@ export function detectBallMotion(
       diagnostics: {
         frames: sorted.length, candidates: 0, candidatesBeforePrefilter: 0,
         candidatesPerFrame: 0, inliers: 0, analysisWidth: 0,
-        analysisHeight: 0, nearMiss: null,
+        analysisHeight: 0, nearMiss: null, rejectedSegments: [],
       },
     };
   }
@@ -795,28 +889,57 @@ export function detectBallMotion(
   // found (7 points, residual 4.7px, confidence 0.81) and the
   // rest of the rally was simply not drawn.
   const extracted: BallSegment[] = [];
-  const anchors: { time: number; x: number; y: number }[] = [];
+  const anchors: {
+    time: number; x: number; y: number; vx: number; vy: number;
+    side: 'start' | 'end';
+  }[] = [];
+  const acceptedRanges: { start: number; end: number }[] = [];
+  const rejectedSegments: BallRejectedSegment[] = [];
   let nearMiss: BallNearMiss | null = null;
-  for (let s = 0; s < maxSegments; s++) {
+  // Cap flights by quality, not just count: at most 4 segments,
+  // each clearing the same residual/confidence bar (gates above).
+  const segmentCap = Math.min(maxSegments, 4);
+  for (let s = 0; s < segmentCap; s++) {
     const continuation = extracted.length > 0;
     const found = findSegment(
       byFrame,
       analysisWidth,
       tolerancePx,
       continuation ? Math.max(4, minSamples - 2) : minSamples,
-      continuation ? { minSpan: 0.18, adjacentTo: anchors } : {},
+      continuation
+        ? { minSpan: 0.25, adjacentTo: anchors, acceptedRanges }
+        : {},
     );
     const fit = found.fit;
     if (!fit) {
       if (extracted.length === 0) nearMiss = found.nearMiss;
+      if (found.nearMiss) {
+        rejectedSegments.push({
+          points: found.nearMiss.points,
+          durationSeconds: found.nearMiss.durationSeconds,
+          residualPx: found.nearMiss.residualPx / scale,
+          meanConfidence: 0,
+          failures: found.nearMiss.failures.map((failure) =>
+            failure.gate === 'residual'
+              ? { ...failure, value: failure.value / scale, threshold: failure.threshold / scale }
+              : failure),
+        });
+      }
       break;
     }
     const firstInlier = fit.inliers[0] as PxCandidate;
     const lastInlier = fit.inliers[fit.inliers.length - 1] as PxCandidate;
+    const velocityAt = (time: number) => ({
+      vx: fit.parabola.vx,
+      vy: 2 * fit.parabola.a * (time - fit.parabola.t0) + fit.parabola.b,
+    });
     anchors.push(
-      { time: firstInlier.time, x: firstInlier.x, y: firstInlier.y },
-      { time: lastInlier.time, x: lastInlier.x, y: lastInlier.y },
+      { time: firstInlier.time, x: firstInlier.x, y: firstInlier.y,
+        ...velocityAt(firstInlier.time), side: 'start' },
+      { time: lastInlier.time, x: lastInlier.x, y: lastInlier.y,
+        ...velocityAt(lastInlier.time), side: 'end' },
     );
+    acceptedRanges.push({ start: firstInlier.time, end: lastInlier.time });
     const fitQuality = Math.max(0, 1 - fit.residualPx / tolerancePx);
     const measured: TrackSample[] = fit.inliers.map((candidate) => ({
       time: candidate.time,
@@ -870,6 +993,7 @@ export function detectBallMotion(
             ),
           }
         : null,
+      rejectedSegments,
     },
   };
 }
@@ -919,9 +1043,10 @@ export function ballMotionCandidates(
 }
 
 /**
- * Turn motion ball segments into ONE editable Ball track: a rally
+ * Turn motion ball segments into editable Ball track(s): a rally
  * is one ball with several flights (touch = direction change), so
- * segments are stitched in time order. Gaps between segments are
+ * quality-passing, physically adjacent segments are stitched in
+ * time order; anything else is dropped or split, never teleported. Gaps between segments are
  * filled with flagged low-confidence 'interpolated' samples (the
  * touch itself is rarely measured); per-segment diagnostics ride
  * along in flight.segments so the panel can list every flight.
@@ -934,66 +1059,117 @@ export function motionSegmentsToTracks(
   const ordered = [...segments].sort(
     (a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0),
   );
-  const samples: TrackSample[] = [];
+  // Quality + stitch validation (maintainer 2026-12-21 pink
+  // zigzag): segments below the residual/confidence bar are
+  // dropped, and a boundary that would teleport the ball (time
+  // overlap, long gap, jump speed above the physical cap) starts
+  // a separate track instead of drawing a line across the court.
+  const jumpWidths = (a: TrackSample, b: TrackSample): number =>
+    Math.hypot(b.point.x - a.point.x, (b.point.y - a.point.y) * (9 / 16));
+  interface Piece { segment: BallSegment; samples: TrackSample[] }
+  const groups: Piece[][] = [];
+  let current: Piece[] = [];
+  const flush = () => { if (current.length > 0) groups.push(current); current = []; };
   for (const segment of ordered) {
-    const previous = samples[samples.length - 1];
-    const first = segment.samples[0];
-    if (previous && first && first.time > previous.time) {
-      const gap = first.time - previous.time;
-      if (gap <= 2) {
-        // Flagged gap fill across the touch, ~30 samples/s max.
-        const steps = Math.min(60, Math.max(1, Math.round(gap * 30)));
-        for (let i = 1; i < steps; i++) {
-          const ratio = i / steps;
-          samples.push({
-            time: previous.time + gap * ratio,
-            point: {
-              x: previous.point.x + (first.point.x - previous.point.x) * ratio,
-              y: previous.point.y + (first.point.y - previous.point.y) * ratio,
-            },
-            source: 'interpolated',
-            confidence: 0.1,
-          });
+    if (segment.residualPx > BALL_MAX_RESIDUAL_PX ||
+        segment.meanConfidence < BALL_MIN_SEGMENT_CONFIDENCE) continue;
+    // Split a segment at any internal teleport step.
+    const pieces: TrackSample[][] = [];
+    let piece: TrackSample[] = [];
+    let lastAuto: TrackSample | null = null;
+    for (const sample of segment.samples) {
+      if (sample.source === 'auto' && lastAuto) {
+        const dt = sample.time - lastAuto.time;
+        if (dt > 0 && jumpWidths(lastAuto, sample) / dt > BALL_MAX_STEP_SPEED_WIDTHS) {
+          pieces.push(piece);
+          piece = [];
         }
       }
+      piece.push(sample);
+      if (sample.source === 'auto') lastAuto = sample;
     }
-    for (const sample of segment.samples) {
-      const last = samples[samples.length - 1];
-      if (last && Math.abs(last.time - sample.time) < 1e-6) {
-        if (sample.source === 'auto') samples[samples.length - 1] = sample;
-        continue;
+    if (piece.length > 0) pieces.push(piece);
+    for (const samples of pieces) {
+      const measured = samples.filter((x) => x.source === 'auto');
+      if (measured.length < 3) continue;
+      const prevPiece = current[current.length - 1];
+      const prevLast = prevPiece?.samples[prevPiece.samples.length - 1];
+      const first = samples[0] as TrackSample;
+      if (prevLast) {
+        const gap = first.time - prevLast.time;
+        const jump = jumpWidths(prevLast, first);
+        const boundarySpeed = jump / Math.max(gap, 1 / 30);
+        if (gap < -0.08 || gap > 0.45 || jump > 0.22 ||
+            boundarySpeed > BALL_MAX_STEP_SPEED_WIDTHS) flush();
       }
-      samples.push(sample);
+      current.push({ segment, samples });
     }
   }
-  samples.sort((a, b) => a.time - b.time);
-  const measuredPoints = ordered.reduce((sum, seg) => sum + seg.measuredPoints, 0);
-  const weighted = (pick: (seg: BallSegment) => number): number =>
-    measuredPoints > 0
-      ? ordered.reduce((sum, seg) => sum + pick(seg) * seg.measuredPoints, 0) / measuredPoints
-      : 0;
-  const firstTime = samples[0]?.time ?? 0;
-  const lastTime = samples[samples.length - 1]?.time ?? firstTime;
-  return [{
-    id: newTrackId(),
-    name: nameFor(1),
-    color: BALL_TRACK_COLORS[0] as string,
-    visible: true,
-    samples,
-    kind: 'ball' as const,
-    flight: {
-      measuredPoints,
-      durationSeconds: lastTime - firstTime,
-      residualPx: weighted((seg) => seg.residualPx),
-      meanConfidence: weighted((seg) => seg.meanConfidence),
-      gravityPx: weighted((seg) => seg.gravityPx),
-      segments: ordered.map((seg) => ({
-        measuredPoints: seg.measuredPoints,
-        durationSeconds: seg.durationSeconds,
-        residualPx: seg.residualPx,
-        meanConfidence: seg.meanConfidence,
-        gravityPx: seg.gravityPx,
-      })),
-    },
-  }];
+  flush();
+  return groups.map((group, groupIndex) => {
+    const samples: TrackSample[] = [];
+    for (const piece of group) {
+      const previous = samples[samples.length - 1];
+      const first = piece.samples[0];
+      if (previous && first && first.time > previous.time) {
+        const gap = first.time - previous.time;
+        if (gap <= 0.45) {
+          const steps = Math.min(14, Math.max(1, Math.round(gap * 30)));
+          for (let i = 1; i < steps; i++) {
+            const ratio = i / steps;
+            samples.push({
+              time: previous.time + gap * ratio,
+              point: {
+                x: previous.point.x + (first.point.x - previous.point.x) * ratio,
+                y: previous.point.y + (first.point.y - previous.point.y) * ratio,
+              },
+              source: 'interpolated',
+              confidence: 0.1,
+            });
+          }
+        }
+      }
+      for (const sample of piece.samples) {
+        const last = samples[samples.length - 1];
+        if (last && Math.abs(last.time - sample.time) < 1e-6) {
+          if (sample.source === 'auto') samples[samples.length - 1] = sample;
+          continue;
+        }
+        samples.push(sample);
+      }
+    }
+    samples.sort((a, b) => a.time - b.time);
+    const segs = [...new Set(group.map((piece) => piece.segment))];
+    const measuredPoints = samples.filter((x) => x.source === 'auto').length;
+    const weighted = (pick: (seg: BallSegment) => number): number => {
+      const total = segs.reduce((sum, seg) => sum + seg.measuredPoints, 0);
+      return total > 0
+        ? segs.reduce((sum, seg) => sum + pick(seg) * seg.measuredPoints, 0) / total
+        : 0;
+    };
+    const firstTime = samples[0]?.time ?? 0;
+    const lastTime = samples[samples.length - 1]?.time ?? firstTime;
+    return {
+      id: newTrackId(),
+      name: nameFor(groupIndex + 1),
+      color: BALL_TRACK_COLORS[groupIndex % BALL_TRACK_COLORS.length] as string,
+      visible: true,
+      samples,
+      kind: 'ball' as const,
+      flight: {
+        measuredPoints,
+        durationSeconds: lastTime - firstTime,
+        residualPx: weighted((seg) => seg.residualPx),
+        meanConfidence: weighted((seg) => seg.meanConfidence),
+        gravityPx: weighted((seg) => seg.gravityPx),
+        segments: segs.map((seg) => ({
+          measuredPoints: seg.measuredPoints,
+          durationSeconds: seg.durationSeconds,
+          residualPx: seg.residualPx,
+          meanConfidence: seg.meanConfidence,
+          gravityPx: seg.gravityPx,
+        })),
+      },
+    };
+  });
 }
