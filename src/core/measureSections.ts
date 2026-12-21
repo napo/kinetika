@@ -12,7 +12,7 @@
  * (i18n keys + params) are decided here and tested without React.
  */
 
-export const MEASURE_SECTIONS = ['calibrate', 'track', 'measure', 'charts'] as const;
+export const MEASURE_SECTIONS = ['calibrate', 'track', 'detect', 'measure', 'charts'] as const;
 export type MeasureSectionId = (typeof MEASURE_SECTIONS)[number];
 
 export type MeasureSectionState = Record<MeasureSectionId, boolean>;
@@ -35,15 +35,17 @@ export interface MeasureContext {
  */
 export function defaultMeasureSections(context: MeasureContext): MeasureSectionState {
   if (!context.calibrated && context.trackCount === 0) {
-    return { calibrate: true, track: true, measure: false, charts: false };
+    return { calibrate: true, track: true, detect: false, measure: false, charts: false };
   }
   if (context.trackCount === 0) {
-    return { calibrate: false, track: true, measure: false, charts: false };
+    // Calibrated, no tracks: automatic detection is the fastest
+    // way to get tracks, manual tracking stays one tap away.
+    return { calibrate: false, track: false, detect: true, measure: false, charts: false };
   }
   if (context.angleCount === 0 && context.segmentCount === 0) {
-    return { calibrate: false, track: true, measure: true, charts: false };
+    return { calibrate: false, track: true, detect: false, measure: true, charts: false };
   }
-  return { calibrate: false, track: false, measure: true, charts: true };
+  return { calibrate: false, track: false, detect: false, measure: true, charts: true };
 }
 
 /** Parse persisted section state defensively; null when unusable. */
@@ -52,6 +54,12 @@ export function parseMeasureSections(value: unknown): MeasureSectionState | null
   const record = value as Record<string, unknown>;
   const state = {} as MeasureSectionState;
   for (const id of MEASURE_SECTIONS) {
+    // Legacy persisted state predates the detect section: accept
+    // it with detect closed instead of discarding the whole choice.
+    if (id === 'detect' && record[id] === undefined) {
+      state[id] = false;
+      continue;
+    }
     if (typeof record[id] !== 'boolean') return null;
     state[id] = record[id];
   }
@@ -62,7 +70,27 @@ export function toggleMeasureSection(
   state: MeasureSectionState,
   id: MeasureSectionId,
 ): MeasureSectionState {
-  return { ...state, [id]: !state[id] };
+  const next = { ...state, [id]: !state[id] };
+  // Accordion discipline (maintainer 2026-12-21: the right panel
+  // was an endless scroll): at most two sections open; opening a
+  // third closes the earliest other section in workflow order.
+  if (next[id]) {
+    const openOthers = MEASURE_SECTIONS.filter((other) => other !== id && next[other]);
+    for (const other of openOthers.slice(0, openOthers.length - 1)) {
+      next[other] = false;
+    }
+  }
+  return next;
+}
+
+export function detectSummary(detectedTrackCount: number): SectionSummary {
+  if (detectedTrackCount === 0) return { key: 'measure.summaryNoDetection' };
+  return {
+    key: detectedTrackCount === 1
+      ? 'measure.summaryOneDetected'
+      : 'measure.summaryDetected',
+    params: { count: detectedTrackCount },
+  };
 }
 
 export interface SectionSummary {

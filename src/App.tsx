@@ -191,10 +191,11 @@ import {
   saveWorkspace,
 } from './platform/libraryStore';
 import { LibraryView } from './ui/library';
-import { MeasureSection } from './ui/measureSection';
+import { MeasureSection, PanelSubsection } from './ui/measureSection';
 import {
   calibrationSummary,
   chartsSummary,
+  detectSummary,
   defaultMeasureSections,
   measureSummary,
   parseMeasureSections,
@@ -933,6 +934,26 @@ export default function App() {
         return null;
       }
     });
+  /** Detection subsections (Method/Parameters/Results), persisted. */
+  const [detectGroups, setDetectGroups] = useState<{ method: boolean; params: boolean; results: boolean }>(() => {
+    try {
+      const raw = storageGet('kinetika-detect-groups-v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        return {
+          method: parsed.method !== false,
+          params: parsed.params === true,
+          results: parsed.results !== false,
+        };
+      }
+    } catch { /* fall through to defaults */ }
+    return { method: true, params: false, results: true };
+  });
+  const toggleDetectGroup = (id: 'method' | 'params' | 'results') => {
+    const next = { ...detectGroups, [id]: !detectGroups[id] };
+    setDetectGroups(next);
+    try { storageSet('kinetika-detect-groups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
+  };
   const [recentVideos, setRecentVideos] = useState<RecentVideo[]>(() => loadRecentVideos());
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>(() =>
     loadRecentProjects(),
@@ -8827,8 +8848,174 @@ export default function App() {
                 </p>
               )}
               <p className="hint-text">{t('tracks.keysHint')}</p>
+            </div>
+            {activeBundle.tracks.length === 0 ? (
+              <div className="measure-empty">
+                <p className="hint-text">{t('measure.emptyTrackNext')}</p>
+                <button type="button" className="primary" disabled={!activeSource} onClick={createTrack}>
+                  {t('tracks.new')}
+                </button>
+              </div>
+            ) : (
+              <ul className="annotation-list track-list">
+                {pinBallTracksFirst(activeBundle.tracks)
+                  .filter((track) => !ballOnlyView || isBallTrack(track))
+                  .map((track) => {
+                  const kinematics = trackKinematics(track, homography, {
+                    smoothingWindow,
+                    lineScale: activeLineScaleOptions,
+                    planeSize: plane,
+                  });
+                  const finiteSpeeds = kinematics
+                    .map((point) => point.speed)
+                    .filter(Number.isFinite);
+                  const maxSpeed = finiteSpeeds.length > 0 ? Math.max(...finiteSpeeds) : null;
+                  const invalidCount = kinematics.filter(
+                    (point) => point.planeValidity === 'invalid',
+                  ).length;
+                  const length = trackPathLength(
+                    track, homography, smoothingWindow, activeLineScaleOptions, plane,
+                  );
+                  return (
+                    <li
+                      key={track.id}
+                      className={[
+                        track.id === activeBundle.selectedTrackId ? 'selected' : '',
+                        isBallTrack(track) ? 'ball-track' : '',
+                      ].join(' ').trim()}
+                    >
+                      <button
+                        type="button"
+                        className="annotation-jump"
+                        onClick={() => {
+                          updateBundle(activePane, (bundle) => ({
+                            ...bundle,
+                            selectedTrackId: track.id,
+                          }));
+                          selectTool('track');
+                        }}
+                      >
+                        {isBallTrack(track) ? (
+                          <span
+                            className="ball-dot"
+                            style={{ background: track.color }}
+                            aria-label={t('detect.classNameBall')}
+                            role="img"
+                          />
+                        ) : (
+                          <span
+                            className="annotation-dot"
+                            style={{ background: track.color }}
+                          />
+                        )}
+                        <span className="track-meta">
+                          {track.name} - {t('tracks.samples', { count: track.samples.length })}
+                          {track.samples.length >= 2 &&
+                            ` - ${t('tracks.pathLength', {
+                              length: `${length.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitMeters' : 'tracks.unitNormalized')}`,
+                            })} - ${
+                              maxSpeed === null
+                                ? t('tracks.maxSpeedInvalid')
+                                : t('tracks.maxSpeed', {
+                                    speed: `${maxSpeed.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
+                                  })
+                            }`}
+                        </span>
+                      </button>
+                      <input
+                        type="checkbox"
+                        checked={track.visible}
+                        aria-label={t('tracks.visible')}
+                        title={t('tracks.visible')}
+                        onChange={(e) =>
+                          updateTrack(track.id, (current) => ({
+                            ...current,
+                            visible: e.target.checked,
+                          }))
+                        }
+                      />
+                      <input
+                        type="color"
+                        value={track.color}
+                        aria-label={t('tools.color')}
+                        onChange={(e) =>
+                          updateTrack(track.id, (current) => ({
+                            ...current,
+                            color: e.target.value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        aria-label={t('tracks.delete')}
+                        title={t('tracks.delete')}
+                        onClick={() => {
+                          pushHistory(activePane);
+                          updateBundle(activePane, (bundle) => ({
+                            ...bundle,
+                            tracks: bundle.tracks.filter((item) => item.id !== track.id),
+                            angles: bundle.angles.filter(
+                              (angle) =>
+                                angle.vertexTrackId !== track.id &&
+                                angle.armATrackId !== track.id &&
+                                angle.armBTrackId !== track.id,
+                            ),
+                            segments: bundle.segments.filter(
+                              (segment) =>
+                                segment.fromTrackId !== track.id &&
+                                segment.toTrackId !== track.id,
+                            ),
+                            selectedTrackId:
+                              bundle.selectedTrackId === track.id
+                                ? null
+                                : bundle.selectedTrackId,
+                          }));
+                        }}
+                      >
+                        ×
+                      </button>
+                      {invalidCount > 0 && (
+                        <p className="hint-text plane-invalid-warning" role="note">
+                          {t('tracks.planeInvalid', { count: invalidCount })}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {selectedTrack && (
+              <div className="tool-options">
+                <input
+                  type="text"
+                  value={selectedTrack.name}
+                  aria-label={t('tracks.rename')}
+                  placeholder={t('tracks.rename')}
+                  onChange={(e) =>
+                    updateTrack(selectedTrack.id, (current) => ({
+                      ...current,
+                      name: e.target.value,
+                    }))
+                  }
+                />
+              </div>
+            )}
+          </MeasureSection>
+          <MeasureSection
+            title={t('measure.stepDetect')}
+            subtitle={t('measure.stepDetectSub')}
+            summary={(() => {
+              const summary = detectSummary(
+                activeBundle.tracks.filter((track) => track.kind === 'ball' || track.kind === 'person').length,
+              );
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.detect}
+            onToggle={() => toggleMeasureStep('detect')}
+          >
+            <div className="group">
               <div className="detect-panel">
-                <h4>{t('detect.title')}</h4>
+                <PanelSubsection title={t('detect.groupMethod')} open={detectGroups.method} onToggle={() => toggleDetectGroup('method')}>
                 <p className="hint-text">{t('detect.hint')}</p>
                 <label className="field">
                   {t('detect.method')}
@@ -8880,6 +9067,8 @@ export default function App() {
                     </label>
                   </>
                 )}
+                </PanelSubsection>
+                <PanelSubsection title={t('detect.groupParams')} open={detectGroups.params} onToggle={() => toggleDetectGroup('params')}>
                 {detectModelName ? (
                   <p className="hint-text" role="status">
                     {detectProvider
@@ -9038,6 +9227,7 @@ export default function App() {
                   <input type="checkbox" checked={detectTiling} onChange={(e) => setDetectTiling(e.target.checked)} />
                   {t('detect.tiling')}
                 </label>
+                </PanelSubsection>
                 <button
                   type="button"
                   className={detectBusy ? 'active' : 'primary'}
@@ -9056,6 +9246,7 @@ export default function App() {
                     })}
                   </p>
                 )}
+                <PanelSubsection title={t('detect.groupResults')} open={detectGroups.results} onToggle={() => toggleDetectGroup('results')}>
                 {detectDiagnostics && (
                   <>
                     <p className="hint-text" role="status">
@@ -9176,163 +9367,24 @@ export default function App() {
                                 confidence: track.flight.meanConfidence.toFixed(2),
                               })
                             : track.name}
+                          {(track.flight?.segments ?? []).map((segment, index) => (
+                            <span key={index} className="ball-segment-line">
+                              {t('detect.ballSegmentLine', {
+                                index: index + 1,
+                                points: segment.measuredPoints,
+                                duration: segment.durationSeconds.toFixed(2),
+                                residual: segment.residualPx.toFixed(1),
+                                confidence: segment.meanConfidence.toFixed(2),
+                              })}
+                            </span>
+                          ))}
                         </button>
                       ))}
                   </div>
                 )}
+                </PanelSubsection>
               </div>
             </div>
-            {activeBundle.tracks.length === 0 ? (
-              <div className="measure-empty">
-                <p className="hint-text">{t('measure.emptyTrackNext')}</p>
-                <button type="button" className="primary" disabled={!activeSource} onClick={createTrack}>
-                  {t('tracks.new')}
-                </button>
-              </div>
-            ) : (
-              <ul className="annotation-list track-list">
-                {pinBallTracksFirst(activeBundle.tracks)
-                  .filter((track) => !ballOnlyView || isBallTrack(track))
-                  .map((track) => {
-                  const kinematics = trackKinematics(track, homography, {
-                    smoothingWindow,
-                    lineScale: activeLineScaleOptions,
-                    planeSize: plane,
-                  });
-                  const finiteSpeeds = kinematics
-                    .map((point) => point.speed)
-                    .filter(Number.isFinite);
-                  const maxSpeed = finiteSpeeds.length > 0 ? Math.max(...finiteSpeeds) : null;
-                  const invalidCount = kinematics.filter(
-                    (point) => point.planeValidity === 'invalid',
-                  ).length;
-                  const length = trackPathLength(
-                    track, homography, smoothingWindow, activeLineScaleOptions, plane,
-                  );
-                  return (
-                    <li
-                      key={track.id}
-                      className={[
-                        track.id === activeBundle.selectedTrackId ? 'selected' : '',
-                        isBallTrack(track) ? 'ball-track' : '',
-                      ].join(' ').trim()}
-                    >
-                      <button
-                        type="button"
-                        className="annotation-jump"
-                        onClick={() => {
-                          updateBundle(activePane, (bundle) => ({
-                            ...bundle,
-                            selectedTrackId: track.id,
-                          }));
-                          selectTool('track');
-                        }}
-                      >
-                        {isBallTrack(track) ? (
-                          <span
-                            className="ball-dot"
-                            style={{ background: track.color }}
-                            aria-label={t('detect.classNameBall')}
-                            role="img"
-                          />
-                        ) : (
-                          <span
-                            className="annotation-dot"
-                            style={{ background: track.color }}
-                          />
-                        )}
-                        <span className="track-meta">
-                          {track.name} - {t('tracks.samples', { count: track.samples.length })}
-                          {track.samples.length >= 2 &&
-                            ` - ${t('tracks.pathLength', {
-                              length: `${length.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitMeters' : 'tracks.unitNormalized')}`,
-                            })} - ${
-                              maxSpeed === null
-                                ? t('tracks.maxSpeedInvalid')
-                                : t('tracks.maxSpeed', {
-                                    speed: `${maxSpeed.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
-                                  })
-                            }`}
-                        </span>
-                      </button>
-                      <input
-                        type="checkbox"
-                        checked={track.visible}
-                        aria-label={t('tracks.visible')}
-                        title={t('tracks.visible')}
-                        onChange={(e) =>
-                          updateTrack(track.id, (current) => ({
-                            ...current,
-                            visible: e.target.checked,
-                          }))
-                        }
-                      />
-                      <input
-                        type="color"
-                        value={track.color}
-                        aria-label={t('tools.color')}
-                        onChange={(e) =>
-                          updateTrack(track.id, (current) => ({
-                            ...current,
-                            color: e.target.value,
-                          }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        aria-label={t('tracks.delete')}
-                        title={t('tracks.delete')}
-                        onClick={() => {
-                          pushHistory(activePane);
-                          updateBundle(activePane, (bundle) => ({
-                            ...bundle,
-                            tracks: bundle.tracks.filter((item) => item.id !== track.id),
-                            angles: bundle.angles.filter(
-                              (angle) =>
-                                angle.vertexTrackId !== track.id &&
-                                angle.armATrackId !== track.id &&
-                                angle.armBTrackId !== track.id,
-                            ),
-                            segments: bundle.segments.filter(
-                              (segment) =>
-                                segment.fromTrackId !== track.id &&
-                                segment.toTrackId !== track.id,
-                            ),
-                            selectedTrackId:
-                              bundle.selectedTrackId === track.id
-                                ? null
-                                : bundle.selectedTrackId,
-                          }));
-                        }}
-                      >
-                        ×
-                      </button>
-                      {invalidCount > 0 && (
-                        <p className="hint-text plane-invalid-warning" role="note">
-                          {t('tracks.planeInvalid', { count: invalidCount })}
-                        </p>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {selectedTrack && (
-              <div className="tool-options">
-                <input
-                  type="text"
-                  value={selectedTrack.name}
-                  aria-label={t('tracks.rename')}
-                  placeholder={t('tracks.rename')}
-                  onChange={(e) =>
-                    updateTrack(selectedTrack.id, (current) => ({
-                      ...current,
-                      name: e.target.value,
-                    }))
-                  }
-                />
-              </div>
-            )}
           </MeasureSection>
           <MeasureSection
             title={t('measure.stepMeasure')}

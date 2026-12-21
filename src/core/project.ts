@@ -346,6 +346,27 @@ function parseTrack(value: unknown): Track | null {
         residualPx: value.flight.residualPx,
         meanConfidence: Math.min(1, Math.max(0, value.flight.meanConfidence)),
         gravityPx: value.flight.gravityPx,
+        ...(Array.isArray(value.flight.segments)
+          ? {
+              segments: value.flight.segments
+                .filter(
+                  (seg): seg is Record<string, unknown> =>
+                    isRecord(seg) &&
+                    typeof seg.measuredPoints === 'number' &&
+                    typeof seg.durationSeconds === 'number' &&
+                    typeof seg.residualPx === 'number' &&
+                    typeof seg.meanConfidence === 'number' &&
+                    typeof seg.gravityPx === 'number',
+                )
+                .map((seg) => ({
+                  measuredPoints: seg.measuredPoints as number,
+                  durationSeconds: seg.durationSeconds as number,
+                  residualPx: seg.residualPx as number,
+                  meanConfidence: Math.min(1, Math.max(0, seg.meanConfidence as number)),
+                  gravityPx: seg.gravityPx as number,
+                })),
+            }
+          : {}),
       }
     : undefined;
   return {

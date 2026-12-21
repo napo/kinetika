@@ -42,3 +42,32 @@ export function MeasureSection(props: MeasureSectionProps) {
     </section>
   );
 }
+
+export interface PanelSubsectionProps {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}
+
+/**
+ * Collapsible group inside a Measure section (detection Method /
+ * Parameters / Results), so opening a section no longer means
+ * scrolling through every control it owns.
+ */
+export function PanelSubsection(props: PanelSubsectionProps) {
+  return (
+    <div className="panel-subsection">
+      <button
+        type="button"
+        className="panel-subsection-head"
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+      >
+        <span>{props.title}</span>
+        <span aria-hidden="true">{props.open ? '▾' : '▸'}</span>
+      </button>
+      {props.open && <div className="panel-subsection-body">{props.children}</div>}
+    </div>
+  );
+}

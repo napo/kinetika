@@ -41,6 +41,12 @@ export interface BallFlightInfo {
   meanConfidence: number;
   /** Fitted gravity coefficient a in y = a t^2 + b t + c (px/s^2). */
   gravityPx: number;
+  /**
+   * Per-flight diagnostics when several parabolic segments (one
+   * per touch) are stitched into a single Ball track; the fields
+   * above are then the measured-point-weighted aggregate.
+   */
+  segments?: BallFlightInfo[];
 }
 
 export interface Track {

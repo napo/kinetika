@@ -53,7 +53,7 @@ export interface BallMotionOptions {
   maxBallPx?: number;
   /** Minimum measured samples for a segment to be kept. */
   minSamples?: number;
-  /** Maximum parabolic segments extracted (bounces/touches). */
+  /** Maximum parabolic segments extracted (bounces/touches). Default 6: a rally is several flights, not one. */
   maxSegments?: number;
 }
 
@@ -499,6 +499,7 @@ function collectInliers(
       score += 1 + best.score - bestDistance / (tolerancePx * 2);
     }
   }
+  inliers.sort((a, b) => a.time - b.time);
   return {
     inliers,
     residualPx: inliers.length > 0 ? Math.sqrt(residualSum / inliers.length) : Infinity,
@@ -506,11 +507,25 @@ function collectInliers(
   };
 }
 
+interface SegmentSearchOptions {
+  minSpan?: number;
+  /**
+   * Endpoints (analysis px) of already accepted flights. A
+   * continuation segment (the flight after a touch) must start or
+   * end near one of them in time and space: the ball leaves the
+   * setter's hands where the previous flight arrived. This lets
+   * continuation segments use fewer points without opening the
+   * door to unrelated clutter parabolas elsewhere in the frame.
+   */
+  adjacentTo?: readonly { time: number; x: number; y: number }[];
+}
+
 function findSegment(
   byFrame: readonly (readonly PxCandidate[])[],
   analysisWidth: number,
   tolerancePx: number,
   minSamples: number,
+  search: SegmentSearchOptions = {},
 ): { fit: SegmentFit | null; nearMiss: BallNearMiss | null } {
   const all = byFrame.flat();
   if (all.length < minSamples) return { fit: null, nearMiss: null };
@@ -534,7 +549,18 @@ function findSegment(
     const firstTime = (inliers[0] as PxCandidate).time;
     const lastTime = (inliers[inliers.length - 1] as PxCandidate).time;
     const span = lastTime - firstTime;
-    if (span < 0.25) return;
+    if (span < (search.minSpan ?? 0.25)) return;
+    if (search.adjacentTo && search.adjacentTo.length > 0) {
+      const ends = [inliers[0] as PxCandidate, inliers[inliers.length - 1] as PxCandidate];
+      const adjacent = ends.some((end) =>
+        (search.adjacentTo as readonly { time: number; x: number; y: number }[]).some(
+          (anchor) =>
+            Math.abs(end.time - anchor.time) <= 1.2 &&
+            Math.hypot(end.x - anchor.x, end.y - anchor.y) <= 0.3 * analysisWidth,
+        ),
+      );
+      if (!adjacent) return;
+    }
     // Acceptance gates, recalibrated 2026-12-21 after the tightened
     // set rejected everything on the real loop (552 candidates, 0
     // flights): a real ball at 15 samples/s is occluded by players,
@@ -614,6 +640,37 @@ function findSegment(
       }
       return;
     }
+    // Direction sanity: a parabola arc is nearly time-symmetric,
+    // so sparse clutter can form the same arc traversed in the
+    // WRONG direction (maintainer 2026-12-21: flight drawn
+    // left-to-right ending at the setter, real ball exited the
+    // setter right-to-left). If the time-mirrored arc explains
+    // the candidates clearly better, this candidate is the
+    // mirrored false flight; the true direction is found on its
+    // own triple. Also verify endpoint displacement agrees with
+    // the fitted horizontal velocity sign vs timestamps.
+    const displacementX =
+      (inliers[inliers.length - 1] as PxCandidate).x - (inliers[0] as PxCandidate).x;
+    if (Math.abs(parabola.vx) > 0.03 * analysisWidth &&
+        Math.sign(displacementX) !== Math.sign(parabola.vx)) {
+      return;
+    }
+    const tMid = (firstTime + lastTime) / 2 - parabola.t0;
+    // Mirrored arc y'(t) = y(2*tMid - t), x'(t) = x(2*tMid - t)
+    // expanded in t relative to parabola.t0.
+    const mirrored: Parabola = {
+      vx: -parabola.vx,
+      x0: parabola.x0 + 2 * parabola.vx * tMid,
+      a: parabola.a,
+      b: -(4 * parabola.a * tMid + parabola.b),
+      c: 4 * parabola.a * tMid * tMid + 2 * parabola.b * tMid + parabola.c,
+      t0: parabola.t0,
+    };
+    const mirrorFit = collectInliers(mirrored, byFrame, tolerancePx);
+    if (mirrorFit.inliers.length >= inliers.length + 2 &&
+        mirrorFit.score > score * 1.2) {
+      return;
+    }
     const adjusted = score * (0.6 + 0.4 * spread);
     if (!best || adjusted > best.score) {
       best = { parabola, inliers, residualPx, score: adjusted };
@@ -679,7 +736,7 @@ export function detectBallMotion(
   const minBallPx = options.minBallPx ?? 6;
   const maxBallPx = options.maxBallPx ?? 42;
   const minSamples = options.minSamples ?? 6;
-  const maxSegments = options.maxSegments ?? 3;
+  const maxSegments = options.maxSegments ?? 6;
 
   const sorted = [...frames].sort((a, b) => a.time - b.time);
   if (sorted.length < 3) {
@@ -728,21 +785,38 @@ export function detectBallMotion(
   const candidateCount = byFrame.reduce((sum, list) => sum + list.length, 0);
   const tolerancePx = Math.max(7, maxDiamAnalysis * 0.55);
 
-  // Extract more candidate segments than kept, then rank by
-  // quality: extraction order favors long segments, and on the
-  // maintainer's loop three long false flights filled the cap
-  // before the shorter true flight was even considered.
+  // Multi-flight completion: extract the best flight first, then
+  // keep extracting the flights after each touch (direction
+  // change) up to maxSegments. Continuation segments may be
+  // shorter (a quick set or a deflection has few measured points)
+  // but must be adjacent in time/space to an accepted flight, so
+  // lowering the point floor does not admit unrelated clutter.
+  // Maintainer 2026-12-21: one flight to the setter's hands was
+  // found (7 points, residual 4.7px, confidence 0.81) and the
+  // rest of the rally was simply not drawn.
   const extracted: BallSegment[] = [];
+  const anchors: { time: number; x: number; y: number }[] = [];
   let nearMiss: BallNearMiss | null = null;
-  for (let s = 0; s < maxSegments + 3; s++) {
-    const found = findSegment(byFrame, analysisWidth, tolerancePx, minSamples);
+  for (let s = 0; s < maxSegments; s++) {
+    const continuation = extracted.length > 0;
+    const found = findSegment(
+      byFrame,
+      analysisWidth,
+      tolerancePx,
+      continuation ? Math.max(4, minSamples - 2) : minSamples,
+      continuation ? { minSpan: 0.18, adjacentTo: anchors } : {},
+    );
     const fit = found.fit;
     if (!fit) {
-      // Only the first failure matters: if no segment was extracted
-      // at all, its near miss is the tuning signal.
       if (extracted.length === 0) nearMiss = found.nearMiss;
       break;
     }
+    const firstInlier = fit.inliers[0] as PxCandidate;
+    const lastInlier = fit.inliers[fit.inliers.length - 1] as PxCandidate;
+    anchors.push(
+      { time: firstInlier.time, x: firstInlier.x, y: firstInlier.y },
+      { time: lastInlier.time, x: lastInlier.x, y: lastInlier.y },
+    );
     const fitQuality = Math.max(0, 1 - fit.residualPx / tolerancePx);
     const measured: TrackSample[] = fit.inliers.map((candidate) => ({
       time: candidate.time,
@@ -766,18 +840,12 @@ export function detectBallMotion(
             (measured[0] as TrackSample).time
           : 0,
     });
-    // Remove this segment's inliers so the next bounce/touch can
-    // be found as its own parabola.
     const used = new Set(fit.inliers);
     byFrame = byFrame.map((list) => list.filter((candidate) => !used.has(candidate)));
   }
-  const quality = (segment: BallSegment): number =>
-    segment.meanConfidence * (0.5 + 0.5 * Math.min(1, segment.measuredPoints / 18)) -
-    Math.min(0.3, segment.residualPx / 40);
-  const segments = extracted
-    .sort((a, b) => quality(b) - quality(a))
-    .slice(0, maxSegments)
-    .sort((a, b) => ((a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0)));
+  const segments = extracted.sort(
+    (a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0),
+  );
   const totalInliers = segments.reduce(
     (sum, segment) => sum + segment.measuredPoints, 0,
   );
@@ -850,26 +918,82 @@ export function ballMotionCandidates(
   return out;
 }
 
-/** Turn motion ball segments into editable Kinetika tracks. */
+/**
+ * Turn motion ball segments into ONE editable Ball track: a rally
+ * is one ball with several flights (touch = direction change), so
+ * segments are stitched in time order. Gaps between segments are
+ * filled with flagged low-confidence 'interpolated' samples (the
+ * touch itself is rarely measured); per-segment diagnostics ride
+ * along in flight.segments so the panel can list every flight.
+ */
 export function motionSegmentsToTracks(
   segments: readonly BallSegment[],
   nameFor: (index: number) => string,
 ): Track[] {
-  return segments.map((segment, i) => ({
+  if (segments.length === 0) return [];
+  const ordered = [...segments].sort(
+    (a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0),
+  );
+  const samples: TrackSample[] = [];
+  for (const segment of ordered) {
+    const previous = samples[samples.length - 1];
+    const first = segment.samples[0];
+    if (previous && first && first.time > previous.time) {
+      const gap = first.time - previous.time;
+      if (gap <= 2) {
+        // Flagged gap fill across the touch, ~30 samples/s max.
+        const steps = Math.min(60, Math.max(1, Math.round(gap * 30)));
+        for (let i = 1; i < steps; i++) {
+          const ratio = i / steps;
+          samples.push({
+            time: previous.time + gap * ratio,
+            point: {
+              x: previous.point.x + (first.point.x - previous.point.x) * ratio,
+              y: previous.point.y + (first.point.y - previous.point.y) * ratio,
+            },
+            source: 'interpolated',
+            confidence: 0.1,
+          });
+        }
+      }
+    }
+    for (const sample of segment.samples) {
+      const last = samples[samples.length - 1];
+      if (last && Math.abs(last.time - sample.time) < 1e-6) {
+        if (sample.source === 'auto') samples[samples.length - 1] = sample;
+        continue;
+      }
+      samples.push(sample);
+    }
+  }
+  samples.sort((a, b) => a.time - b.time);
+  const measuredPoints = ordered.reduce((sum, seg) => sum + seg.measuredPoints, 0);
+  const weighted = (pick: (seg: BallSegment) => number): number =>
+    measuredPoints > 0
+      ? ordered.reduce((sum, seg) => sum + pick(seg) * seg.measuredPoints, 0) / measuredPoints
+      : 0;
+  const firstTime = samples[0]?.time ?? 0;
+  const lastTime = samples[samples.length - 1]?.time ?? firstTime;
+  return [{
     id: newTrackId(),
-    name: nameFor(i + 1),
-    // Ball-only palette, never shared with person tracks, so the
-    // flight is identifiable at a glance among person trajectories.
-    color: BALL_TRACK_COLORS[i % BALL_TRACK_COLORS.length] as string,
+    name: nameFor(1),
+    color: BALL_TRACK_COLORS[0] as string,
     visible: true,
-    samples: segment.samples,
+    samples,
     kind: 'ball' as const,
     flight: {
-      measuredPoints: segment.measuredPoints,
-      durationSeconds: segment.durationSeconds,
-      residualPx: segment.residualPx,
-      meanConfidence: segment.meanConfidence,
-      gravityPx: segment.gravityPx,
+      measuredPoints,
+      durationSeconds: lastTime - firstTime,
+      residualPx: weighted((seg) => seg.residualPx),
+      meanConfidence: weighted((seg) => seg.meanConfidence),
+      gravityPx: weighted((seg) => seg.gravityPx),
+      segments: ordered.map((seg) => ({
+        measuredPoints: seg.measuredPoints,
+        durationSeconds: seg.durationSeconds,
+        residualPx: seg.residualPx,
+        meanConfidence: seg.meanConfidence,
+        gravityPx: seg.gravityPx,
+      })),
     },
-  }));
+  }];
 }

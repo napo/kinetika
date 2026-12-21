@@ -429,4 +429,99 @@ describe('motion ball detector', () => {
     expect(result.diagnostics.candidatesBeforePrefilter)
       .toBeGreaterThanOrEqual(result.diagnostics.candidates);
   });
+
+  it('completes a rally: 3 touches become 3 segments in one Ball track', () => {
+    // Maintainer 2026-12-21: flight to the setter found, rest of
+    // the rally not drawn. Three parabolic flights joined at touch
+    // points (direction changes), third flight short (5 points at
+    // 15 samples/s) — continuation extraction must still take it
+    // because it is adjacent to the accepted flight.
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    const flights = [
+      // [tStart, tEnd, x0, vx, y0, vy, a]
+      [0, 1.0, 140, 300, 320, -300, 200],
+      [1.0, 1.9, 440, 260, 220, -260, 210],
+      [1.9, 2.23, 674, -420, 156, -120, 220],
+    ] as const;
+    for (let f = 0; f <= 45; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      drawRect(data, 400, 250, 46, 150, [40, 60, 200]);
+      drawRect(data, 640, 260, 46, 145, [200, 50, 50]);
+      for (const [t0, t1, x0, vx, y0, vy, a] of flights) {
+        if (t >= t0 && t <= t1) {
+          const u = t - t0;
+          drawDisc(data, x0 + vx * u, y0 + vy * u + a * u * u, 7, [250, 215, 30]);
+        }
+      }
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, {});
+    expect(result.segments.length).toBeGreaterThanOrEqual(3);
+    const tracks = motionSegmentsToTracks(result.segments, (i) => `Ball (motion) ${i}`);
+    expect(tracks).toHaveLength(1);
+    const ball = tracks[0] as Track;
+    expect(ball.flight?.segments?.length).toBeGreaterThanOrEqual(3);
+    const measured = ball.samples.filter((x) => x.source === 'auto');
+    expect(measured.length).toBeGreaterThanOrEqual(24);
+    // Coverage spans the whole rally, not just the first flight.
+    expect((measured[measured.length - 1]?.time ?? 0)).toBeGreaterThan(2.0);
+    // Gap fill across touches is flagged, low confidence.
+    for (const sample of ball.samples) {
+      if (sample.source === 'interpolated') {
+        expect(sample.confidence).toBeLessThan(0.97);
+      }
+    }
+  });
+
+  it('right-to-left flight keeps its direction and includes setter exit', () => {
+    // Maintainer correction 2026-12-21: ball exits the setter
+    // right-to-left; drawn flight went left-to-right and the exit
+    // was missing. Flight 1 arrives at the setter (right side),
+    // flight 2 exits right-to-left. Samples must be time-ordered
+    // with x decreasing on the exit, first exit point rightmost.
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    const flights = [
+      [0, 0.9, 300, 360, 300, -280, 200],
+      [0.9, 1.9, 624, -380, 210, -300, 210],
+    ] as const;
+    for (let f = 0; f <= 36; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      drawRect(data, 600, 240, 46, 160, [40, 60, 200]);
+      for (const [t0, t1, x0, vx, y0, vy, a] of flights) {
+        if (t >= t0 && t <= t1) {
+          const u = t - t0;
+          drawDisc(data, x0 + vx * u, y0 + vy * u + a * u * u, 7, [250, 215, 30]);
+        }
+      }
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, {});
+    expect(result.segments.length).toBeGreaterThanOrEqual(2);
+    const tracks = motionSegmentsToTracks(result.segments, (i) => `Ball (motion) ${i}`);
+    expect(tracks).toHaveLength(1);
+    const measured = (tracks[0] as Track).samples.filter((x) => x.source === 'auto');
+    // Time ordering strictly increasing.
+    for (let i = 1; i < measured.length; i++) {
+      expect((measured[i] as typeof measured[number]).time)
+        .toBeGreaterThan((measured[i - 1] as typeof measured[number]).time);
+    }
+    // Exit segment: samples after the touch (t>=0.95) travel
+    // right-to-left: last x well left of first exit x.
+    const exit = measured.filter((x) => x.time >= 0.95);
+    expect(exit.length).toBeGreaterThanOrEqual(8);
+    expect((exit[exit.length - 1] as typeof exit[number]).point.x)
+      .toBeLessThan((exit[0] as typeof exit[number]).point.x - 0.25);
+    // No mirrored segment: no segment travels left-to-right after
+    // the touch.
+    for (const segment of result.segments) {
+      const seg = segment.samples.filter((x) => x.source === 'auto');
+      const first = seg[0] as typeof seg[number];
+      const last = seg[seg.length - 1] as typeof seg[number];
+      if (first.time >= 0.9) expect(last.point.x).toBeLessThan(first.point.x);
+    }
+  });
 });

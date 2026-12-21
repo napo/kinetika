@@ -146,12 +146,17 @@ tested), no download and no GPU:
    vs threshold, so tuning is data-driven instead of guesswork.
    The YOLO + moving-ball method forces person detection on
    (the panel says why): running the ball search without person
-   exclusion is never silent. More candidate segments are extracted
-   than kept and ranked by quality, so long false flights cannot
-   fill the cap before a shorter true flight is considered.
-   Bounces/touches end one segment and start the next (up to 3
-   kept). Confidence combines blob score and fit residuals;
-   measured samples are `auto`, gaps are flagged `interpolated`.
+   exclusion is never silent. Multi-flight completion: after the
+   best flight, extraction continues with the flights after each
+   touch (direction change), up to 6 segments. Continuation
+   segments may have fewer points but must be adjacent in time
+   and space to an accepted flight (the ball leaves the hands
+   where it arrived), and a direction check rejects mirrored
+   arcs — the same spatial parabola traversed the wrong way by
+   sparse clutter. Segments are stitched into one Ball track;
+   gaps across touches are flagged `interpolated` at low
+   confidence. Confidence combines blob score and fit residuals;
+   measured samples are `auto`.
    Diagnostics (candidates, flights, measured points, and per
    flight points/duration/residual/confidence) are always shown —
    zero is a reported result. Ball flights are pinned first in the
