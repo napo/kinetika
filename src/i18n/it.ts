@@ -247,6 +247,7 @@ export const it: Record<TranslationKey, string> = {
   'tracks.autoStarting': 'Auto-tracking in avvio…',
   'tracks.seedWeak': 'Attenzione: similarità del seme {similarity} bassa; il punto seme potrebbe non essere sul bersaglio.',
   'tracks.reasonLostScore': 'bersaglio perso (similarità {similarity} sotto {threshold}), correggi a mano e riparti',
+  'tracks.reasonLostGate': 'bersaglio perso (miglior match con similarità {similarity} fuori dal gate di movimento), correggi a mano e riparti',
   'tracks.reasonCaptureFailed': 'cattura del fotogramma fallita',
   'tracks.diagnostics': 'Diagnostica tracking',
   'tracks.diagnosticsLine': 'Fotogramma {frame} · similarità {similarity} · confidenza {confidence} · raggio ricerca {radius}px · centro {x}, {y} · {status}',

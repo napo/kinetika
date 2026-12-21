@@ -250,6 +250,7 @@ export const en = {
   'tracks.autoStarting': 'Auto-tracking starting…',
   'tracks.seedWeak': 'Warning: seed similarity {similarity} is low; the seed point may not be on the target.',
   'tracks.reasonLostScore': 'target lost (similarity {similarity} below {threshold}), correct manually and restart',
+  'tracks.reasonLostGate': 'target lost (best match similarity {similarity} was outside the motion gate), correct manually and restart',
   'tracks.reasonCaptureFailed': 'frame capture failed',
   'tracks.diagnostics': 'Tracking diagnostics',
   'tracks.diagnosticsLine': 'Frame {frame} · similarity {similarity} · confidence {confidence} · search radius {radius}px · centre {x}, {y} · {status}',

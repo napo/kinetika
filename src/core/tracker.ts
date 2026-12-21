@@ -402,6 +402,11 @@ export interface TrackerStep {
   predictedX: number;
   predictedY: number;
   radiusUsed: number;
+  /** Score actually required this step (re-acquisition is stricter
+   *  than the configured threshold; report this, not the setting). */
+  effectiveThreshold: number;
+  /** Why the best match was refused, null when accepted. */
+  rejectedBy: 'score' | 'gate' | null;
 }
 
 
@@ -490,14 +495,34 @@ function adaptTemplate(
   scale: number,
 ): MultiTemplate {
   void scale;
-  // Fair-match replacement (the policy Kinovea's tracker uses, adopted
+  // Fair-match update (the policy Kinovea's tracker uses, adopted
   // here): a good match keeps the reference template, avoiding drift;
   // a poor match never updates; only a fair match — appearance has
-  // changed but the target is still found — replaces the template.
+  // changed but the target is still found — updates the template.
+  // Two extra guards against the template morphing onto a player:
+  // the candidate must still resemble the seed anchor, and the new
+  // patch is blended in slowly instead of replacing the template.
   const updateThreshold = 0.8;
   if (score > updateThreshold || score < threshold) return state.template;
+  const anchorMatch = matchMulti(frame, state.anchor, x, y, 2, [1]);
+  if (!anchorMatch || anchorMatch.score < threshold - 0.08) return state.template;
   const patch = extractPatch(frame, x, y, state.template.size);
-  return patch ?? state.template;
+  if (!patch) return state.template;
+  const blend = 0.35;
+  const data = state.template.data.map((old, c) => {
+    const fresh = patch.data[c] as Float32Array;
+    const out = new Float32Array(old.length);
+    for (let i = 0; i < old.length; i++) {
+      out[i] = (old[i] as number) * (1 - blend) + (fresh[i] as number) * blend;
+    }
+    return out;
+  }) as MultiTemplate['data'];
+  const norms = data.map((channel) => {
+    let sq = 0;
+    for (const v of channel) sq += v * v;
+    return Math.sqrt(sq);
+  }) as MultiTemplate['norms'];
+  return { ...state.template, data, norms };
 }
 
 /** Advance the tracker by one observation. Pure: returns a new state. */
@@ -512,13 +537,24 @@ export function stepTracker(
   const predictedX = state.x + state.vx * dt;
   const predictedY = state.y + state.vy * dt + 0.5 * gravity * dt * dt;
   const speed = Math.hypot(state.vx, state.vy);
-  const radius = Math.round(
-    options.searchRadius +
-      speed * 0.6 +
-      state.uncertainty +
-      state.lostFrames * options.searchRadius * 0.55,
+  // Prediction gate: search only around where velocity + gravity say
+  // the target should be, not the whole configured radius. A global
+  // peak search in a 100 px window happily teleports from the ball
+  // above the net to a player's feet. The gate widens while lost so
+  // re-acquisition still happens near the coasted prediction.
+  const gateRadius = Math.min(
+    options.searchRadius * (1 + 0.35 * state.lostFrames),
+    Math.max(
+      options.searchRadius * 0.42,
+      state.template.size * 1.6,
+      speed * dt * 0.55 + options.searchRadius * 0.28 + state.uncertainty,
+    ) + state.lostFrames * options.searchRadius * 0.18,
   );
+  const radius = Math.max(8, Math.round(gateRadius));
   const match = matchMulti(frame, state.template, predictedX, predictedY, radius);
+  // Re-acquisition after loss demands a stronger score, otherwise
+  // the widening window eventually hooks onto background clutter.
+  const effectiveThreshold = options.threshold + (state.lostFrames > 0 ? 0.12 : 0);
   // Adaptive acceptance for small fast targets: a modest absolute
   // score with a clearly distinctive peak (well above the second
   // peak) is a real match even below the nominal threshold — a
@@ -527,19 +563,43 @@ export function stepTracker(
     match !== null &&
     match.score >= Math.max(0.36, options.threshold - 0.14) &&
     match.score - match.secondScore >= 0.25 &&
-    Math.hypot(match.x - predictedX, match.y - predictedY) <=
-      options.searchRadius * 0.4 + speed;
-  const accepted =
+    Math.hypot(match.x - predictedX, match.y - predictedY) <= gateRadius * 0.8;
+  const scorePass =
     match !== null &&
-    // Re-acquisition after loss demands a stronger score, otherwise
-    // the widening window eventually hooks onto background clutter.
-    (match.score >= options.threshold + (state.lostFrames > 0 ? 0.12 : 0) ||
-      (state.lostFrames === 0 && distinctive)) &&
-    // A match far from the prediction needs a stronger score: this is
-    // what stops the tracker jumping onto a similar-looking player.
-    (Math.hypot(match.x - predictedX, match.y - predictedY) <=
-      options.searchRadius + speed ||
-      match.score >= options.threshold + 0.18);
+    (match.score >= effectiveThreshold || (state.lostFrames === 0 && distinctive));
+  // Motion gates, all hard: residual from the prediction, maximum
+  // step from the last position, and maximum velocity change
+  // (acceleration). A touch can break the acceleration gate; then
+  // the tracker coasts and re-acquires instead of teleporting.
+  const residual = match ? Math.hypot(match.x - predictedX, match.y - predictedY) : Infinity;
+  const stepDistance = match ? Math.hypot(match.x - state.x, match.y - state.y) : Infinity;
+  const maxStep =
+    dt *
+    Math.min(
+      frame.width * 0.12,
+      Math.max(frame.width * 0.055, speed * 1.7 + frame.width * 0.025),
+    ) *
+    (1 + state.lostFrames * 0.5);
+  const velocityChange = match
+    ? Math.hypot(
+        (match.x - state.x) / dt - state.vx,
+        (match.y - state.y) / dt - (state.vy + gravity * dt),
+      )
+    : Infinity;
+  const maxVelocityChange =
+    Math.max(frame.width * 0.04, speed * 1.1 + frame.width * 0.02) *
+    (state.lostFrames >= 2 ? 3 : 1);
+  const gatePass =
+    match !== null &&
+    residual <= gateRadius &&
+    stepDistance <= maxStep &&
+    velocityChange <= maxVelocityChange;
+  const accepted = scorePass && gatePass;
+  const rejectedBy: TrackerStep['rejectedBy'] = accepted
+    ? null
+    : match !== null && !gatePass && match.score >= options.threshold
+      ? 'gate'
+      : 'score';
 
   if (!match || !accepted) {
     const lostFrames = state.lostFrames + 1;
@@ -565,6 +625,8 @@ export function stepTracker(
       predictedX,
       predictedY,
       radiusUsed: radius,
+      effectiveThreshold,
+      rejectedBy,
     };
   }
 
@@ -577,12 +639,20 @@ export function stepTracker(
   const beta = wasLost ? 0.25 : 0.45;
   const nextX = predictedX + alpha * residualX;
   const nextY = predictedY + alpha * residualY;
+  let nextVx = state.vx + (beta * residualX) / dt;
+  let nextVy = state.vy + gravity * dt + (beta * residualY) / dt;
+  const nextSpeed = Math.hypot(nextVx, nextVy);
+  const speedCap = frame.width * 0.12;
+  if (nextSpeed > speedCap) {
+    nextVx = (nextVx / nextSpeed) * speedCap;
+    nextVy = (nextVy / nextSpeed) * speedCap;
+  }
   const next: TrackerState = {
     ...state,
     x: nextX,
     y: nextY,
-    vx: state.vx + (beta * residualX) / dt,
-    vy: state.vy + gravity * dt + (beta * residualY) / dt,
+    vx: nextVx,
+    vy: nextVy,
     template: adaptTemplate(state, frame, match.x, match.y, match.score, options.threshold, match.scale),
     scale: match.scale,
     lostFrames: 0,
@@ -599,6 +669,8 @@ export function stepTracker(
     predictedX,
     predictedY,
     radiusUsed: radius,
+    effectiveThreshold,
+    rejectedBy,
   };
 }
 

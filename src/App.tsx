@@ -3393,6 +3393,8 @@ export default function App() {
     (pane === 'A' ? playerRef : playerRefB).current?.pause();
     let reason: AutoTrackStopReason = 'end';
     let lastScore = 0;
+    let lastEffectiveThreshold = matchThreshold;
+    let lastRejectedBy: 'score' | 'gate' | null = null;
     let currentTime = seed.time;
     const runLog: { time: number; score: number; secondScore: number; confidence: number; status: string }[] = [];
     setTrackRunLog([]);
@@ -3482,6 +3484,8 @@ export default function App() {
         tracker = step.state;
         currentTime = nextTime;
         lastScore = step.score;
+        lastEffectiveThreshold = step.effectiveThreshold;
+        lastRejectedBy = step.rejectedBy;
         if (runLog.length < 240) runLog.push({ time: nextTime, score: step.score, secondScore: step.secondScore, confidence: step.confidence, status: step.status });
         setTrackDiagnostics({
           frame: Math.round(nextTime * paneFps),
@@ -3564,10 +3568,14 @@ export default function App() {
               : reason === 'end'
                 ? t('tracks.reasonEnd')
               : reason === 'lost'
-                ? t('tracks.reasonLostScore', {
-                    similarity: lastScore.toFixed(2),
-                    threshold: matchThreshold.toFixed(2),
-                  })
+                ? lastRejectedBy === 'gate'
+                  ? t('tracks.reasonLostGate', {
+                      similarity: lastScore.toFixed(2),
+                    })
+                  : t('tracks.reasonLostScore', {
+                      similarity: lastScore.toFixed(2),
+                      threshold: lastEffectiveThreshold.toFixed(2),
+                    })
                 : reason === 'capture-failed'
                   ? t('tracks.reasonCaptureFailed')
                   : t('tracks.reasonCancelled'),

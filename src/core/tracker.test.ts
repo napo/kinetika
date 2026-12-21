@@ -33,6 +33,7 @@ function frame(
   cy: number,
   r = 9,
   occluded = false,
+  distractor: { x: number; y: number; r: number } | null = null,
 ): ColorFrame {
   const rgba = new Uint8ClampedArray(width * height * 4);
   for (let y = 0; y < height; y++) {
@@ -56,6 +57,14 @@ function frame(
       if (!occluded && dist <= r) {
         // Yellow-white ball with panel shading (motion-blur soft edge).
         const shade = 1 - (dist / r) * 0.35 + ((x + y) % 5 === 0 ? -0.18 : 0);
+        red = 245 * shade;
+        green = 205 * shade;
+        blue = 60 * shade;
+      }
+      if (distractor && Math.hypot(x - distractor.x, y - distractor.y) <= distractor.r) {
+        // Identical-looking disc far from the prediction (player feet).
+        const d = Math.hypot(x - distractor.x, y - distractor.y);
+        const shade = 1 - (d / distractor.r) * 0.35 + ((x + y) % 5 === 0 ? -0.18 : 0);
         red = 245 * shade;
         green = 205 * shade;
         blue = 60 * shade;
@@ -267,6 +276,61 @@ describe('semi-automatic tracker', () => {
     expect(planSeedPasses(51.467, { start: 51.467, end: 52.033 }, 1)).toEqual([1]);
     expect(planSeedPasses(51.75, { start: 51.467, end: 52.033 }, 1)).toEqual([1, -1]);
     expect(planSeedPasses(51.75, null, -1)).toEqual([-1]);
+  });
+
+  it('does not teleport to an identical distractor at player feet', () => {
+    // Maintainer case: seed above the net, ball visible top-centre,
+    // trajectory dove diagonally to player 13's feet. Fast ball with
+    // an identical disc far below-left must never win the match.
+    const width = 854;
+    const height = 480;
+    const feet = { x: 300, y: 420, r: 13 };
+    let state = createTracker(
+      frame(width, height, 430, 130, 6, false, feet), 430, 130, DEFAULT_TEMPLATE_SIZE,
+      { vx: -14, vy: -6 },
+    ) as TrackerState;
+    let tracked = 0;
+    for (let i = 1; i <= 12; i++) {
+      const x = 430 - i * 14;
+      const y = 130 - i * 6 + 0.35 * i * i;
+      const step = stepTracker(state, frame(width, height, x, y, 6, false, feet), {
+        searchRadius: DEFAULT_SEARCH_RADIUS,
+        threshold: 0.5,
+        gravity: 0.7,
+      });
+      state = step.state;
+      if (step.status === 'tracked' || step.status === 'reacquired') tracked++;
+      if (step.x !== null && step.y !== null) {
+        expect(Math.hypot(step.x - x, step.y - y)).toBeLessThan(6);
+        expect(Math.hypot(step.x - feet.x, step.y - feet.y)).toBeGreaterThan(120);
+      }
+    }
+    expect(tracked).toBeGreaterThanOrEqual(10);
+  });
+
+  it('reports gate rejection and the effective re-acquisition threshold', () => {
+    // Ball vanishes; only the far distractor remains. No teleport:
+    // lost steps, gate/score honesty, stricter effective threshold.
+    const width = 854;
+    const height = 480;
+    const feet = { x: 300, y: 420, r: 13 };
+    let state = createTracker(
+      frame(width, height, 430, 130, 6, false, feet), 430, 130, DEFAULT_TEMPLATE_SIZE,
+      { vx: -14, vy: -6 },
+    ) as TrackerState;
+    let sawGateOrScore = false;
+    for (let i = 1; i <= 4; i++) {
+      const step = stepTracker(
+        state,
+        frame(width, height, -100, -100, 6, false, feet),
+        { searchRadius: DEFAULT_SEARCH_RADIUS, threshold: 0.5 },
+      );
+      state = step.state;
+      expect(step.x).toBeNull();
+      if (step.rejectedBy !== null) sawGateOrScore = true;
+      if (i > 1) expect(step.effectiveThreshold).toBeCloseTo(0.62);
+    }
+    expect(sawGateOrScore).toBe(true);
   });
 
   it('adaptive ladder shrinks template and threshold only downward', () => {
