@@ -592,6 +592,29 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Completion feedback (maintainer 2026-12-21): autotracking must
+  // visibly finish — banner with summary, progress 100%, optional
+  // sound (off by default), aria-live announcement.
+  const [trackingDone, setTrackingDone] = useState<string | null>(null);
+  const [trackingSound, setTrackingSound] = useState<boolean>(() => {
+    try { return localStorage.getItem('kinetika-tracking-sound') === '1'; } catch { return false; }
+  });
+  const finishTracking = useCallback((summary: string) => {
+    setTrackingDone(summary);
+    setNotice(summary);
+    if (trackingSound) {
+      try {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(); osc.stop(ctx.currentTime + 0.4);
+      } catch { /* sound is optional */ }
+    }
+  }, [trackingSound]);
   // Packaging step: signed desktop update + web PWA update prompt.
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdate | null>(null);
   const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
@@ -3335,6 +3358,9 @@ export default function App() {
     }
     autoRunRef.current = true;
     autoCancelRef.current = false;
+    setTrackingDone(null);
+    const runStartedAt = performance.now();
+    let samplesAdded = 0;
     setAutoTracking(true);
     setNotice(t('tracks.autoStarting'));
     const path =
@@ -3493,6 +3519,7 @@ export default function App() {
             source: 'auto' as const,
             confidence: Math.max(0, Math.min(1, step.confidence)),
           };
+          samplesAdded += 1;
           updateTrack(track.id, (ct) => upsertSample(ct, sample), pane);
           lastMeasured = { time: nextTime, x: point.x, y: point.y };
         }
@@ -3504,8 +3531,11 @@ export default function App() {
       autoRunRef.current = false;
       setAutoTracking(false);
       openResultsSection();
-      setNotice(
-        t('tracks.autoDone', {
+      finishTracking(t('measure.trackingDoneSummary', {
+        tracks: 1, flights: 0,
+        samples: samplesAdded,
+        seconds: ((performance.now() - runStartedAt) / 1000).toFixed(1),
+      }) + ' ' + t('tracks.autoDone', {
           time: formatTimecode(currentTime).slice(3),
           reason:
             reason === 'end'
@@ -3524,7 +3554,7 @@ export default function App() {
   }, [
     selectedTrack, source, sourceB, autoTracking, templateSize, trackStep, fps,
     fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight, detectLoopOnly, range,
-    pushHistory, updateTrack, seekTo, seekB, t, activePane, openResultsSection,
+    pushHistory, updateTrack, seekTo, seekB, t, activePane, openResultsSection, finishTracking,
   ]);
 
 
@@ -3662,6 +3692,8 @@ export default function App() {
     const useYolo = method !== 'motion';
     const useMotion = method !== 'yolo';
     let producedResults = false;
+    const runStartedAt = performance.now();
+    setTrackingDone(null);
     setDetectBusy(true);
     detectCancelRef.current = false;
     try {
@@ -3778,6 +3810,7 @@ export default function App() {
       // track that already follows the same flight.
       let motionTracks: Track[] = [];
       let motionMeasured = 0;
+      let motionFlights = 0;
       if (useMotion) {
         const motion = detectBallMotion(motionFrames, paneFps, {
           sensitivity: detectSensitivity,
@@ -3815,6 +3848,7 @@ export default function App() {
             return compared >= 3 && distance / compared < 0.03;
           });
         });
+        motionFlights = freshSegments.length;
         motionTracks = motionSegmentsToTracks(
           freshSegments,
           (index) => t('detect.motionTrackName', { index }),
@@ -3832,7 +3866,10 @@ export default function App() {
         setFlashTrackId(motionTracks[0]?.id ?? null);
       }
       if (newTracks.length === 0) {
-        setNotice(t(useMotion && !useYolo ? 'detect.motionNone' : 'detect.none'));
+        finishTracking(t('measure.trackingDoneSummary', {
+          tracks: 0, flights: 0, samples: 0,
+          seconds: ((performance.now() - runStartedAt) / 1000).toFixed(1),
+        }) + ' ' + t(useMotion && !useYolo ? 'detect.motionNone' : 'detect.none'));
         return;
       }
       pushHistory(pane);
@@ -3873,10 +3910,9 @@ export default function App() {
         (sum, entry) => sum + entry.samples.filter((s) => s.source === 'auto').length,
         0,
       ) + motionMeasured;
-      setNotice(t('detect.done', {
-        tracks: newTracks.length,
-        samples: measured,
-        events: events.length,
+      finishTracking(t('measure.trackingDoneSummary', {
+        tracks: newTracks.length, flights: motionFlights, samples: measured,
+        seconds: ((performance.now() - runStartedAt) / 1000).toFixed(1),
       }));
     } catch (error) {
       setNotice(t('detect.failed', { reason: detectErrorReason(error) }));
@@ -3890,7 +3926,7 @@ export default function App() {
     durationB, fps, fpsB, detectLoopOnly, range, detectSampleFps,
     detectPeople, detectBall, detectThreshold, detectTiling, detectMinSamples, detectInputSize,
     detectSensitivity, detectMinBallPx, detectMaxBallPx, activeBundle.tracks.length,
-    pushHistory, updateBundle, detectErrorReason, t, openResultsSection,
+    pushHistory, updateBundle, detectErrorReason, t, openResultsSection, finishTracking,
   ]);
 
   // --- Phase 9b: style presets, custom tools, KVA import ------------------
@@ -9332,6 +9368,18 @@ export default function App() {
             {trackMode === 'select' && !selectedTrack && (
               <p className="hint-text">{t('measure.seedHint')}</p>
             )}
+            {trackingDone && !detectBusy && !autoTracking && (
+              <>
+                <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={100} aria-label={t('measure.trackingDone')}>
+                  <span style={{ width: '100%' }} />
+                </div>
+                <p className="hint-text" role="status" aria-live="polite">{trackingDone}</p>
+              </>
+            )}
+            <label className="field">
+              <input type="checkbox" checked={trackingSound} onChange={(e) => { setTrackingSound(e.target.checked); try { localStorage.setItem('kinetika-tracking-sound', e.target.checked ? '1' : '0'); } catch { /* best effort */ } }} />
+              {t('measure.trackingSound')}
+            </label>
             {detectBusy && detectProgress && (
               <>
                 <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={detectProgress.total} aria-valuenow={detectProgress.done}>
@@ -10900,7 +10948,16 @@ export default function App() {
           {error}
         </div>
       )}
-      {notice && (
+      {trackingDone && (
+        <div className="notice tracking-done-banner" role="status" aria-live="polite">
+          {trackingDone}{' '}
+          <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={100} aria-label={t('measure.trackingDone')}>
+            <span style={{ width: '100%' }} />
+          </div>
+          <button type="button" onClick={() => setTrackingDone(null)} aria-label={t('measure.dismiss')}>×</button>
+        </div>
+      )}
+      {notice && !trackingDone && (
         <div className="notice" role="status">
           {notice}
         </div>

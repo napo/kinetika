@@ -879,3 +879,5 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
   .sidepanel-shell.overlay { position: static; box-shadow: none; }
   .sidepanel-spacer, .sidepanel-resize-handle { display: none; }
 }
+
+.tracking-done-banner { border: 2px solid var(--accent); font-weight: 700; }
