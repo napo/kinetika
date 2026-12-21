@@ -29,6 +29,20 @@ export interface TrackSample {
   confidence: number;
 }
 
+export type TrackKind = 'ball' | 'person' | 'generic';
+
+/** Fit diagnostics of a motion-detector ball flight, shown in the UI. */
+export interface BallFlightInfo {
+  /** Measured (source 'auto') points in the flight. */
+  measuredPoints: number;
+  durationSeconds: number;
+  /** RMS parabola fit residual in original-frame pixels. */
+  residualPx: number;
+  meanConfidence: number;
+  /** Fitted gravity coefficient a in y = a t^2 + b t + c (px/s^2). */
+  gravityPx: number;
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -36,6 +50,38 @@ export interface Track {
   visible: boolean;
   /** Sorted by time, at most one sample per time (see upsertSample). */
   samples: TrackSample[];
+  /**
+   * Semantic kind for detected tracks. Ball tracks are pinned first
+   * in the track list and drawn with a halo so a flight is never
+   * lost among person trajectories (maintainer, 2026-12-21).
+   */
+  kind?: TrackKind;
+  /** Present on motion-detector ball flights. */
+  flight?: BallFlightInfo;
+}
+
+/**
+ * Ball tracks use colors outside the person palette: hot pink first,
+ * then saturated cyan/violet variants a person track never gets.
+ */
+export const BALL_TRACK_COLORS = ['#ff2fb3', '#00e5ff', '#b388ff'] as const;
+
+/**
+ * True for ball tracks, including legacy projects saved before
+ * `kind` existed, where the localized name is the only marker
+ * ("Palla (movimento) 1", "Ball (detected) 1", ...).
+ */
+export function isBallTrack(track: Track): boolean {
+  if (track.kind) return track.kind === 'ball';
+  return /^(palla|ball)\b/i.test(track.name.trim());
+}
+
+/** Ball tracks first (stable), everything else in original order. */
+export function pinBallTracksFirst(tracks: readonly Track[]): Track[] {
+  return [
+    ...tracks.filter(isBallTrack),
+    ...tracks.filter((track) => !isBallTrack(track)),
+  ];
 }
 
 export const TRACK_COLORS = [

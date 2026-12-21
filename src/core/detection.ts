@@ -297,6 +297,8 @@ export function maxSpeedForClass(classId: number): number {
 interface OpenTrack {
   classId: number;
   samples: TrackSample[];
+  /** Detection box per sample (parallel to samples), for dedupe. */
+  boxes: Detection[];
   lastDetection: Detection;
   lastTime: number;
   missed: number;
@@ -379,6 +381,7 @@ export function associateDetections(
         source: 'auto',
         confidence: detection.confidence,
       });
+      track.boxes.push(detection);
       track.lastDetection = detection;
       track.lastTime = frame.time;
       track.missed = 0;
@@ -393,6 +396,7 @@ export function associateDetections(
           source: 'auto',
           confidence: detection.confidence,
         }],
+        boxes: [detection],
         lastDetection: detection,
         lastTime: frame.time,
         missed: 0,
@@ -413,22 +417,81 @@ export function associateDetections(
   }
   closed.push(...open);
 
+  // Dedupe simultaneous duplicates: on the maintainer's real loop
+  // (2026-12-21) association produced 19 person tracks for at most
+  // 12 players + referees — the same person split into overlapping
+  // tracks. Two same-class tracks alive at the same times whose
+  // centers stay within half a box width (or boxes overlap) are
+  // one person: keep the longer, union the samples.
+  const deduped: OpenTrack[] = [];
+  for (const track of closed.sort((a, b) => b.samples.length - a.samples.length)) {
+    const duplicateOf = deduped.find((candidate) => {
+      if (candidate.classId !== track.classId) return false;
+      const byTime = new Map(candidate.samples.map((sample, i) => [
+        sample.time, { sample, box: candidate.boxes[i] as Detection },
+      ]));
+      let common = 0;
+      let close = 0;
+      for (let i = 0; i < track.samples.length; i++) {
+        const sample = track.samples[i] as TrackSample;
+        const other = byTime.get(sample.time);
+        if (!other) continue;
+        common += 1;
+        const box = track.boxes[i] as Detection;
+        const distance = Math.hypot(
+          sample.point.x - other.sample.point.x,
+          sample.point.y - other.sample.point.y,
+        );
+        if (distance < 0.6 * Math.max(box.width, other.box.width) ||
+            iou(box, other.box) > 0.3) {
+          close += 1;
+        }
+      }
+      return common >= 3 && close / common >= 0.7;
+    });
+    if (duplicateOf) {
+      const times = new Set(duplicateOf.samples.map((sample) => sample.time));
+      track.samples.forEach((sample, i) => {
+        if (!times.has(sample.time)) {
+          duplicateOf.samples.push(sample);
+          duplicateOf.boxes.push(track.boxes[i] as Detection);
+        }
+      });
+      const order = duplicateOf.samples
+        .map((sample, i) => ({ sample, box: duplicateOf.boxes[i] as Detection }))
+        .sort((a, b) => a.sample.time - b.sample.time);
+      duplicateOf.samples = order.map((entry) => entry.sample);
+      duplicateOf.boxes = order.map((entry) => entry.box);
+      duplicateOf.lastDetection = duplicateOf.boxes[duplicateOf.boxes.length - 1] as Detection;
+      duplicateOf.lastTime = duplicateOf.samples[duplicateOf.samples.length - 1]?.time ?? duplicateOf.lastTime;
+    } else {
+      deduped.push(track);
+    }
+  }
+
   // Merge fragments: same class, non-overlapping in time, short
-  // gap, and the later fragment starts where the earlier one's
-  // motion predicts — one person briefly occluded, not two people.
+  // gap, similar box size, and the later fragment starts where the
+  // earlier one's motion predicts — one person briefly occluded,
+  // not two people. Persons get a longer gap (occlusion by the
+  // net/other players) but a tighter distance than before.
   const merged: OpenTrack[] = [];
-  for (const track of closed.sort((a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0))) {
+  for (const track of deduped.sort((a, b) => (a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0))) {
     const first = track.samples[0];
     const target = first && merged.find((candidate) => {
       if (candidate.classId !== track.classId) return false;
       const gap = first.time - candidate.lastTime;
-      if (gap <= 0 || gap > 1) return false;
+      const maxGap = track.classId === PERSON_CLASS ? 1.5 : 1;
+      if (gap <= 0 || gap > maxGap) return false;
+      const firstBox = track.boxes[0] as Detection;
+      const sizeRatio = firstBox.height / Math.max(1e-6, candidate.lastDetection.height);
+      if (sizeRatio < 0.6 || sizeRatio > 1.67) return false;
       const px = candidate.lastDetection.x + candidate.velocityX * gap;
       const py = candidate.lastDetection.y + candidate.velocityY * gap;
-      return Math.hypot(first.point.x - px, first.point.y - py) <= maxDistance;
+      return Math.hypot(first.point.x - px, first.point.y - py) <= 0.14;
     });
     if (target) {
       target.samples.push(...track.samples);
+      target.boxes.push(...track.boxes);
       target.lastDetection = track.lastDetection;
       target.lastTime = track.lastTime;
       target.velocityX = track.velocityX;
@@ -439,7 +502,23 @@ export function associateDetections(
   }
 
   return merged
-    .filter((track) => track.samples.length >= minSamples)
+    .filter((track) => {
+      // Persons need more evidence than a 2-3 sample fragment;
+      // short stationary fragments are bench/referee noise, while
+      // a long stationary track (referee) is kept.
+      const required = track.classId === PERSON_CLASS
+        ? Math.max(5, minSamples)
+        : minSamples;
+      if (track.samples.length < required) return false;
+      const first = track.samples[0] as TrackSample;
+      const last = track.samples[track.samples.length - 1] as TrackSample;
+      const travel = Math.hypot(
+        last.point.x - first.point.x,
+        last.point.y - first.point.y,
+      );
+      if (last.time - first.time < 0.5 && travel < 0.01) return false;
+      return true;
+    })
     .map((track) => ({
       classId: track.classId,
       samples: fillInterpolated(track.samples, videoFps),
@@ -494,6 +573,11 @@ export function detectionTracksToTracks(
       color: TRACK_COLORS[(colorOffset + i) % TRACK_COLORS.length] as string,
       visible: true,
       samples: entry.samples,
+      kind: entry.classId === SPORTS_BALL_CLASS
+        ? ('ball' as const)
+        : entry.classId === PERSON_CLASS
+          ? ('person' as const)
+          : ('generic' as const),
     };
   });
 }
@@ -689,6 +773,9 @@ export interface ClassDiagnostics {
   classId: number;
   count: number;
   maxConfidence: number;
+  /** Most detections of this class in a single frame. For persons
+   * this bounds plausible track counts (12 players + referees). */
+  maxSimultaneous: number;
 }
 
 export function summarizeDetections(
@@ -698,14 +785,18 @@ export function summarizeDetections(
   return classIds.map((classId) => {
     let count = 0;
     let maxConfidence = 0;
+    let maxSimultaneous = 0;
     for (const frame of frames) {
+      let inFrame = 0;
       for (const d of frame.detections) {
         if (d.classId !== classId) continue;
         count += 1;
+        inFrame += 1;
         if (d.confidence > maxConfidence) maxConfidence = d.confidence;
       }
+      maxSimultaneous = Math.max(maxSimultaneous, inFrame);
     }
-    return { classId, count, maxConfidence };
+    return { classId, count, maxConfidence, maxSimultaneous };
   });
 }
 

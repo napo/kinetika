@@ -251,8 +251,8 @@ describe('detection diagnostics and tiling', () => {
       ]},
     ];
     const summary = summarizeDetections(frames, [0, 32]);
-    expect(summary[0]).toEqual({ classId: 0, count: 2, maxConfidence: 0.9 });
-    expect(summary[1]).toEqual({ classId: 32, count: 1, maxConfidence: 0.31 });
+    expect(summary[0]).toEqual({ classId: 0, count: 2, maxConfidence: 0.9, maxSimultaneous: 2 });
+    expect(summary[1]).toEqual({ classId: 32, count: 1, maxConfidence: 0.31, maxSimultaneous: 1 });
     // Zero-ball case drives the retry hint in the UI.
     expect(summarizeDetections(frames.slice(0, 1), [32])[0]?.count).toBe(0);
   });
@@ -326,6 +326,56 @@ describe('association sanity', () => {
       { time: 0.125, detections: [person(0.51, 0.5)] },
     ];
     expect(associateDetections(frames, 30, { minSamples: 3 })).toHaveLength(0);
-    expect(associateDetections(frames, 30, { minSamples: 2 })).toHaveLength(1);
+    // Persons always need >= 5 measured samples (fragment filter):
+    // 19 tracks for 12 players was the maintainer's real result.
+    expect(associateDetections(frames, 30, { minSamples: 2 })).toHaveLength(0);
+  });
+
+  it('dedupes simultaneous duplicate person tracks', () => {
+    // Same person detected twice per frame (offset boxes), plus a
+    // second real person: 3 detections/frame, 2 people.
+    const frames: FrameDetections[] = [];
+    for (let i = 0; i < 12; i++) {
+      const t = i / 15;
+      frames.push({
+        time: t,
+        detections: [
+          person(0.3 + i * 0.01, 0.55),
+          person(0.315 + i * 0.01, 0.56),
+          person(0.75 - i * 0.008, 0.55),
+        ],
+      });
+    }
+    const tracks = associateDetections(frames, 30, { minSamples: 3 });
+    expect(tracks).toHaveLength(2);
+    const summary = summarizeDetections(frames, [0]);
+    expect(summary[0]?.maxSimultaneous).toBe(3);
+  });
+
+  it('merges person fragments across a 1.2s occlusion gap', () => {
+    const frames: FrameDetections[] = [];
+    for (let i = 0; i < 8; i++) {
+      frames.push({ time: i / 15, detections: [person(0.3 + i * 0.01, 0.55)] });
+    }
+    for (let i = 0; i < 8; i++) {
+      frames.push({ time: 1.2 + i / 15, detections: [person(0.38 + i * 0.01, 0.55)] });
+    }
+    const tracks = associateDetections(frames, 30, { minSamples: 3 });
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]?.samples.filter((x) => x.source === 'auto')).toHaveLength(16);
+  });
+
+  it('drops short stationary person fragments, keeps long ones', () => {
+    const frames: FrameDetections[] = [];
+    for (let i = 0; i < 6; i++) {
+      frames.push({ time: i / 15, detections: [person(0.9, 0.4)] });
+    }
+    // 6 samples over 0.33s, no travel: bench noise.
+    expect(associateDetections(frames, 30, { minSamples: 3 })).toHaveLength(0);
+    const long: FrameDetections[] = [];
+    for (let i = 0; i < 30; i++) {
+      long.push({ time: i / 15, detections: [person(0.9, 0.4)] });
+    }
+    expect(associateDetections(long, 30, { minSamples: 3 })).toHaveLength(1);
   });
 });

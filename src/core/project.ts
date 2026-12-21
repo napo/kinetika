@@ -334,12 +334,30 @@ function parseTrack(value: unknown): Track | null {
         .filter((s): s is TrackSample => s !== null)
         .sort((a, b) => a.time - b.time)
     : [];
+  const flight = isRecord(value.flight) &&
+      typeof value.flight.measuredPoints === 'number' &&
+      typeof value.flight.durationSeconds === 'number' &&
+      typeof value.flight.residualPx === 'number' &&
+      typeof value.flight.meanConfidence === 'number' &&
+      typeof value.flight.gravityPx === 'number'
+    ? {
+        measuredPoints: value.flight.measuredPoints,
+        durationSeconds: value.flight.durationSeconds,
+        residualPx: value.flight.residualPx,
+        meanConfidence: Math.min(1, Math.max(0, value.flight.meanConfidence)),
+        gravityPx: value.flight.gravityPx,
+      }
+    : undefined;
   return {
     id: value.id,
     name: typeof value.name === 'string' ? value.name : value.id,
     color: typeof value.color === 'string' ? value.color : '#f5a623',
     visible: value.visible !== false,
     samples,
+    ...(value.kind === 'ball' || value.kind === 'person' || value.kind === 'generic'
+      ? { kind: value.kind }
+      : {}),
+    ...(flight ? { flight } : {}),
   };
 }
 

@@ -6,8 +6,10 @@ import {
   ballMotionCandidates,
   detectBallMotion,
   downscaleRgba,
+  motionSegmentsToTracks,
   type MotionFrame,
 } from './ballMotion';
+import { isBallTrack, pinBallTracksFirst, type Track } from './tracks';
 import { PERSON_CLASS, type Detection } from './detection';
 
 const W = 854;
@@ -130,8 +132,8 @@ function syntheticScene(options: SceneOptions = {}): {
 describe('motion ball detector', () => {
   it('downscales to the analysis width and keeps small frames intact', () => {
     const big = downscaleRgba(new Uint8ClampedArray(W * H * 4), W, H);
-    expect(big.width).toBe(640);
-    expect(big.scale).toBeCloseTo(640 / W);
+    expect(big.width).toBe(768);
+    expect(big.scale).toBeCloseTo(768 / W);
     const small = downscaleRgba(new Uint8ClampedArray(320 * 240 * 4), 320, 240);
     expect(small.width).toBe(320);
     expect(small.scale).toBe(1);
@@ -230,5 +232,137 @@ describe('motion ball detector', () => {
         c.diameterPx > 4 && c.diameterPx < 42,
     );
     expect(near).toBe(true);
+  });
+
+  // Dense clutter like the maintainer's real loop (2026-12-21:
+  // 489 candidates / 46 frames, ~10 per frame): many small moving
+  // blobs at pseudo-random positions, no ball. Chance parabolas
+  // must not survive the tightened gates.
+  function clutterScene(withBall: boolean): MotionFrame[] {
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    let state = 0x1234567;
+    const rand = () => {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      return state / 0x7fffffff;
+    };
+    for (let f = 0; f < 46; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      // 12 wandering limb-like blobs, sizes 8-30px, jittery paths.
+      for (let b = 0; b < 12; b++) {
+        const cx = 60 + rand() * 730;
+        const cy = 60 + rand() * 360;
+        drawDisc(data, cx, cy, 4 + rand() * 9, b % 2 ? [20, 20, 20] : [245, 245, 245]);
+      }
+      if (withBall) {
+        drawDisc(data, 150 + 190 * t, 330 - 260 * t + 150 * t * t, 6, [250, 240, 60]);
+      }
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    return frames;
+  }
+
+  it('dense clutter without a ball yields no false flight', () => {
+    const result = detectBallMotion(clutterScene(false), 30, {});
+    expect(result.diagnostics.candidates).toBeGreaterThan(100);
+    expect(result.segments).toHaveLength(0);
+  });
+
+  it('dense clutter with a ball keeps the flight, not the clutter', () => {
+    const result = detectBallMotion(clutterScene(true), 30, {});
+    expect(result.segments.length).toBeGreaterThanOrEqual(1);
+    expect(result.segments.length).toBeLessThanOrEqual(2);
+    const segment = result.segments[0] as NonNullable<typeof result.segments[number]>;
+    expect(segment.measuredPoints).toBeGreaterThanOrEqual(10);
+    expect(segment.residualPx).toBeLessThan(10);
+    expect(segment.durationSeconds).toBeGreaterThan(0.5);
+  });
+
+  it('motion segments become pinned ball tracks with flight diagnostics', () => {
+    const { frames } = syntheticScene({ personBoxes: true });
+    const result = detectBallMotion(frames, 30, {});
+    const tracks = motionSegmentsToTracks(result.segments, (i) => `Ball (motion) ${i}`);
+    expect(tracks.length).toBeGreaterThanOrEqual(1);
+    const ball = tracks[0] as Track;
+    expect(ball.kind).toBe('ball');
+    expect(ball.color).toBe('#ff2fb3');
+    expect(ball.flight?.measuredPoints).toBeGreaterThanOrEqual(12);
+    expect(ball.flight?.residualPx).toBeLessThan(14);
+    const person: Track = {
+      id: 'p1', name: 'Persona 1 (rilevato)', color: '#40c4ff',
+      visible: true, samples: [], kind: 'person',
+    };
+    const legacyBall: Track = {
+      id: 'b0', name: 'Palla (movimento) 1', color: '#f5a623',
+      visible: true, samples: [],
+    };
+    expect(isBallTrack(person)).toBe(false);
+    expect(isBallTrack(legacyBall)).toBe(true);
+    expect(pinBallTracksFirst([person, legacyBall, ball]).map((t) => t.id))
+      .toEqual(['b0', ball.id, 'p1']);
+  });
+
+  it('rejects zigzag-around-player and slow floor-level blobs', () => {
+    // Maintainer screenshot 2026-12-21 false flights: white zigzag
+    // around a player, magenta blob creeping near the floor.
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    for (let f = 0; f < 46; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      const zigX = 500 + (f % 2 === 0 ? -34 : 34);
+      const zigY = 260 + ((f * 37) % 90) - 45;
+      drawDisc(data, zigX, zigY, 7, [245, 245, 245]);
+      drawDisc(data, 120 + 22 * t, 430, 8, [20, 20, 20]);
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, {});
+    expect(result.segments).toHaveLength(0);
+  });
+
+  it('finds a saturated yellow ball against a black band over clutter', () => {
+    // Maintainer frame 04:50.133: yellow ball ~20px against black
+    // windows, high contrast, missed while false flights passed.
+    const frames: MotionFrame[] = [];
+    let state = 0xabcdef;
+    const rand = () => {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      return state / 0x7fffffff;
+    };
+    for (let f = 0; f < 46; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(backgroundFrame());
+      // Black window band across the top.
+      for (let y = 0; y < 170; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          data[i] = 18; data[i + 1] = 20; data[i + 2] = 26; data[i + 3] = 255;
+        }
+      }
+      // Clutter below: wandering desaturated blobs (limbs/bench).
+      for (let b = 0; b < 10; b++) {
+        drawDisc(data, 60 + rand() * 730, 260 + rand() * 190,
+          5 + rand() * 8, b % 2 ? [70, 72, 75] : [210, 208, 205]);
+      }
+      // Yellow ball, 20px diameter, parabola through the black band.
+      if (t >= 0.4 && t <= 2.0) {
+        const u = t - 0.4;
+        drawDisc(data, 170 + 330 * u, 150 - 150 * u + 130 * u * u, 10, [250, 215, 30]);
+      }
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, {});
+    expect(result.segments.length).toBeGreaterThanOrEqual(1);
+    const best = [...result.segments].sort(
+      (a, b) => b.meanConfidence - a.meanConfidence,
+    )[0] as NonNullable<typeof result.segments[number]>;
+    const measured = best.samples.filter((x) => x.source === 'auto');
+    expect(measured.length).toBeGreaterThanOrEqual(14);
+    // The flight lives in the upper band, not in the clutter below.
+    const meanY = measured.reduce((sum, x) => sum + x.point.y, 0) / measured.length;
+    expect(meanY).toBeLessThan(0.38);
+    expect(best.residualPx).toBeLessThan(8);
+    expect(best.meanConfidence).toBeGreaterThan(0.6);
   });
 });

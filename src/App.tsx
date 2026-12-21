@@ -256,6 +256,8 @@ import {
   classifyPlanePoint,
   emptyTrack,
   interpolateAt,
+  isBallTrack,
+  pinBallTracksFirst,
   nudgeLastSample,
   removeLastSample,
   trackKinematics,
@@ -828,6 +830,17 @@ export default function App() {
   const [motionDiagnostics, setMotionDiagnostics] = useState<{
     candidates: number; frames: number; segments: number; inliers: number;
   } | null>(null);
+  // Ball flights must never get lost among person trajectories
+  // (maintainer, 2026-12-21: 22 tracks, ball not identifiable):
+  // ball-only view hides every non-ball track on stage and in the
+  // list; flash highlights one flight on demand from diagnostics.
+  const [ballOnlyView, setBallOnlyView] = useState(false);
+  const [flashTrackId, setFlashTrackId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!flashTrackId) return;
+    const timer = window.setTimeout(() => setFlashTrackId(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [flashTrackId]);
   const detectSessionRef = useRef<DetectionSession | null>(null);
   const detectCancelRef = useRef(false);
   const detectModelInputRef = useRef<HTMLInputElement | null>(null);
@@ -3608,7 +3621,7 @@ export default function App() {
           sensitivity: detectSensitivity,
           minBallPx: detectMinBallPx,
           maxBallPx: detectMaxBallPx,
-          minSamples: Math.max(4, detectMinSamples),
+          minSamples: Math.max(6, detectMinSamples),
         });
         setMotionDiagnostics({
           candidates: motion.diagnostics.candidates,
@@ -3641,14 +3654,19 @@ export default function App() {
         motionTracks = motionSegmentsToTracks(
           freshSegments,
           (index) => t('detect.motionTrackName', { index }),
-          activeBundle.tracks.length + yoloTracks.length,
         );
         motionMeasured = freshSegments.reduce(
           (sum, segment) => sum + segment.samples.filter((sample) => sample.source === 'auto').length,
           0,
         );
       }
-      const newTracks = [...yoloTracks, ...motionTracks];
+      // Ball flights first: pinned, selected, ball-only view on,
+      // so the maintainer sees the flight before the person crowd.
+      const newTracks = [...motionTracks, ...yoloTracks];
+      if (motionTracks.length > 0) {
+        setBallOnlyView(true);
+        setFlashTrackId(motionTracks[0]?.id ?? null);
+      }
       if (newTracks.length === 0) {
         setNotice(t(useMotion && !useYolo ? 'detect.motionNone' : 'detect.none'));
         return;
@@ -7059,6 +7077,9 @@ export default function App() {
                 }));
                 const overlayTracks = bundle.tracks.map((track) => ({
                   ...track,
+                  ...(ballOnlyView && !isBallTrack(track)
+                    ? { visible: false }
+                    : {}),
                   ...(tinted ? { color: PANE_TINT[pane] } : {}),
                   samples: track.samples.map((sample) => ({
                     ...sample,
@@ -7224,6 +7245,7 @@ export default function App() {
                             ?.metersPerPixel ?? null
                         }
                         selectedTrackId={bundle.selectedTrackId}
+                        highlightTrackId={activePane === pane ? flashTrackId : null}
                         time={paneTime}
                         trailSeconds={trailSeconds}
                         speedColor={speedColor}
@@ -9021,6 +9043,7 @@ export default function App() {
                       {t('detect.diagnostics', {
                         people: detectDiagnostics.classes.find((c) => c.classId === PERSON_CLASS)?.count ?? 0,
                         peopleMax: (detectDiagnostics.classes.find((c) => c.classId === PERSON_CLASS)?.maxConfidence ?? 0).toFixed(2),
+                        peopleSimultaneous: detectDiagnostics.classes.find((c) => c.classId === PERSON_CLASS)?.maxSimultaneous ?? 0,
                         ball: detectDiagnostics.classes.find((c) => c.classId === SPORTS_BALL_CLASS)?.count ?? 0,
                         ballMax: (detectDiagnostics.classes.find((c) => c.classId === SPORTS_BALL_CLASS)?.maxConfidence ?? 0).toFixed(2),
                         frames: detectDiagnostics.frames,
@@ -9067,6 +9090,61 @@ export default function App() {
                     {motionDiagnostics.segments === 0 && ` ${t('detect.motionNoneHint')}`}
                   </p>
                 )}
+                {activeBundle.tracks.some(isBallTrack) && (
+                  <div className="ball-flights">
+                    <label className="field ball-only-toggle">
+                      <input
+                        type="checkbox"
+                        checked={ballOnlyView}
+                        onChange={(e) => setBallOnlyView(e.target.checked)}
+                      />
+                      {t('detect.ballOnly')}
+                    </label>
+                    <p className="hint-text">{t('detect.ballFlightsHint')}</p>
+                    {pinBallTracksFirst(activeBundle.tracks)
+                      .filter(isBallTrack)
+                      .map((track) => (
+                        <button
+                          key={track.id}
+                          type="button"
+                          className="ball-flight-button"
+                          onClick={() => {
+                            updateBundle(activePane, (bundle) => ({
+                              ...bundle,
+                              selectedTrackId: track.id,
+                              tracks: bundle.tracks.map((item) =>
+                                item.id === track.id
+                                  ? { ...item, visible: true }
+                                  : item,
+                              ),
+                            }));
+                            setBallOnlyView(true);
+                            setFlashTrackId(track.id);
+                            const first = track.samples.find(
+                              (sample) => sample.source === 'auto',
+                            ) ?? track.samples[0];
+                            if (first) seekActive(first.time);
+                            selectTool('track');
+                          }}
+                        >
+                          <span
+                            className="ball-dot"
+                            style={{ background: track.color }}
+                            aria-hidden="true"
+                          />
+                          {track.flight
+                            ? t('detect.ballFlightLine', {
+                                name: track.name,
+                                points: track.flight.measuredPoints,
+                                duration: track.flight.durationSeconds.toFixed(2),
+                                residual: track.flight.residualPx.toFixed(1),
+                                confidence: track.flight.meanConfidence.toFixed(2),
+                              })
+                            : track.name}
+                        </button>
+                      ))}
+                  </div>
+                )}
               </div>
             </div>
             {activeBundle.tracks.length === 0 ? (
@@ -9078,7 +9156,9 @@ export default function App() {
               </div>
             ) : (
               <ul className="annotation-list track-list">
-                {activeBundle.tracks.map((track) => {
+                {pinBallTracksFirst(activeBundle.tracks)
+                  .filter((track) => !ballOnlyView || isBallTrack(track))
+                  .map((track) => {
                   const kinematics = trackKinematics(track, homography, {
                     smoothingWindow,
                     lineScale: activeLineScaleOptions,
@@ -9097,7 +9177,10 @@ export default function App() {
                   return (
                     <li
                       key={track.id}
-                      className={track.id === activeBundle.selectedTrackId ? 'selected' : ''}
+                      className={[
+                        track.id === activeBundle.selectedTrackId ? 'selected' : '',
+                        isBallTrack(track) ? 'ball-track' : '',
+                      ].join(' ').trim()}
                     >
                       <button
                         type="button"
@@ -9110,10 +9193,19 @@ export default function App() {
                           selectTool('track');
                         }}
                       >
-                        <span
-                          className="annotation-dot"
-                          style={{ background: track.color }}
-                        />
+                        {isBallTrack(track) ? (
+                          <span
+                            className="ball-dot"
+                            style={{ background: track.color }}
+                            aria-label={t('detect.classNameBall')}
+                            role="img"
+                          />
+                        ) : (
+                          <span
+                            className="annotation-dot"
+                            style={{ background: track.color }}
+                          />
+                        )}
                         <span className="track-meta">
                           {track.name} - {t('tracks.samples', { count: track.samples.length })}
                           {track.samples.length >= 2 &&

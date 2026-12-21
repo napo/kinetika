@@ -746,3 +746,24 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .open-url-dialog { max-width: 560px; }
 .open-url-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
 .open-url-field input { width: 100%; box-sizing: border-box; padding: 9px 11px; }
+
+/* Ball flights: unmissable among person tracks (2026-12-21). */
+.ball-dot {
+  width: 14px; height: 14px; border-radius: 50%; flex: none;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
+}
+.track-list li.ball-track {
+  border: 1px solid #ff2fb3;
+  border-radius: 8px;
+  background: rgba(255, 47, 179, 0.08);
+}
+.ball-flights { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ball-only-toggle { font-weight: 600; }
+.ball-flight-button {
+  display: flex; align-items: center; gap: 8px; text-align: left;
+  border: 1px solid #ff2fb3; border-radius: 8px;
+  background: rgba(255, 47, 179, 0.10); cursor: pointer;
+  padding: 6px 8px; font: inherit; color: inherit;
+}
+.ball-flight-button:hover { background: rgba(255, 47, 179, 0.20); }

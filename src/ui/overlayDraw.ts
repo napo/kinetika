@@ -36,6 +36,7 @@ import {
 import type { CalibrationPoint } from '../core/project';
 import {
   interpolateAt,
+  isBallTrack,
   smoothSamples,
   trackKinematics,
   type Track,
@@ -111,6 +112,8 @@ export interface OverlayScene {
   /** Visible tracks drawn as trajectories (phase 4). */
   tracks: Track[];
   selectedTrackId: string | null;
+  /** Flight to flash with a halo (diagnostics click); null = none. */
+  highlightTrackId?: string | null;
   /** Current playback time: past trail solid, future faint. */
   time: number;
   /** Trail length in seconds; 0 = whole track. */
@@ -175,7 +178,7 @@ export function drawOverlayScene(
     annotations, draft, selectedId, calibration, calibrating,
     showGrid, showMarkings = true, markingOpacity = 0.9,
     plane, preset, planeToImage, cursor,
-    tracks, selectedTrackId, time, trailSeconds, speedColor,
+    tracks, selectedTrackId, highlightTrackId = null, time, trailSeconds, speedColor,
     smoothingWindow, homography, trackedAngles = [], segments = [],
     centerOfMass = null, lineCalibration = null, lineMetersPerPixel = null,
     customTools = [], customDraft = null,
@@ -674,9 +677,23 @@ export function drawOverlayScene(
         kinematics && Number.isFinite(segmentSpeed ?? Number.NaN)
           ? speedStroke(segmentSpeed as number)
           : track.color;
-      ctx.lineWidth = (selected ? 3 : 2.2) * scale;
       const pa = px(a.point);
       const pb = px(b.point);
+      // Ball flights get a white halo under the colored line (and a
+      // wider one while flashing) so they stay readable over any
+      // court/player colors and cannot be confused with a person.
+      if (isBallTrack(track)) {
+        ctx.strokeStyle = track.id === highlightTrackId
+          ? 'rgba(255,255,255,0.95)'
+          : 'rgba(255,255,255,0.75)';
+        ctx.lineWidth = ((track.id === highlightTrackId ? 8 : 5.5)) * scale;
+        ctx.beginPath();
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+        ctx.stroke();
+        ctx.strokeStyle = track.color;
+      }
+      ctx.lineWidth = (selected || track.id === highlightTrackId ? 3.4 : 2.2) * scale;
       ctx.beginPath();
       ctx.moveTo(pa.x, pa.y);
       ctx.lineTo(pb.x, pb.y);
@@ -704,6 +721,16 @@ export function drawOverlayScene(
       }
     }
     ctx.globalAlpha = 1;
+    if (isBallTrack(track) && samples.length > 0) {
+      const first = px((samples[0] as (typeof samples)[number]).point);
+      ctx.font = `700 ${13 * scale}px system-ui, sans-serif`;
+      const label = track.name;
+      const width = ctx.measureText(label).width;
+      ctx.fillStyle = 'rgba(0,0,0,0.65)';
+      ctx.fillRect(first.x + 8 * scale, first.y - 22 * scale, width + 10 * scale, 18 * scale);
+      ctx.fillStyle = track.color;
+      ctx.fillText(label, first.x + 13 * scale, first.y - 8 * scale);
+    }
     const here = interpolateAt(samples, time);
     if (here) {
       const p = px(here);

@@ -33,7 +33,7 @@
  */
 
 import { fillInterpolated, type Detection } from './detection';
-import { TRACK_COLORS, newTrackId, type Track, type TrackSample } from './tracks';
+import { BALL_TRACK_COLORS, newTrackId, type Track, type TrackSample } from './tracks';
 
 export interface MotionFrame {
   time: number;
@@ -75,6 +75,9 @@ export interface BallSegment {
   /** Fitted gravity coefficient a in y = a t^2 + b t + c (px/s^2). */
   gravityPx: number;
   meanConfidence: number;
+  /** Measured (source 'auto') points; samples also carry fill. */
+  measuredPoints: number;
+  durationSeconds: number;
 }
 
 export interface BallMotionResult {
@@ -91,7 +94,10 @@ export interface BallMotionResult {
 }
 
 /** Analysis width cap: CPU bound, ball stays several pixels wide. */
-export const BALL_ANALYSIS_MAX_WIDTH = 640;
+// 768 (was 640): a clearly visible ~20px ball at 854px wide was
+// shrinking to ~15px and aliasing under nearest-neighbour; 768
+// keeps it ~18px for a bounded CPU cost (maintainer, 2026-12-21).
+export const BALL_ANALYSIS_MAX_WIDTH = 768;
 /** Frame cap for the median background (evenly sampled subset). */
 const BACKGROUND_MAX_FRAMES = 31;
 const MAX_CANDIDATES_PER_FRAME = 12;
@@ -123,17 +129,28 @@ export function downscaleRgba(
   return { data: out, width: w, height: h, scale };
 }
 
-function toGray(data: Uint8ClampedArray, pixels: number): Uint8Array {
+/**
+ * Grayscale + saturation (max-min channel spread). A saturated
+ * bright ball against a dark/desaturated background (yellow ball
+ * against black windows, maintainer 2026-12-21) is a huge signal
+ * in saturation even where grayscale contrast is moderate, and
+ * generic: no sport-specific color is hardcoded.
+ */
+function toGrayAndSat(
+  data: Uint8ClampedArray,
+  pixels: number,
+): { gray: Uint8Array; sat: Uint8Array } {
   const gray = new Uint8Array(pixels);
+  const sat = new Uint8Array(pixels);
   for (let i = 0; i < pixels; i++) {
     const src = i * 4;
-    gray[i] = Math.round(
-      0.299 * (data[src] as number) +
-      0.587 * (data[src + 1] as number) +
-      0.114 * (data[src + 2] as number),
-    );
+    const r = data[src] as number;
+    const g = data[src + 1] as number;
+    const b = data[src + 2] as number;
+    gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+    sat[i] = Math.max(r, g, b) - Math.min(r, g, b);
   }
-  return gray;
+  return { gray, sat };
 }
 
 /** Per-pixel median background from an evenly sampled subset. */
@@ -174,6 +191,7 @@ interface BlobStats {
   weightedY: number;
   weightSum: number;
   meanDiff: number;
+  meanSatDiff: number;
 }
 
 /**
@@ -184,6 +202,8 @@ interface BlobStats {
 function frameCandidates(
   gray: Uint8Array,
   background: Uint8Array,
+  sat: Uint8Array,
+  backgroundSat: Uint8Array,
   width: number,
   height: number,
   threshold: number,
@@ -195,7 +215,9 @@ function frameCandidates(
   const foreground = new Uint8Array(pixels);
   for (let i = 0; i < pixels; i++) {
     if (excluded && excluded[i]) continue;
-    if (Math.abs((gray[i] as number) - (background[i] as number)) > threshold) {
+    const grayDiff = Math.abs((gray[i] as number) - (background[i] as number));
+    const satDiff = Math.abs((sat[i] as number) - (backgroundSat[i] as number));
+    if (grayDiff > threshold || satDiff > threshold * 2.4) {
       foreground[i] = 1;
     }
   }
@@ -203,14 +225,14 @@ function frameCandidates(
   const stack: number[] = [];
   const results: { x: number; y: number; diameter: number; score: number }[] = [];
   const minArea = Math.PI * (minDiamAnalysis / 2) ** 2 * 0.3;
-  const maxArea = Math.PI * (maxDiamAnalysis / 2) ** 2 * 2.6;
+  const maxArea = Math.PI * (maxDiamAnalysis / 2) ** 2 * 2.0;
   const idealDiam = Math.sqrt(minDiamAnalysis * maxDiamAnalysis);
 
   for (let start = 0; start < pixels; start++) {
     if (!foreground[start] || visited[start]) continue;
     const stats: BlobStats = {
       area: 0, minX: width, maxX: 0, minY: height, maxY: 0,
-      weightedX: 0, weightedY: 0, weightSum: 0, meanDiff: 0,
+      weightedX: 0, weightedY: 0, weightSum: 0, meanDiff: 0, meanSatDiff: 0,
     };
     stack.length = 0;
     stack.push(start);
@@ -219,7 +241,9 @@ function frameCandidates(
       const index = stack.pop() as number;
       const x = index % width;
       const y = Math.floor(index / width);
-      const diff = Math.abs((gray[index] as number) - (background[index] as number));
+      const satDiff = Math.abs((sat[index] as number) - (backgroundSat[index] as number));
+      const diff = Math.abs((gray[index] as number) - (background[index] as number)) + 0.6 * satDiff;
+      stats.meanSatDiff += satDiff;
       stats.area += 1;
       stats.minX = Math.min(stats.minX, x);
       stats.maxX = Math.max(stats.maxX, x);
@@ -249,16 +273,22 @@ function frameCandidates(
     if (Math.max(boxW, boxH) > maxDiamAnalysis * 2.4) continue;
     if (Math.min(boxW, boxH) < minDiamAnalysis * 0.45) continue;
     const aspect = Math.max(boxW, boxH) / Math.min(boxW, boxH);
-    if (aspect > 3.5) continue;
+    if (aspect > 3.0) continue;
     const fill = stats.area / (boxW * boxH);
-    if (fill < 0.22) continue;
+    if (fill < 0.30) continue;
     const diameter = Math.sqrt((4 * stats.area) / Math.PI);
     const meanDiff = stats.meanDiff / stats.area;
     // Score: compactness, size near the expected range centre,
     // and contrast above the threshold.
     const sizeScore = Math.exp(-Math.abs(Math.log(diameter / idealDiam)));
     const contrastScore = Math.min(1, meanDiff / (threshold * 3));
-    const score = Math.min(1, 0.35 * fill + 0.35 * sizeScore + 0.3 * contrastScore + 0.15);
+    // Saturated compact blobs (a colored ball) rank above limb
+    // fragments of similar size and grayscale contrast.
+    const satScore = Math.min(1, (stats.meanSatDiff / stats.area) / 90);
+    const score = Math.min(
+      1,
+      0.28 * fill + 0.28 * sizeScore + 0.24 * contrastScore + 0.28 * satScore + 0.05,
+    );
     results.push({
       x: stats.weightSum > 0 ? stats.weightedX / stats.weightSum : (stats.minX + stats.maxX) / 2,
       y: stats.weightSum > 0 ? stats.weightedY / stats.weightSum : (stats.minY + stats.maxY) / 2,
@@ -280,8 +310,11 @@ function exclusionMask(
   if (!boxes || boxes.length === 0) return null;
   const mask = new Uint8Array(width * height);
   for (const box of boxes) {
-    const expandX = box.width * 0.08;
-    const expandY = box.height * 0.04;
+    // Wide margin: arms/hands just outside the YOLO box are the
+    // main false-flight source on crowded courts. A ball touching
+    // a player is lost for those frames; the parabola bridges it.
+    const expandX = box.width * 0.22;
+    const expandY = box.height * 0.10;
     const x1 = Math.max(0, Math.floor((box.x - box.width / 2 - expandX) * width));
     const x2 = Math.min(width - 1, Math.ceil((box.x + box.width / 2 + expandX) * width));
     const y1 = Math.max(0, Math.floor((box.y - box.height / 2 - expandY) * height));
@@ -450,11 +483,16 @@ function findSegment(
   // a = g/2 around 50-600; allow a wide, declared band and require
   // downward acceleration — limbs and heads rarely sustain it.
   const widthScale = analysisWidth / 854;
-  const minGravity = 15 * widthScale;
-  const maxGravity = 1800 * widthScale;
+  // Court-scale band: at 854px a full-court view puts a=g/2 near
+  // 230 px/s^2, a tight view near 500, a wide view near 120.
+  // The old 15..1800 band let slow limb arcs and noise fits pass.
+  const minGravity = 45 * widthScale;
+  const maxGravity = 950 * widthScale;
   const maxHorizontalSpeed = 3.2 * analysisWidth;
   const random = seededRandom(0x9e3779b9);
-  const iterations = Math.min(6000, Math.max(600, all.length * 40));
+  // Dense clutter (~10 candidates/frame on real video) makes an
+  // all-ball triple rare: scale iterations with candidate count.
+  const iterations = Math.min(24000, Math.max(600, all.length * 80));
   let best: SegmentFit | null = null;
 
   const consider = (parabola: Parabola | null): void => {
@@ -464,7 +502,7 @@ function findSegment(
     const { inliers, residualPx, score } = collectInliers(parabola, byFrame, tolerancePx);
     if (inliers.length < minSamples) return;
     const span = (inliers[inliers.length - 1] as PxCandidate).time - (inliers[0] as PxCandidate).time;
-    if (span < 0.18) return;
+    if (span < 0.25) return;
     // Density + blob quality gates: a real flight is seen on most
     // sampled frames with ball-like blobs; sparse chance alignments
     // of limb fragments are not.
@@ -475,9 +513,9 @@ function findSegment(
         (list[0] as PxCandidate).time >= firstTime - 1e-9 &&
         (list[0] as PxCandidate).time <= lastTime + 1e-9,
     ).length;
-    if (framesInSpan > 0 && inliers.length / framesInSpan < 0.45) return;
+    if (framesInSpan > 0 && inliers.length / framesInSpan < 0.7) return;
     const meanScore = inliers.reduce((sum, c) => sum + c.score, 0) / inliers.length;
-    if (meanScore < 0.32) return;
+    if (meanScore < 0.42) return;
     // A flight actually travels: reject near-stationary shallow
     // arcs (a head/arm blob drifting) whose total displacement is
     // a few ball diameters.
@@ -487,13 +525,47 @@ function findSegment(
       Math.max(...xs) - Math.min(...xs),
       Math.max(...ys) - Math.min(...ys),
     );
-    if (travel < Math.max(0.05 * analysisWidth, 3 * (inliers[0] as PxCandidate).diameter)) return;
+    if (travel < Math.max(0.09 * analysisWidth, 4 * (inliers[0] as PxCandidate).diameter)) return;
+    // Mean speed gate: a flight crosses the frame; a drifting limb
+    // blob does not sustain 8% of frame width per second.
+    if (travel / span < 0.11 * analysisWidth) return;
+    // Fit residual gate: chance alignments in dense clutter
+    // (~10 candidates/frame on the maintainer's video) fit loosely;
+    // a real ball sits on its parabola within a few pixels.
+    const medianDiameter = [...inliers.map((c) => c.diameter)]
+      .sort((x, y) => x - y)[Math.floor(inliers.length / 2)] as number;
+    if (residualPx > Math.max(2.2, 0.25 * medianDiameter)) return;
     // Size constancy: a ball keeps its diameter; a limb blob does not.
     const diameters = inliers.map((c) => c.diameter).sort((x, y) => x - y);
     const median = diameters[Math.floor(diameters.length / 2)] as number;
     const spread = diameters.filter(
-      (d) => d > median * 0.55 && d < median * 1.8,
+      (d) => d > median * 0.6 && d < median * 1.65,
     ).length / diameters.length;
+    // Hard size-constancy gate (was only a score adjustment):
+    // most inliers must keep a ball-like constant diameter.
+    if (spread < 0.8) return;
+    // Sustained airborne speed: median step speed, not just total
+    // travel — a slow floor-level blob and an arm arc both fail.
+    const stepSpeeds: number[] = [];
+    let sameDirection = 0;
+    let directionSteps = 0;
+    for (let i = 1; i < inliers.length; i++) {
+      const a = inliers[i - 1] as PxCandidate;
+      const b = inliers[i] as PxCandidate;
+      const dt = b.time - a.time;
+      if (dt <= 0) continue;
+      stepSpeeds.push(Math.hypot(b.x - a.x, b.y - a.y) / dt);
+      if (Math.abs(parabola.vx) > 0.03 * analysisWidth && Math.abs(b.x - a.x) > 1) {
+        directionSteps += 1;
+        if (Math.sign(b.x - a.x) === Math.sign(parabola.vx)) sameDirection += 1;
+      }
+    }
+    stepSpeeds.sort((x, y) => x - y);
+    const medianSpeed = stepSpeeds[Math.floor(stepSpeeds.length / 2)] ?? 0;
+    if (medianSpeed < 0.1 * analysisWidth) return;
+    // Zigzag rejection: a flight's x is monotonic (gravity acts on
+    // y only); a blob bouncing around a player reverses constantly.
+    if (directionSteps >= 4 && sameDirection / directionSteps < 0.8) return;
     const adjusted = score * (0.6 + 0.4 * spread);
     if (!best || adjusted > best.score) {
       best = { parabola, inliers, residualPx, score: adjusted };
@@ -541,7 +613,7 @@ export function detectBallMotion(
   const threshold = Math.round(40 - sensitivity * 30); // 40..10 gray levels
   const minBallPx = options.minBallPx ?? 6;
   const maxBallPx = options.maxBallPx ?? 42;
-  const minSamples = options.minSamples ?? 4;
+  const minSamples = options.minSamples ?? 6;
   const maxSegments = options.maxSegments ?? 3;
 
   const sorted = [...frames].sort((a, b) => a.time - b.time);
@@ -563,16 +635,19 @@ export function detectBallMotion(
   const analysisHeight = (scaled[0] as typeof scaled[number]).height;
   const scale = (scaled[0] as typeof scaled[number]).scale;
   const pixels = analysisWidth * analysisHeight;
-  const grays = scaled.map((frame) => toGray(frame.data, pixels));
-  const background = medianBackground(grays, pixels);
+  const channels = scaled.map((frame) => toGrayAndSat(frame.data, pixels));
+  const background = medianBackground(channels.map((c) => c.gray), pixels);
+  const backgroundSat = medianBackground(channels.map((c) => c.sat), pixels);
   const minDiamAnalysis = Math.max(2.5, minBallPx * scale);
   const maxDiamAnalysis = Math.max(minDiamAnalysis + 1, maxBallPx * scale);
 
   let byFrame: PxCandidate[][] = scaled.map((frame, index) => {
     const excluded = exclusionMask(frame.personBoxes, analysisWidth, analysisHeight);
     return frameCandidates(
-      grays[index] as Uint8Array,
+      (channels[index] as { gray: Uint8Array }).gray,
       background,
+      (channels[index] as { sat: Uint8Array }).sat,
+      backgroundSat,
       analysisWidth,
       analysisHeight,
       threshold,
@@ -584,12 +659,14 @@ export function detectBallMotion(
   const candidateCount = byFrame.reduce((sum, list) => sum + list.length, 0);
   const tolerancePx = Math.max(7, maxDiamAnalysis * 0.55);
 
-  const segments: BallSegment[] = [];
-  let totalInliers = 0;
-  for (let s = 0; s < maxSegments; s++) {
+  // Extract more candidate segments than kept, then rank by
+  // quality: extraction order favors long segments, and on the
+  // maintainer's loop three long false flights filled the cap
+  // before the shorter true flight was even considered.
+  const extracted: BallSegment[] = [];
+  for (let s = 0; s < maxSegments + 3; s++) {
     const fit = findSegment(byFrame, analysisWidth, tolerancePx, minSamples);
     if (!fit) break;
-    totalInliers += fit.inliers.length;
     const fitQuality = Math.max(0, 1 - fit.residualPx / tolerancePx);
     const measured: TrackSample[] = fit.inliers.map((candidate) => ({
       time: candidate.time,
@@ -600,20 +677,33 @@ export function detectBallMotion(
       source: 'auto' as const,
       confidence: Math.min(0.97, Math.max(0.05, 0.55 * candidate.score + 0.45 * fitQuality)),
     }));
-    segments.push({
+    extracted.push({
       samples: fillInterpolated(measured, videoFps),
       residualPx: fit.residualPx / scale,
       gravityPx: fit.parabola.a / scale,
       meanConfidence:
         measured.reduce((sum, sample) => sum + sample.confidence, 0) / measured.length,
+      measuredPoints: measured.length,
+      durationSeconds:
+        measured.length > 1
+          ? (measured[measured.length - 1] as TrackSample).time -
+            (measured[0] as TrackSample).time
+          : 0,
     });
     // Remove this segment's inliers so the next bounce/touch can
     // be found as its own parabola.
     const used = new Set(fit.inliers);
     byFrame = byFrame.map((list) => list.filter((candidate) => !used.has(candidate)));
   }
-  segments.sort(
-    (a, b) => ((a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0)),
+  const quality = (segment: BallSegment): number =>
+    segment.meanConfidence * (0.5 + 0.5 * Math.min(1, segment.measuredPoints / 18)) -
+    Math.min(0.3, segment.residualPx / 40);
+  const segments = extracted
+    .sort((a, b) => quality(b) - quality(a))
+    .slice(0, maxSegments)
+    .sort((a, b) => ((a.samples[0]?.time ?? 0) - (b.samples[0]?.time ?? 0)));
+  const totalInliers = segments.reduce(
+    (sum, segment) => sum + segment.measuredPoints, 0,
   );
   return {
     segments,
@@ -646,15 +736,18 @@ export function ballMotionCandidates(
   const analysisHeight = (scaled[0] as typeof scaled[number]).height;
   const scale = (scaled[0] as typeof scaled[number]).scale;
   const pixels = analysisWidth * analysisHeight;
-  const grays = scaled.map((frame) => toGray(frame.data, pixels));
-  const background = medianBackground(grays, pixels);
+  const channels = scaled.map((frame) => toGrayAndSat(frame.data, pixels));
+  const background = medianBackground(channels.map((c) => c.gray), pixels);
+  const backgroundSat = medianBackground(channels.map((c) => c.sat), pixels);
   const minDiamAnalysis = Math.max(2.5, (options.minBallPx ?? 6) * scale);
   const maxDiamAnalysis = Math.max(minDiamAnalysis + 1, (options.maxBallPx ?? 42) * scale);
   const out: BallCandidate[] = [];
   scaled.forEach((frame, index) => {
     const excluded = exclusionMask(frame.personBoxes, analysisWidth, analysisHeight);
     for (const candidate of frameCandidates(
-      grays[index] as Uint8Array, background, analysisWidth, analysisHeight,
+      (channels[index] as { gray: Uint8Array }).gray, background,
+      (channels[index] as { sat: Uint8Array }).sat, backgroundSat,
+      analysisWidth, analysisHeight,
       threshold, minDiamAnalysis, maxDiamAnalysis, excluded,
     )) {
       out.push({
@@ -673,13 +766,22 @@ export function ballMotionCandidates(
 export function motionSegmentsToTracks(
   segments: readonly BallSegment[],
   nameFor: (index: number) => string,
-  colorOffset = 0,
 ): Track[] {
   return segments.map((segment, i) => ({
     id: newTrackId(),
     name: nameFor(i + 1),
-    color: TRACK_COLORS[(colorOffset + i) % TRACK_COLORS.length] as string,
+    // Ball-only palette, never shared with person tracks, so the
+    // flight is identifiable at a glance among person trajectories.
+    color: BALL_TRACK_COLORS[i % BALL_TRACK_COLORS.length] as string,
     visible: true,
     samples: segment.samples,
+    kind: 'ball' as const,
+    flight: {
+      measuredPoints: segment.measuredPoints,
+      durationSeconds: segment.durationSeconds,
+      residualPx: segment.residualPx,
+      meanConfidence: segment.meanConfidence,
+      gravityPx: segment.gravityPx,
+    },
   }));
 }

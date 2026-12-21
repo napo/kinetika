@@ -1062,7 +1062,7 @@ export const it: Record<TranslationKey, string> = {
   'detect.trackName': '{className} {index} (rilevato)',
   'detect.eventDirection': 'Euristica: cambio direzione palla ({track}) — verifica, modificabile',
   'detect.eventJump': 'Euristica: apice salto ({track}) — verifica, modificabile',
-  'detect.diagnostics': 'Rilevamenti: persone {people} (confidenza max {peopleMax}), palla {ball} (confidenza max {ballMax}) su {frames} fotogrammi campionati.',
+  'detect.diagnostics': 'Rilevamenti: persone {people} (confidenza max {peopleMax}, max {peopleSimultaneous} simultanee), palla {ball} (confidenza max {ballMax}) su {frames} fotogrammi campionati.',
   'detect.noBallHint': 'Nessuna palla rilevata dal modello: può essere troppo piccola, veloce o sfocata. Riprova con il tiling, o con il rilevatore palla in movimento, che non richiede modello.',
   'detect.retrySmallBall': 'Riprova per palla piccola (960px + tiling)',
   'detect.minTrack': 'Campioni minimi per traccia',
@@ -1087,6 +1087,9 @@ export const it: Record<TranslationKey, string> = {
   'detect.motionNone': 'Nessun volo parabolico della palla trovato. Alza la sensibilità, allarga l’intervallo di diametro, campiona più fotogrammi al secondo, o usa un intervallo dove la palla è in volo (non tenuta o rotolante).',
   'detect.motionNoneHint': 'Nessun volo ha passato il test della parabola: alza la sensibilità o campiona più fotogrammi al secondo.',
   'detect.retryMotion': 'Riprova con il rilevatore palla in movimento',
+  'detect.ballOnly': 'Mostra solo palla (nascondi persone)',
+  'detect.ballFlightsHint': 'Voli della palla: clicca un volo per evidenziarlo sul video. Residuo basso e confidenza alta = volo vero.',
+  'detect.ballFlightLine': '{name}: {points} punti, {duration} s, residuo {residual} px, confidenza {confidence}',
   'command.detect': 'Rilevamento automatico (YOLO)',
 
   'openUrl.open': 'Apri da URL',

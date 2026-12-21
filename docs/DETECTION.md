@@ -117,23 +117,43 @@ Classic computer vision on CPU (`src/core/ballMotion.ts`, pure and
 tested), no download and no GPU:
 
 1. **Background model.** Per-pixel median over the sampled frames
-   (analysis downscaled to at most 640px wide, at most 300 frames).
-   Foreground is `|frame - background|` above a sensitivity
-   threshold. When YOLO also runs, pixels inside its person boxes
-   are excluded so bodies and limbs do not compete.
+   (analysis downscaled to at most 768px wide, at most 300 frames),
+   in grayscale **and saturation**: a saturated bright ball against
+   a dark/desaturated background (yellow ball against black
+   windows) is foreground in saturation even where grayscale
+   contrast is moderate. No sport-specific color is hardcoded.
+   When YOLO also runs, pixels inside its person boxes (with a
+   wide margin) are excluded so bodies and limbs do not compete.
 2. **Ball-like blobs.** Connected components filtered by diameter
    (configurable, default 6-42px in original-frame pixels), aspect
-   (a fast ball is a short streak, up to ~3.5:1) and fill, scored
-   by compactness, size plausibility and contrast.
+   (a fast ball is a short streak, up to 3:1) and fill, scored by
+   compactness, size plausibility, contrast and saturation —
+   saturated compact blobs rank above limb fragments.
 3. **Parabolic linking.** A ball in flight follows x(t) linear and
-   y(t) quadratic with downward gravity. A deterministic RANSAC
-   over candidate triples finds flight segments; density, blob
-   quality, size-constancy and total-travel gates reject limb
-   motion and near-stationary arcs. Bounces/touches end one
-   segment and start the next (up to 3). Confidence combines blob
-   score and fit residuals; measured samples are `auto`, gaps are
-   flagged `interpolated`. Diagnostics (candidates, flights,
-   measured points) are always shown — zero is a reported result.
+   y(t) quadratic with downward gravity in a court-scale band.
+   A deterministic RANSAC over candidate triples finds flight
+   segments; gates on density, blob quality, size constancy, fit
+   residual (scaled to ball diameter), sustained median speed and
+   x-monotonicity reject limb arcs, zigzags around a player and
+   slow floor-level blobs. More candidate segments are extracted
+   than kept and ranked by quality, so long false flights cannot
+   fill the cap before a shorter true flight is considered.
+   Bounces/touches end one segment and start the next (up to 3
+   kept). Confidence combines blob score and fit residuals;
+   measured samples are `auto`, gaps are flagged `interpolated`.
+   Diagnostics (candidates, flights, measured points, and per
+   flight points/duration/residual/confidence) are always shown —
+   zero is a reported result. Ball flights are pinned first in the
+   track list in a ball-only color with a halo and label, a
+   "show ball only" view hides person tracks, and clicking a
+   flight in the diagnostics highlights it on the video.
+
+Person tracks are deduplicated the same way: simultaneous
+same-class tracks whose centers stay within half a box width are
+merged, fragments merge across occlusion gaps up to 1.5s, persons
+need at least 5 measured samples, and short stationary fragments
+are dropped. Diagnostics report the maximum simultaneous person
+detections, which bounds plausible person-track counts.
 
 Synthetic verification (854x480, 12px ball, cluttered background,
 two moving person rectangles): trajectory recovered with mean

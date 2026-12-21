@@ -1065,7 +1065,7 @@ export const en = {
   'detect.trackName': '{className} {index} (detected)',
   'detect.eventDirection': 'Heuristic: ball direction change ({track}) — verify, editable',
   'detect.eventJump': 'Heuristic: jump apex ({track}) — verify, editable',
-  'detect.diagnostics': 'Detections: people {people} (max confidence {peopleMax}), ball {ball} (max confidence {ballMax}) over {frames} sampled frames.',
+  'detect.diagnostics': 'Detections: people {people} (max confidence {peopleMax}, max {peopleSimultaneous} simultaneous), ball {ball} (max confidence {ballMax}) over {frames} sampled frames.',
   'detect.noBallHint': 'No ball detected by the model: it may be too small, fast or blurred. Retry with tiling, or with the moving-ball detector, which needs no model.',
   'detect.retrySmallBall': 'Retry for small ball (960px + tiling)',
   'detect.minTrack': 'Minimum track samples',
@@ -1090,6 +1090,9 @@ export const en = {
   'detect.motionNone': 'No parabolic ball flight found. Raise sensitivity, widen the ball diameter range, sample more frames per second, or use a range where the ball is in flight (not held or rolling).',
   'detect.motionNoneHint': 'No flight passed the parabola test: raise sensitivity or sample more frames per second.',
   'detect.retryMotion': 'Retry with moving-ball detector',
+  'detect.ballOnly': 'Show ball only (hide people)',
+  'detect.ballFlightsHint': 'Ball flights: click a flight to highlight it on the video. Low residual and high confidence = real flight.',
+  'detect.ballFlightLine': '{name}: {points} points, {duration} s, residual {residual} px, confidence {confidence}',
   'command.detect': 'Automatic detection (YOLO)',
 
   'openUrl.open': 'Open from URL',
