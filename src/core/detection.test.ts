@@ -379,3 +379,16 @@ describe('association sanity', () => {
     expect(associateDetections(long, 30, { minSamples: 3 })).toHaveLength(1);
   });
 });
+
+import { inferencePlan, shouldInfer } from './detection';
+describe('inferencePlan', () => {
+  it('exclusion-only YOLO is sparse, 640, untiled', () => {
+    const plan = inferencePlan({ method: 'both', playerTracks: false, inputSize: 960, tiling: true });
+    expect(plan).toEqual({ yoloStride: 3, inputSize: 640, tiling: false });
+    expect([0,1,2,3,4,45].filter((i) => shouldInfer(plan, i, 46))).toEqual([0,3,45]);
+  });
+  it('player tracks keep full inference', () => {
+    expect(inferencePlan({ method: 'both', playerTracks: true, inputSize: 960, tiling: true }))
+      .toEqual({ yoloStride: 1, inputSize: 960, tiling: true });
+  });
+});

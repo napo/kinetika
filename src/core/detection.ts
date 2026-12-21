@@ -838,3 +838,24 @@ export function offsetTileDetections(
     height: (d.height * tile.height) / frameHeight,
   }));
 }
+
+/**
+ * Inference plan: when player tracks are off and the motion ball
+ * detector is primary, YOLO only supplies person exclusion boxes.
+ * Running 960px tiled inference on every sampled frame for that is
+ * the 220s-for-46-frames trap: sample YOLO sparsely, reuse boxes,
+ * cap input at 640 and skip tiling (motion finds the small ball).
+ */
+export interface InferencePlan { yoloStride: number; inputSize: number; tiling: boolean }
+export function inferencePlan(opts: {
+  method: 'yolo' | 'motion' | 'both'; playerTracks: boolean;
+  inputSize: number; tiling: boolean;
+}): InferencePlan {
+  const exclusionOnly = opts.method === 'both' && !opts.playerTracks;
+  return exclusionOnly
+    ? { yoloStride: 3, inputSize: Math.min(opts.inputSize, 640), tiling: false }
+    : { yoloStride: 1, inputSize: opts.inputSize, tiling: opts.tiling };
+}
+export function shouldInfer(plan: InferencePlan, frameIndex: number, total: number): boolean {
+  return frameIndex % plan.yoloStride === 0 || frameIndex === total - 1;
+}

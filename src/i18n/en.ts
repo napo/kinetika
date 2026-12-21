@@ -1155,6 +1155,7 @@ export const en = {
   'detect.motionMinPx': 'Minimum ball diameter',
   'detect.motionMaxPx': 'Maximum ball diameter',
   'detect.motionTrackName': 'Ball (motion) {index}',
+  'detect.timing': 'Time: {total} s total (capture {capture} s, inference {inference} s over {inferences} runs, motion {motion} s, {frames} frames).',
   'detect.motionDiagnostics': 'Moving ball: {candidates} candidates over {frames} frames, {segments} parabolic flight(s), {inliers} measured points.',
   'detect.motionNone': 'No parabolic ball flight found. Raise sensitivity, widen the ball diameter range, sample more frames per second, or use a range where the ball is in flight (not held or rolling).',
   'detect.motionNoneHint': 'No flight passed the parabola test: raise sensitivity or sample more frames per second.',

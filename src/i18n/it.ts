@@ -1152,6 +1152,7 @@ export const it: Record<TranslationKey, string> = {
   'detect.motionMinPx': 'Diametro minimo palla',
   'detect.motionMaxPx': 'Diametro massimo palla',
   'detect.motionTrackName': 'Palla (movimento) {index}',
+  'detect.timing': 'Tempo: {total} s totali (cattura {capture} s, inferenza {inference} s su {inferences} esecuzioni, movimento {motion} s, {frames} fotogrammi).',
   'detect.motionDiagnostics': 'Palla in movimento: {candidates} candidati su {frames} fotogrammi, {segments} volo/i parabolico/i, {inliers} punti misurati.',
   'detect.motionNone': 'Nessun volo parabolico della palla trovato. Alza la sensibilità, allarga l’intervallo di diametro, campiona più fotogrammi al secondo, o usa un intervallo dove la palla è in volo (non tenuta o rotolante).',
   'detect.motionNoneHint': 'Nessun volo ha passato il test della parabola: alza la sensibilità o campiona più fotogrammi al secondo.',

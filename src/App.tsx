@@ -320,6 +320,8 @@ import {
   detectionTracksToTracks,
   downloadFallbackAction,
   heuristicEvents,
+  inferencePlan,
+  shouldInfer,
   nonMaxSuppression,
   offsetTileDetections,
   sampleTimes,
@@ -911,6 +913,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [flashTrackId]);
   const detectSessionRef = useRef<DetectionSession | null>(null);
+  const frameCacheRef = useRef(new Map<string, { width: number; height: number; data: Uint8ClampedArray }>());
+  const [detectTiming, setDetectTiming] = useState<{ captureMs: number; inferenceMs: number; motionMs: number; totalMs: number; inferences: number; frames: number } | null>(null);
   const detectCancelRef = useRef(false);
   const detectModelInputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
@@ -3697,9 +3701,12 @@ export default function App() {
     setDetectBusy(true);
     detectCancelRef.current = false;
     try {
-      const session = useYolo
-        ? await ensureDetectSession(overrides?.inputSize ?? detectInputSize)
-        : null;
+      const plan = inferencePlan({
+        method, playerTracks: detectPeople,
+        inputSize: overrides?.inputSize ?? detectInputSize,
+        tiling: overrides?.tiling ?? detectTiling,
+      });
+      const session = useYolo ? await ensureDetectSession(plan.inputSize) : null;
       if (useYolo && !session) {
         setNotice(t('detect.needModel'));
         return;
@@ -3730,26 +3737,41 @@ export default function App() {
       const motionFrames: MotionFrame[] = [];
       const motionStride = Math.max(1, Math.ceil(times.length / 300));
       let totalMs = 0;
+      let captureMs = 0;
+      let inferences = 0;
+      let lastDetections: FrameDetections['detections'] = [];
       for (let i = 0; i < times.length; i++) {
         if (detectCancelRef.current) break;
         const at = times[i] as number;
-        if (!path || !isTauri()) {
-          if (!videoEl) break;
-          await new Promise<void>((resolve) => {
-            const done = () => resolve();
-            videoEl.addEventListener('seeked', done, { once: true });
-            videoEl.currentTime = at;
-            window.setTimeout(done, 500);
-          });
+        const cacheKey = `${paneSource.name}:${at.toFixed(3)}`;
+        let frame = frameCacheRef.current.get(cacheKey) ?? null;
+        if (!frame) {
+          const captureStarted = performance.now();
+          if (!path || !isTauri()) {
+            if (!videoEl) break;
+            await new Promise<void>((resolve) => {
+              const done = () => resolve();
+              videoEl.addEventListener('seeked', done, { once: true });
+              videoEl.currentTime = at;
+              window.setTimeout(done, 500);
+            });
+          }
+          frame = await captureFrameRgba(videoEl, path, at, perfModeRef.current)
+            .catch(() => null);
+          captureMs += performance.now() - captureStarted;
+          if (frame) {
+            if (frameCacheRef.current.size > 300) frameCacheRef.current.clear();
+            frameCacheRef.current.set(cacheKey, frame);
+          }
         }
-        const frame = await captureFrameRgba(videoEl, path, at, perfModeRef.current)
-          .catch(() => null);
         if (!frame) continue;
         const threshold = overrides?.threshold ?? detectThreshold;
         let detections: FrameDetections['detections'] = [];
         let ms = 0;
-        if (session) {
-          if (overrides?.tiling ?? detectTiling) {
+        const infer = session !== null && shouldInfer(plan, i, times.length);
+        if (session && infer) {
+          inferences += plan.tiling ? 4 : 1;
+          if (plan.tiling) {
             const merged = [];
             for (const tile of tileRects(frame.width, frame.height)) {
               const crop = new Uint8ClampedArray(tile.width * tile.height * 4);
@@ -3771,7 +3793,8 @@ export default function App() {
           }
         }
         totalMs += ms;
-        frames.push({ time: at, detections });
+        if (infer) { lastDetections = detections; frames.push({ time: at, detections }); }
+        else detections = lastDetections;
         if (useMotion && i % motionStride === 0) {
           motionFrames.push({
             time: at,
@@ -3811,7 +3834,9 @@ export default function App() {
       let motionTracks: Track[] = [];
       let motionMeasured = 0;
       let motionFlights = 0;
+      let motionMs = 0;
       if (useMotion) {
+        const motionStarted = performance.now();
         const motion = detectBallMotion(motionFrames, paneFps, {
           sensitivity: detectSensitivity,
           minBallPx: detectMinBallPx,
@@ -3853,6 +3878,7 @@ export default function App() {
           freshSegments,
           (index) => t('detect.motionTrackName', { index }),
         );
+        motionMs = performance.now() - motionStarted;
         motionMeasured = freshSegments.reduce(
           (sum, segment) => sum + segment.samples.filter((sample) => sample.source === 'auto').length,
           0,
@@ -3860,6 +3886,10 @@ export default function App() {
       }
       // Ball flights first: pinned, selected, ball-only view on,
       // so the maintainer sees the flight before the person crowd.
+      setDetectTiming({
+        captureMs, inferenceMs: totalMs, motionMs,
+        totalMs: performance.now() - runStartedAt, inferences, frames: times.length,
+      });
       const newTracks = [...motionTracks, ...yoloTracks];
       if (motionTracks.length > 0) {
         setBallOnlyView(true);
@@ -9605,6 +9635,18 @@ export default function App() {
                       inliers: motionDiagnostics.inliers,
                     })}
                     {motionDiagnostics.segments === 0 && ` ${t('detect.motionNoneHint')}`}
+                  </p>
+                )}
+                {detectTiming && (
+                  <p className="hint-text" role="status">
+                    {t('detect.timing', {
+                      total: (detectTiming.totalMs / 1000).toFixed(1),
+                      capture: (detectTiming.captureMs / 1000).toFixed(1),
+                      inference: (detectTiming.inferenceMs / 1000).toFixed(1),
+                      motion: (detectTiming.motionMs / 1000).toFixed(1),
+                      inferences: detectTiming.inferences,
+                      frames: detectTiming.frames,
+                    })}
                   </p>
                 )}
                 {motionDiagnostics && motionDiagnostics.rejectedSegments.length > 0 && (
