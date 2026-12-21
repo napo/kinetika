@@ -4,7 +4,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   completeReopen,
+  parentDirectory,
   planReopen,
+  reopenReason,
   startReopen,
   verifyPickedVideo,
 } from './reopen';
@@ -50,6 +52,27 @@ describe('planReopen', () => {
         fileAccess: false, hasHandle: false,
       }),
     ).toBe('pick-video');
+  });
+});
+
+describe('remembered locations never ask for a picker', () => {
+  const base = {
+    desktop: false, hasPath: false, hasAnalysis: true,
+    fileAccess: false, hasHandle: false,
+  };
+  it('opens URL and browser-cached copies directly (Firefox route)', () => {
+    expect(planReopen({ ...base, hasUrl: true })).toBe('open-url');
+    expect(planReopen({ ...base, hasCache: true })).toBe('open-cache');
+    expect(reopenReason({ ...base, hasCache: true })).toBe('cache');
+  });
+  it('explains the Firefox limitation honestly', () => {
+    expect(reopenReason(base)).toBe('browser-no-file-access');
+    expect(reopenReason({ ...base, fileAccess: true })).toBe('no-handle');
+  });
+  it('derives the last known folder from a desktop path', () => {
+    expect(parentDirectory('/home/napo/Videos/match.mp4')).toBe('/home/napo/Videos');
+    expect(parentDirectory('C:\\Videos\\match.mp4')).toBe('C:\\Videos');
+    expect(parentDirectory(null)).toBeNull();
   });
 });
 

@@ -219,10 +219,20 @@ import {
 } from './platform/fileAccess';
 import {
   completeReopen,
-  planReopen,
+  parentDirectory,
+  reopenReason,
   startReopen,
+  type ReopenReason,
   type ReopenSession,
 } from './core/reopen';
+import { formatBytes, type CachedVideoMeta } from './core/videoCache';
+import {
+  cachedVideoFor,
+  deleteCachedVideo,
+  listCachedVideos,
+  openCachedVideo,
+  storeCachedVideo,
+} from './platform/videoCache';
 import { Html5Player } from './player/html5Player';
 import type { VideoMetadata, VideoPlayer, VideoSource } from './player/types';
 import { useI18n, type TranslationKey } from './i18n';
@@ -936,6 +946,14 @@ export default function App() {
    * instead of a bare dialog surprising the user.
    */
   const [pendingReopen, setPendingReopen] = useState<ReopenSession | null>(null);
+  const [pendingReopenReason, setPendingReopenReason] =
+    useState<ReopenReason>('no-location');
+  const [pendingFolderHint, setPendingFolderHint] = useState<string | null>(null);
+  const [cachedVideos, setCachedVideos] = useState<CachedVideoMeta[]>(() =>
+    listCachedVideos(),
+  );
+  /** Opt-in browser-private copy offer after a web file pick. */
+  const [cacheOffer, setCacheOffer] = useState<{ key: string; file: File } | null>(null);
   const pendingVerifyRef = useRef<{ session: ReopenSession; pickedName: string } | null>(null);
   const applyProjectRef = useRef<((project: ProjectFile) => void) | null>(null);
   /**
@@ -1922,82 +1940,91 @@ export default function App() {
     [loadSource, t],
   );
 
+
+  /**
+   * Open a video from wherever it is remembered — desktop path,
+   * URL, browser-private copy, File System Access handle — and only
+   * fall back to the guided picker (with the reason and last folder)
+   * when none of those can. Never asks when a location is valid.
+   */
+  const openRememberedVideo = useCallback(
+    async (
+      video: { name: string; path?: string | null; url?: string | null },
+      analysisLoaded: boolean,
+      key?: string,
+    ): Promise<boolean> => {
+      const cacheKey = key ?? recentVideoKey(video.name, video.path ?? null, video.url ?? null);
+      if (video.path && isTauri()) {
+        if (await openPathChecked(video.path, video.name)) {
+          if (analysisLoaded) setNotice(t('library.reopenMatched', { name: video.name }));
+          return true;
+        }
+        setPendingFolderHint(parentDirectory(video.path));
+        setPendingReopenReason('no-location');
+        setLibraryOpen(false);
+        setPendingReopen(startReopen({ name: video.name, durationSec: null }, analysisLoaded));
+        return false;
+      }
+      if (video.url) {
+        const ok = await openFromUrl(video.url);
+        if (ok && analysisLoaded) setNotice(t('library.reopenMatched', { name: video.name }));
+        return ok;
+      }
+      const cached = await openCachedVideo(cacheKey);
+      if (cached) {
+        loadSource(sourceFromFile(cached));
+        if (analysisLoaded) setNotice(t('library.reopenMatched', { name: video.name }));
+        return true;
+      }
+      if (!isTauri()) {
+        const file = await reopenHandle(video.name);
+        if (file) {
+          loadSource(sourceFromFile(file));
+          if (analysisLoaded) setNotice(t('library.reopenMatched', { name: video.name }));
+          return true;
+        }
+      }
+      const state = isTauri() ? 'unsupported' : await handleState(video.name);
+      setPendingReopenReason(reopenReason({
+        desktop: isTauri(), hasPath: Boolean(video.path), hasAnalysis: analysisLoaded,
+        fileAccess: fileAccessSupported(),
+        hasHandle: state === 'granted' || state === 'prompt',
+        hasUrl: Boolean(video.url), hasCache: Boolean(cachedVideoFor(cacheKey)),
+      }));
+      setPendingFolderHint(parentDirectory(video.path));
+      setLibraryOpen(false);
+      setPendingReopen(startReopen({ name: video.name, durationSec: null }, analysisLoaded));
+      if (analysisLoaded) setNotice(t('library.analysisLoadedPick', { name: video.name }));
+      return false;
+    },
+    [openPathChecked, openFromUrl, loadSource, t],
+  );
+
   const openRecentVideo = useCallback(
     (video: RecentVideo) => {
       const project = video.hasProject
         ? loadStoredAnalysis('video', video.key, video.name)
         : null;
-      const analysisLoaded = Boolean(project);
-      if (video.url) {
-        // URL recents reopen anywhere: probe again (server/CORS may
-        // have changed), analysis snapshot already loaded above.
-        void openFromUrl(video.url).then((ok) => {
-          if (ok && analysisLoaded) {
-            setNotice(t('library.reopenMatched', { name: video.name }));
-          } else if (!ok) {
-            setOpenUrlValue(video.url as string);
-            setOpenUrlOpen(true);
-          }
+      // Location may live on the card or only in the analysis
+      // snapshot (e.g. created on desktop, card from the web).
+      void openRememberedVideo(
+        {
+          name: video.name,
+          path: video.path ?? project?.video.path ?? null,
+          url: video.url ?? project?.video.url ?? null,
+        },
+        Boolean(project),
+        video.key,
+      ).then((ok) => {
+        setMissingVideoKeys((prev) => {
+          const next = new Set(prev);
+          if (ok) next.delete(video.key);
+          else if (video.path && isTauri()) next.add(video.key);
+          return next;
         });
-        return;
-      }
-      void (async () => {
-        const state = isTauri() ? 'unsupported' : await handleState(video.name);
-        const plan = planReopen({
-          desktop: isTauri(),
-          hasPath: Boolean(video.path),
-          hasAnalysis: analysisLoaded,
-          fileAccess: fileAccessSupported(),
-          hasHandle: state === 'granted' || state === 'prompt',
-        });
-        if (plan === 'open-path' && video.path) {
-          const ok = await openPathChecked(video.path, video.name);
-          setMissingVideoKeys((prev) => {
-            const next = new Set(prev);
-            if (ok) next.delete(video.key);
-            else next.add(video.key);
-            return next;
-          });
-          if (ok && analysisLoaded) {
-            setNotice(t('library.reopenMatched', { name: video.name }));
-          }
-          return;
-        }
-        if (plan === 'open-handle') {
-          const file = await reopenHandle(video.name);
-          if (file) {
-            setMissingVideoKeys((prev) => {
-              const next = new Set(prev);
-              next.delete(video.key);
-              return next;
-            });
-            pendingVerifyRef.current = {
-              session: startReopen(
-                { name: video.name, durationSec: video.durationSec },
-                analysisLoaded,
-              ),
-              pickedName: file.name,
-            };
-            loadSource(sourceFromFile(file));
-            return;
-          }
-          // Permission denied: fall through to the guided re-pick.
-        }
-        // Guided re-pick: land in the analysis, ask for the file by
-        // name from a banner — never a bare surprise dialog.
-        setLibraryOpen(false);
-        setPendingReopen(
-          startReopen(
-            { name: video.name, durationSec: video.durationSec },
-            analysisLoaded,
-          ),
-        );
-        if (analysisLoaded) {
-          setNotice(t('library.analysisLoadedPick', { name: video.name }));
-        }
-      })();
+      });
     },
-    [loadStoredAnalysis, openPathChecked, loadSource, openFromUrl, t],
+    [loadStoredAnalysis, openRememberedVideo],
   );
 
   /** Recent project: stored snapshot first, video guided after. */
@@ -2005,41 +2032,23 @@ export default function App() {
     (project: RecentProject) => {
       const loaded = loadStoredAnalysis('project', project.key, project.videoName);
       if (!loaded) {
-        // Legacy card without a stored snapshot: say so, then pick
-        // the project file once (it is stored from then on).
         setNotice(t('library.projectNotStored'));
         projectInputRef.current?.click();
         return;
       }
       const videoName = loaded.video.name || project.videoName;
-      void (async () => {
-        if (loaded.video.path && isTauri()) {
-          const ok = await openPathChecked(loaded.video.path, videoName);
-          if (ok) setNotice(t('library.reopenMatched', { name: videoName }));
-          return;
-        }
-        const file = isTauri() ? null : await reopenHandle(videoName);
-        if (file) {
-          pendingVerifyRef.current = {
-            session: startReopen({ name: videoName, durationSec: null }, true),
-            pickedName: file.name,
-          };
-          loadSource(sourceFromFile(file));
-          return;
-        }
-        if (source && source.name.toLowerCase() === videoName.toLowerCase()) {
-          setLibraryOpen(false);
-          setNotice(t('library.reopenMatched', { name: videoName }));
-          return;
-        }
+      if (source && source.name.toLowerCase() === videoName.toLowerCase()) {
         setLibraryOpen(false);
-        setPendingReopen(
-          startReopen({ name: videoName, durationSec: null }, true),
-        );
-        setNotice(t('library.analysisLoadedPick', { name: videoName }));
-      })();
+        setNotice(t('library.reopenMatched', { name: videoName }));
+        return;
+      }
+      void openRememberedVideo(
+        { name: videoName, path: loaded.video.path, url: loaded.video.url ?? null },
+        true,
+        recentVideoKey(videoName, loaded.video.path, loaded.video.url ?? null),
+      );
     },
-    [loadStoredAnalysis, openPathChecked, loadSource, source, t],
+    [loadStoredAnalysis, openRememberedVideo, source, t],
   );
 
   const openFolderEntry = useCallback(
@@ -2439,6 +2448,15 @@ export default function App() {
       const project = parseProject(saved);
       if (!project) return;
       applyProject(project);
+      // Recovering the analysis must also recover its video from
+      // wherever it is remembered — no picker when path/URL/cache/
+      // handle is valid.
+      if (project.video.name) {
+        void openRememberedVideo(
+          { name: project.video.name, path: project.video.path, url: project.video.url ?? null },
+          true,
+        );
+      }
     } catch {
       // Autosave is best-effort.
     }
@@ -2446,6 +2464,7 @@ export default function App() {
 
   const currentProject = useCallback((): ProjectFile => {
     const project = emptyProject(source?.name ?? '', source?.path ?? null);
+    project.video.url = source?.remoteUrl ?? null;
     project.annotations = annotations;
     project.deinterlace = deinterlaceA;
     project.keyframes = keyframes;
@@ -2501,7 +2520,7 @@ export default function App() {
     if (source) {
       saveAnalysisSnapshot(
         'video',
-        recentVideoKey(source.name, source.path ?? null),
+        recentVideoKey(source.name, source.path ?? null, source.remoteUrl ?? null),
         text,
       );
     }
@@ -5983,20 +6002,17 @@ export default function App() {
         project.video.name &&
         (!source || project.video.name.toLowerCase() !== source.name.toLowerCase())
       ) {
-        // Analysis loaded; guide to its video instead of a bare
-        // mismatch note with no next step.
-        setLibraryOpen(false);
-        setPendingReopen(
-          startReopen({ name: project.video.name, durationSec: null }, true),
-        );
-        setNotice(
-          t('library.analysisLoadedPick', { name: project.video.name }),
+        // Analysis loaded; reopen its video from the remembered
+        // path/URL/cache/handle, guided picker only as fallback.
+        void openRememberedVideo(
+          { name: project.video.name, path: project.video.path, url: project.video.url ?? null },
+          true,
         );
       } else {
         setNotice(t('project.loaded', { count: project.annotations.length }));
       }
     },
-    [pushHistory, source, t, applyProject, libraryThumbnail, frameOverlay],
+    [pushHistory, source, t, applyProject, libraryThumbnail, frameOverlay, openRememberedVideo],
   );
 
   useEffect(() => {
@@ -6154,6 +6170,9 @@ export default function App() {
     const file = e.dataTransfer.files[0];
     if (file && looksLikeVideo(file)) {
       void rememberDroppedHandle(e.dataTransfer.items?.[0], file.name);
+      if (pane === 'A' && !isTauri() && !cachedVideoFor(recentVideoKey(file.name, null))) {
+        setCacheOffer({ key: recentVideoKey(file.name, null), file });
+      }
       if (pane === 'A') loadSource(sourceFromFile(file));
       else loadSourceB(sourceFromFile(file));
     } else if (file) setError(t('error.notVideo', { name: file.name }));
@@ -6992,6 +7011,9 @@ export default function App() {
                   setPendingReopen(null);
                 }
                 loadSource(sourceFromFile(file));
+                if (!isTauri() && !cachedVideoFor(recentVideoKey(file.name, null))) {
+                  setCacheOffer({ key: recentVideoKey(file.name, null), file });
+                }
               }
               e.target.value = '';
             }}
@@ -7089,6 +7111,12 @@ export default function App() {
               onReopenSession={() => void reopenSession()}
               onStartFresh={startFresh}
               missingVideoKeys={missingVideoKeys}
+              cachedVideos={cachedVideos}
+              onDeleteCachedVideo={(key) => {
+                void deleteCachedVideo(key).then(() =>
+                  setCachedVideos(listCachedVideos()),
+                );
+              }}
               onPickAgain={() => fileInputRef.current?.click()}
             />
           )}
@@ -7105,18 +7133,82 @@ export default function App() {
                         name: pendingReopen.expected.name,
                       })}
                 </p>
+                <p>
+                  {t(
+                    pendingReopenReason === 'browser-no-file-access'
+                      ? 'library.reopenWhyFirefox'
+                      : pendingReopenReason === 'no-handle'
+                        ? 'library.reopenWhyNoHandle'
+                        : 'library.reopenWhyDesktopMissing',
+                  )}
+                </p>
+                {pendingFolderHint && (
+                  <p>{t('library.rememberedFolder', { folder: pendingFolderHint })}</p>
+                )}
               </div>
               <div className="group">
                 <button
                   type="button"
                   className="primary"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (isTauri()) {
+                      void pickVideoNative(pendingFolderHint).then((picked) => {
+                        if (picked) {
+                          setPendingReopen(null);
+                          loadSource(picked);
+                        }
+                      });
+                    } else {
+                      fileInputRef.current?.click();
+                    }
+                  }}
                 >
                   {t('library.pickVideoNamed', {
                     name: pendingReopen.expected.name,
                   })}
                 </button>
                 <button type="button" onClick={() => setPendingReopen(null)}>
+                  {t('library.cancelReopen')}
+                </button>
+              </div>
+            </div>
+          )}
+          {cacheOffer && !libraryOpen && (
+            <div className="library-session reopen-banner" role="status">
+              <div>
+                <strong>{t('library.cachedCopies')}</strong>
+                <p>{t('library.cacheCopyHint')}</p>
+              </div>
+              <div className="group">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    const offer = cacheOffer;
+                    setCacheOffer(null);
+                    void storeCachedVideo(offer.key, offer.file).then((result) => {
+                      if (result.ok) {
+                        setCachedVideos(listCachedVideos());
+                        setNotice(t('library.cacheStored', {
+                          name: offer.file.name,
+                          size: formatBytes(offer.file.size),
+                        }));
+                      } else {
+                        setNotice(t(
+                          result.reason === 'too-large'
+                            ? 'library.cacheTooLarge'
+                            : result.reason === 'quota'
+                              ? 'library.cacheQuota'
+                              : 'library.cacheFailed',
+                          { size: formatBytes(offer.file.size) },
+                        ));
+                      }
+                    });
+                  }}
+                >
+                  {t('library.cacheCopy', { size: formatBytes(cacheOffer.file.size) })}
+                </button>
+                <button type="button" onClick={() => setCacheOffer(null)}>
                   {t('library.cancelReopen')}
                 </button>
               </div>

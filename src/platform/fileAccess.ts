@@ -106,11 +106,17 @@ function openHandleDb(): Promise<IDBDatabase | null> {
 export async function rememberHandle(name: string, handle: unknown): Promise<void> {
   const db = await openHandleDb();
   if (!db) return;
-  try {
-    db.transaction(STORE, 'readwrite').objectStore(STORE).put(handle, name);
-  } catch {
-    // Best-effort.
-  }
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(handle, name);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 /**

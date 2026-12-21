@@ -18,6 +18,7 @@ import {
   type RecentVideo,
 } from '../core/library';
 import type { Translate } from './shell';
+import { formatBytes, type CachedVideoMeta } from '../core/videoCache';
 
 export interface LibraryProps {
   t: Translate;
@@ -58,6 +59,9 @@ export interface LibraryProps {
   missingVideoKeys?: ReadonlySet<string>;
   /** Pick a replacement file when a recent video is missing/unreadable. */
   onPickAgain?: () => void;
+  /** Browser-private cached copies (opt-in, Firefox/Safari route). */
+  cachedVideos?: CachedVideoMeta[];
+  onDeleteCachedVideo?: (key: string) => void;
 }
 
 function formatDuration(sec: number | null): string | null {
@@ -284,6 +288,13 @@ export function LibraryView(props: LibraryProps) {
                 {video.url && !missing && (
                   <span className="library-meta">{t('library.cardUrl')}</span>
                 )}
+                {props.desktop && video.path && !missing && (
+                  <span className="library-meta">{t('library.cardDesktopPath')}</span>
+                )}
+                {!props.desktop && !missing &&
+                  props.cachedVideos?.some((c) => c.key === video.key) && (
+                    <span className="library-meta">{t('library.cardCached')}</span>
+                  )}
                 {!props.desktop && !video.url && !missing && (
                   <span className="library-meta">
                     {video.hasProject
@@ -335,6 +346,37 @@ export function LibraryView(props: LibraryProps) {
       )}
       {!props.desktop && props.recentVideos.length > 0 && (
         <p className="hint-text">{t('library.reopenWeb')}</p>
+      )}
+
+      {!props.desktop && (props.cachedVideos?.length ?? 0) > 0 && (
+        <>
+          <h3 className="library-section">{t('library.cachedCopies')}</h3>
+          <div className="library-grid">
+            {props.cachedVideos?.map((cached) => (
+              <div className="library-card-wrap" key={cached.key}>
+                <div className="library-card">
+                  <span className="library-card-name">{cached.name}</span>
+                  <span className="library-meta">
+                    {t('library.cachedCopyMeta', {
+                      size: formatBytes(cached.sizeBytes),
+                      date: dateFormat.format(cached.storedAt),
+                      backend: cached.backend === 'opfs' ? 'OPFS' : 'IndexedDB',
+                    })}
+                  </span>
+                  <span className="library-card-actions">
+                    <button
+                      type="button"
+                      className="library-remove-text"
+                      onClick={() => props.onDeleteCachedVideo?.(cached.key)}
+                    >
+                      {t('library.deleteCachedCopy')}
+                    </button>
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
       )}
 
       <h3 className="library-section">{t('library.recentProjects')}</h3>

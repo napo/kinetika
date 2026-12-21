@@ -19,6 +19,10 @@ export interface ExpectedVideo {
 export type ReopenPlan =
   /** Desktop path known: open it directly. */
   | 'open-path'
+  /** URL known: stream/download it again, no picker. */
+  | 'open-url'
+  /** Browser-private cached copy (OPFS/IndexedDB): open it, no picker. */
+  | 'open-cache'
   /** Web handle remembered: ask permission and open. */
   | 'open-handle'
   /** Analysis first, then guided video re-pick. */
@@ -34,10 +38,36 @@ export interface ReopenContext {
   fileAccess: boolean;
   /** A handle is remembered for this video (when known). */
   hasHandle: boolean;
+  hasUrl?: boolean;
+  hasCache?: boolean;
+}
+
+export type ReopenReason =
+  | 'desktop-path' | 'url' | 'cache' | 'handle'
+  | 'browser-no-file-access' | 'no-handle' | 'no-location';
+
+export function reopenReason(ctx: ReopenContext): ReopenReason {
+  if (ctx.desktop && ctx.hasPath) return 'desktop-path';
+  if (ctx.hasUrl) return 'url';
+  if (ctx.hasCache) return 'cache';
+  if (!ctx.desktop && ctx.fileAccess && ctx.hasHandle) return 'handle';
+  if (!ctx.desktop && !ctx.fileAccess) return 'browser-no-file-access';
+  if (!ctx.desktop && ctx.fileAccess) return 'no-handle';
+  return 'no-location';
+}
+
+/** Parent folder of an absolute path, for dialog hints. */
+export function parentDirectory(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx > 0 ? trimmed.slice(0, idx) : null;
 }
 
 export function planReopen(ctx: ReopenContext): ReopenPlan {
   if (ctx.desktop && ctx.hasPath) return 'open-path';
+  if (ctx.hasUrl) return 'open-url';
+  if (ctx.hasCache) return 'open-cache';
   if (!ctx.desktop && ctx.fileAccess && ctx.hasHandle) return 'open-handle';
   return ctx.hasAnalysis ? 'analysis-then-pick' : 'pick-video';
 }

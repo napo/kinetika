@@ -32,11 +32,13 @@ export function looksLikeVideo(file: File): boolean {
 }
 
 /** Native open dialog under Tauri; returns null on web or when cancelled. */
-export async function pickVideoNative(): Promise<VideoSource | null> {
+export async function pickVideoNative(defaultPath?: string | null): Promise<VideoSource | null> {
   if (!isTauri()) return null;
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
     multiple: false,
+    // Start in the last known folder so a moved file is one click away.
+    ...(defaultPath ? { defaultPath } : {}),
     filters: [{ name: 'Video', extensions: VIDEO_EXTENSIONS }],
   });
   if (!selected || typeof selected !== 'string') return null;

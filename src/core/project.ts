@@ -78,7 +78,7 @@ export interface PlaneSettings {
 
 /** Per-video analysis data (phase 5: one set per compare pane). */
 export interface PaneProject {
-  video: { name: string; path: string | null };
+  video: { name: string; path: string | null; url?: string | null };
   annotations: Annotation[];
   calibration: CalibrationPoint[];
   plane: PlaneSettings;
@@ -118,7 +118,7 @@ export interface CompareProject {
 export interface ProjectFile {
   app: 'kinetika';
   formatVersion: 1;
-  video: { name: string; path: string | null };
+  video: { name: string; path: string | null; url?: string | null };
   annotations: Annotation[];
   calibration: CalibrationPoint[];
   /** Calibrated ground plane: preset id plus editable size in meters. */
@@ -540,6 +540,7 @@ function parsePane(value: unknown): PaneProject | null {
     video: {
       name: typeof video.name === 'string' ? video.name : '',
       path: typeof video.path === 'string' ? video.path : null,
+      ...(typeof video.url === 'string' ? { url: video.url } : {}),
     },
     annotations: Array.isArray(value.annotations)
       ? value.annotations
@@ -605,6 +606,7 @@ export function parseProject(json: string): ProjectFile | null {
     video: {
       name: typeof video.name === 'string' ? video.name : '',
       path: typeof video.path === 'string' ? video.path : null,
+      ...(typeof video.url === 'string' ? { url: video.url } : {}),
     },
     annotations,
     calibration,
