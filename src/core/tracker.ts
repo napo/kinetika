@@ -70,7 +70,11 @@ export function grayToColorFrame(gray: GrayImage): ColorFrame {
   };
 }
 
-const CHANNEL_WEIGHTS = [0.6, 0.2, 0.2] as const;
+// Chroma carries almost as much weight as luminance: on the
+// maintainer clip a yellow ball against green exit signs is a
+// chroma signal first; luminance-heavy weights locked onto the
+// static sign/net background instead of the moving ball.
+const CHANNEL_WEIGHTS = [0.4, 0.3, 0.3] as const;
 
 export interface MultiTemplate {
   size: number;
@@ -114,7 +118,7 @@ function extractPatch(
         const dx = (xx + 0.5 - halfSize) / halfSize;
         const dy = (yy + 0.5 - halfSize) / halfSize;
         const r2 = dx * dx + dy * dy;
-        const mask = r2 >= 1 ? 0 : Math.pow(1 - r2, 1.4);
+        const mask = r2 >= 1 ? 0 : Math.pow(1 - r2, 2.2);
         const i = yy * odd + xx;
         patch[i] = ((patch[i] as number) - mean) * mask;
       }
@@ -134,7 +138,7 @@ function extractPatch(
       const dx = (xx + 0.5 - halfSize) / halfSize;
       const dy = (yy + 0.5 - halfSize) / halfSize;
       const r2 = dx * dx + dy * dy;
-      mask[yy * odd + xx] = r2 >= 1 ? 0 : Math.pow(1 - r2, 1.4);
+      mask[yy * odd + xx] = r2 >= 1 ? 0 : Math.pow(1 - r2, 2.2);
     }
   }
   return { size: odd, mask, data, norms };
@@ -181,7 +185,7 @@ function resampleTemplate(template: MultiTemplate, size: number): MultiTemplate 
         const dx = (xx + 0.5 - halfSize) / halfSize;
         const dy = (yy + 0.5 - halfSize) / halfSize;
         const r2 = dx * dx + dy * dy;
-        const mask = r2 >= 1 ? 0 : Math.pow(1 - r2, 1.4);
+        const mask = r2 >= 1 ? 0 : Math.pow(1 - r2, 2.2);
         const i = yy * odd + xx;
         out[i] = ((out[i] as number) - mean) * mask;
       }
@@ -200,7 +204,7 @@ function resampleTemplate(template: MultiTemplate, size: number): MultiTemplate 
       const dx = (xx + 0.5 - halfSize) / halfSize;
       const dy = (yy + 0.5 - halfSize) / halfSize;
       const r2 = dx * dx + dy * dy;
-      mask[yy * odd + xx] = r2 >= 1 ? 0 : Math.pow(1 - r2, 1.4);
+      mask[yy * odd + xx] = r2 >= 1 ? 0 : Math.pow(1 - r2, 2.2);
     }
   }
   return { size: odd, mask, data, norms };
@@ -545,9 +549,9 @@ export function stepTracker(
   const gateRadius = Math.min(
     options.searchRadius * (1 + 0.35 * state.lostFrames),
     Math.max(
-      options.searchRadius * 0.42,
+      options.searchRadius * 0.30,
       state.template.size * 1.6,
-      speed * dt * 0.55 + options.searchRadius * 0.28 + state.uncertainty,
+      speed * dt * 0.55 + options.searchRadius * 0.18 + state.uncertainty,
     ) + state.lostFrames * options.searchRadius * 0.18,
   );
   const radius = Math.max(8, Math.round(gateRadius));
@@ -588,10 +592,10 @@ export function stepTracker(
     : Infinity;
   const maxVelocityChange =
     Math.max(frame.width * 0.04, speed * 1.1 + frame.width * 0.02) *
-    (state.lostFrames >= 2 ? 3 : 1);
+    1;
   const gatePass =
     match !== null &&
-    residual <= gateRadius &&
+    residual <= gateRadius * (state.lostFrames > 0 ? 0.65 : 1) &&
     stepDistance <= maxStep &&
     velocityChange <= maxVelocityChange;
   const accepted = scorePass && gatePass;

@@ -498,8 +498,6 @@ function collectInliers(
   tolerancePx: number,
 ): { inliers: PxCandidate[]; residualPx: number; score: number } {
   const inliers: PxCandidate[] = [];
-  let residualSum = 0;
-  let score = 0;
   for (const frameCandidatesList of byFrame) {
     if (frameCandidatesList.length === 0) continue;
     const time = (frameCandidatesList[0] as PxCandidate).time;
@@ -515,15 +513,43 @@ function collectInliers(
     }
     if (best && bestDistance <= tolerancePx) {
       inliers.push(best);
-      residualSum += bestDistance * bestDistance;
-      score += 1 + best.score - bestDistance / (tolerancePx * 2);
     }
   }
   inliers.sort((a, b) => a.time - b.time);
+  // Keep only the best contiguous run. Extrapolating a parabola
+  // over the whole interval eventually passes near unrelated
+  // clutter (maintainer clip: the set flight 2.47-3.00 s picked
+  // up a player blob at 3.20 s on the extrapolated arc, ruining
+  // the residual). A real flight is contiguous in time and step
+  // size; an out-of-frame gap splits it and the continuation
+  // extraction rejoins the pieces.
+  const runs: PxCandidate[][] = [];
+  let run: PxCandidate[] = [];
+  for (const candidate of inliers) {
+    const prev = run[run.length - 1];
+    if (prev && (candidate.time - prev.time > 0.30 ||
+        Math.hypot(candidate.x - prev.x, candidate.y - prev.y) > tolerancePx * 4)) {
+      runs.push(run);
+      run = [];
+    }
+    run.push(candidate);
+  }
+  if (run.length > 0) runs.push(run);
+  const bestRun = runs.sort((a, b) =>
+    b.reduce((sum, c) => sum + 1 + c.score, 0) -
+    a.reduce((sum, c) => sum + 1 + c.score, 0))[0] ?? [];
+  const runResidual = bestRun.reduce((sum, c) => {
+    const predicted = parabolaPoint(parabola, c.time);
+    return sum + (c.x - predicted.x) ** 2 + (c.y - predicted.y) ** 2;
+  }, 0);
   return {
-    inliers,
-    residualPx: inliers.length > 0 ? Math.sqrt(residualSum / inliers.length) : Infinity,
-    score,
+    inliers: bestRun,
+    residualPx: bestRun.length > 0 ? Math.sqrt(runResidual / bestRun.length) : Infinity,
+    score: bestRun.reduce((sum, c) => {
+      const predicted = parabolaPoint(parabola, c.time);
+      const distance = Math.hypot(c.x - predicted.x, c.y - predicted.y);
+      return sum + 1 + c.score - distance / (tolerancePx * 2);
+    }, 0),
   };
 }
 
@@ -567,11 +593,27 @@ function findSegment(
   let best: SegmentFit | null = null;
   let nearMiss: (BallNearMiss & { rank: number }) | null = null;
 
-  const consider = (parabola: Parabola | null): void => {
-    if (!parabola) return;
-    if (parabola.a < minGravity || parabola.a > maxGravity) return;
-    if (Math.abs(parabola.vx) > maxHorizontalSpeed) return;
-    const { inliers, residualPx, score } = collectInliers(parabola, byFrame, tolerancePx);
+  const consider = (seedParabola: Parabola | null): void => {
+    if (!seedParabola) return;
+    if (seedParabola.a < minGravity || seedParabola.a > maxGravity) return;
+    if (Math.abs(seedParabola.vx) > maxHorizontalSpeed) return;
+    let parabola = seedParabola;
+    let { inliers, residualPx, score } = collectInliers(parabola, byFrame, tolerancePx);
+    // Judge the flight by a refit on its inliers, not by the seed
+    // triple: three jittered centroids extrapolate poorly, and the
+    // maintainer clip's set flight (true refit residual ~3.5 px)
+    // was rejected at 8.6 px against its seed parabola.
+    if (inliers.length >= minSamples) {
+      const refit = fitParabola(inliers);
+      if (refit && refit.a >= minGravity && refit.a <= maxGravity &&
+          Math.abs(refit.vx) <= maxHorizontalSpeed) {
+        const recollected = collectInliers(refit, byFrame, tolerancePx);
+        if (recollected.inliers.length >= minSamples) {
+          parabola = refit;
+          ({ inliers, residualPx, score } = recollected);
+        }
+      }
+    }
     if (inliers.length < minSamples) return;
     const firstTime = (inliers[0] as PxCandidate).time;
     const lastTime = (inliers[inliers.length - 1] as PxCandidate).time;
@@ -638,7 +680,7 @@ function findSegment(
         (list[0] as PxCandidate).time <= lastTime + 1e-9,
     ).length;
     const density = framesInSpan > 0 ? inliers.length / framesInSpan : 1;
-    if (density < 0.35) failures.push({ gate: 'density', value: density, threshold: 0.35 });
+    if (density < 0.55) failures.push({ gate: 'density', value: density, threshold: 0.55 });
     const meanScore = inliers.reduce((sum, c) => sum + c.score, 0) / inliers.length;
     if (meanScore < 0.38) failures.push({ gate: 'blobScore', value: meanScore, threshold: 0.38 });
     const xs = inliers.map((c) => c.x);
@@ -662,7 +704,7 @@ function findSegment(
     const spread = diameters.filter(
       (d) => d > medianDiameter * 0.55 && d < medianDiameter * 1.8,
     ).length / diameters.length;
-    if (spread < 0.65) failures.push({ gate: 'sizeConstancy', value: spread, threshold: 0.65 });
+    if (spread < 0.65) failures.push({ gate: 'sizeConstancy', value: spread, threshold: 0.555 });
     const stepSpeeds: number[] = [];
     let sameDirection = 0;
     let directionSteps = 0;
@@ -800,6 +842,28 @@ function findSegment(
       .sort((a, b) => a.time - b.time);
     if ((triple[2] as PxCandidate).time - (triple[0] as PxCandidate).time < 0.12) continue;
     consider(fitParabola(triple));
+  }
+  // Systematic local triples: a short flight after a touch (the
+  // set from the setter's hands, ~0.5 s on the maintainer's clip)
+  // is rarely seeded by global random triples, which prefer long
+  // arcs spanning the touch and then fail the residual gate.
+  // Seed every local window from the top candidates of three
+  // frames a few samples apart; deterministic and bounded.
+  for (const stride of [2, 3, 4]) {
+    for (let i = 0; i + 2 * stride < nonEmpty.length; i++) {
+      const lists = [i, i + stride, i + 2 * stride].map(
+        (index) => (nonEmpty[index] as readonly PxCandidate[]).slice(0, 3),
+      );
+      if (((lists[2] as PxCandidate[])[0] as PxCandidate).time -
+          ((lists[0] as PxCandidate[])[0] as PxCandidate).time < 0.12) continue;
+      for (const a of lists[0] as PxCandidate[]) {
+        for (const b of lists[1] as PxCandidate[]) {
+          for (const c of lists[2] as PxCandidate[]) {
+            consider(fitParabola([a, b, c]));
+          }
+        }
+      }
+    }
   }
   const stripRank = (miss: (BallNearMiss & { rank: number }) | null): BallNearMiss | null =>
     miss ? { points: miss.points, durationSeconds: miss.durationSeconds, residualPx: miss.residualPx, failures: miss.failures } : null;
