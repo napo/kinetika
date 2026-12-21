@@ -128,14 +128,25 @@ tested), no download and no GPU:
    (configurable, default 6-42px in original-frame pixels), aspect
    (a fast ball is a short streak, up to 3:1) and fill, scored by
    compactness, size plausibility, contrast and saturation —
-   saturated compact blobs rank above limb fragments.
+   saturated compact blobs rank above limb fragments. Only the
+   top 8 blobs per frame (by score) reach the linker, so dense
+   limb clutter cannot drown it; diagnostics report both the raw
+   and prefiltered candidate counts.
 3. **Parabolic linking.** A ball in flight follows x(t) linear and
    y(t) quadratic with downward gravity in a court-scale band.
-   A deterministic RANSAC over candidate triples finds flight
-   segments; gates on density, blob quality, size constancy, fit
-   residual (scaled to ball diameter), sustained median speed and
-   x-monotonicity reject limb arcs, zigzags around a player and
-   slow floor-level blobs. More candidate segments are extracted
+   A deterministic RANSAC over score-weighted candidate triples
+   finds flight segments; gates on density (≥0.35 of frames in
+   span — occlusion by players is normal), blob quality, size
+   constancy, fit residual (≤ max(3.5px, 0.35×diameter)),
+   sustained median speed and x-monotonicity (≥0.7) reject limb
+   arcs, zigzags around a player and slow floor-level blobs,
+   while a jittered, partially occluded, blur-wobbling real ball
+   still passes. When no flight passes, diagnostics name the
+   closest rejected candidate and the gate(s) it failed, value
+   vs threshold, so tuning is data-driven instead of guesswork.
+   The YOLO + moving-ball method forces person detection on
+   (the panel says why): running the ball search without person
+   exclusion is never silent. More candidate segments are extracted
    than kept and ranked by quality, so long false flights cannot
    fill the cap before a shorter true flight is considered.
    Bounces/touches end one segment and start the next (up to 3

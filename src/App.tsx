@@ -829,6 +829,7 @@ export default function App() {
   const [detectMaxBallPx, setDetectMaxBallPx] = useState(42);
   const [motionDiagnostics, setMotionDiagnostics] = useState<{
     candidates: number; frames: number; segments: number; inliers: number;
+    nearMiss: import('./core/ballMotion').BallNearMiss | null;
   } | null>(null);
   // Ball flights must never get lost among person trajectories
   // (maintainer, 2026-12-21: 22 tracks, ball not identifiable):
@@ -3628,6 +3629,7 @@ export default function App() {
           frames: motion.diagnostics.frames,
           segments: motion.segments.length,
           inliers: motion.diagnostics.inliers,
+          nearMiss: motion.diagnostics.nearMiss,
         });
         const yoloBall = associated.filter((entry) => entry.classId === SPORTS_BALL_CLASS);
         const freshSegments = motion.segments.filter((segment) => {
@@ -8832,7 +8834,13 @@ export default function App() {
                   {t('detect.method')}
                   <select
                     value={detectMethod}
-                    onChange={(e) => setDetectMethod(e.target.value as 'yolo' | 'motion' | 'both')}
+                    onChange={(e) => {
+                      const next = e.target.value as 'yolo' | 'motion' | 'both';
+                      setDetectMethod(next);
+                      // YOLO + moving ball needs person boxes for
+                      // exclusion; never run it silently without.
+                      if (next === 'both') setDetectPeople(true);
+                    }}
                   >
                     <option value="both">{t('detect.methodBoth')}</option>
                     <option value="yolo">{t('detect.methodYolo')}</option>
@@ -8842,6 +8850,9 @@ export default function App() {
                 {detectMethod !== 'yolo' && (
                   <>
                     <p className="hint-text">{t('detect.motionHint')}</p>
+                    {detectMethod === 'motion' && (
+                      <p className="hint-text" role="status">{t('detect.motionNoExclusion')}</p>
+                    )}
                     <label className="field">
                       {t('detect.motionSensitivity')}
                       <select value={detectSensitivity} onChange={(e) => setDetectSensitivity(Number(e.target.value))}>
@@ -8964,9 +8975,17 @@ export default function App() {
                   </button>
                 )}
                 <label className="field">
-                  <input type="checkbox" checked={detectPeople} onChange={(e) => setDetectPeople(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={detectMethod === 'both' ? true : detectPeople}
+                    disabled={detectMethod === 'both'}
+                    onChange={(e) => setDetectPeople(e.target.checked)}
+                  />
                   {t('detect.classPerson')}
                 </label>
+                {detectMethod === 'both' && (
+                  <p className="hint-text" role="status">{t('detect.peopleForced')}</p>
+                )}
                 <label className="field">
                   <input type="checkbox" checked={detectBall} onChange={(e) => setDetectBall(e.target.checked)} />
                   {t('detect.classBall')}
@@ -9070,6 +9089,7 @@ export default function App() {
                             disabled={detectBusy}
                             onClick={() => {
                               setDetectMethod('both');
+                              setDetectPeople(true);
                               void runDetection({ method: 'both' });
                             }}
                           >
@@ -9088,6 +9108,21 @@ export default function App() {
                       inliers: motionDiagnostics.inliers,
                     })}
                     {motionDiagnostics.segments === 0 && ` ${t('detect.motionNoneHint')}`}
+                  </p>
+                )}
+                {motionDiagnostics?.nearMiss && (
+                  <p className="hint-text" role="status">
+                    {t('detect.motionNearMiss', {
+                      points: motionDiagnostics.nearMiss.points,
+                      duration: motionDiagnostics.nearMiss.durationSeconds.toFixed(2),
+                      residual: motionDiagnostics.nearMiss.residualPx.toFixed(1),
+                      failures: motionDiagnostics.nearMiss.failures
+                        .map((failure) => t(`detect.gate.${failure.gate}`, {
+                          value: failure.value.toFixed(2),
+                          threshold: failure.threshold.toFixed(2),
+                        }))
+                        .join('; '),
+                    })}
                   </p>
                 )}
                 {activeBundle.tracks.some(isBallTrack) && (

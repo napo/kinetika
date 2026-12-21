@@ -365,4 +365,68 @@ describe('motion ball detector', () => {
     expect(best.residualPx).toBeLessThan(8);
     expect(best.meanConfidence).toBeGreaterThan(0.6);
   });
+
+  it('accepts a degraded real-world flight: jitter, occlusion, size wobble', () => {
+    // Recalibration case (2026-12-21 retest: 0 flights): centroid
+    // jitter +-4px, ball hidden on 40% of frames, diameter wobbling
+    // with blur. The tightened gates rejected this; recalibrated
+    // gates must keep it while zigzag/floor still fail above.
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    let state = 0x99;
+    const rand = () => {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      return state / 0x7fffffff;
+    };
+    for (let f = 0; f < 46; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      for (let b = 0; b < 10; b++) {
+        drawDisc(data, 60 + rand() * 730, 280 + rand() * 170,
+          5 + rand() * 8, b % 2 ? [70, 72, 75] : [210, 208, 205]);
+      }
+      if (t >= 0.3 && t <= 2.1 && f % 5 !== 2 && f % 5 !== 4) {
+        const u = t - 0.3;
+        const jitterX = (rand() - 0.5) * 8;
+        const jitterY = (rand() - 0.5) * 8;
+        const radius = 7 + rand() * 5;
+        drawDisc(data, 150 + 320 * u + jitterX, 300 - 280 * u + 160 * u * u + jitterY,
+          radius, [250, 215, 30]);
+      }
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, { sensitivity: 0.7 });
+    expect(result.segments.length).toBeGreaterThanOrEqual(1);
+    expect(result.diagnostics.nearMiss).toBeNull();
+  });
+
+  it('reports a near miss with failing gates when no flight passes', () => {
+    // A slow, shallow arc: parabolic shape but too slow to be a
+    // flight. Diagnostics must name the failing gate(s) with
+    // value vs threshold instead of a bare zero.
+    const background = backgroundFrame();
+    const frames: MotionFrame[] = [];
+    for (let f = 0; f < 46; f++) {
+      const t = f / 15;
+      const data = new Uint8ClampedArray(background);
+      drawDisc(data, 300 + 28 * t, 200 - 30 * t + 22 * t * t, 8, [250, 215, 30]);
+      frames.push({ time: t, data, width: W, height: H });
+    }
+    const result = detectBallMotion(frames, 30, {});
+    expect(result.segments).toHaveLength(0);
+    const nearMiss = result.diagnostics.nearMiss;
+    expect(nearMiss).not.toBeNull();
+    expect(nearMiss?.points).toBeGreaterThanOrEqual(6);
+    expect(nearMiss?.failures.length).toBeGreaterThanOrEqual(1);
+    for (const failure of nearMiss?.failures ?? []) {
+      expect(failure.value).not.toBe(failure.threshold);
+    }
+  });
+
+  it('prefilters candidates to top-K per frame and reports raw clutter', () => {
+    const result = detectBallMotion(clutterScene(false), 30, {});
+    expect(result.diagnostics.candidates).toBeLessThanOrEqual(8 * 46);
+    expect(result.diagnostics.candidatesBeforePrefilter)
+      .toBeGreaterThanOrEqual(result.diagnostics.candidates);
+  });
 });

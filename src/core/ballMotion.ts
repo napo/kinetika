@@ -80,16 +80,45 @@ export interface BallSegment {
   durationSeconds: number;
 }
 
+export type BallGateName =
+  | 'density' | 'blobScore' | 'travel' | 'meanSpeed' | 'residual'
+  | 'sizeConstancy' | 'medianSpeed' | 'monotonicity';
+
+/** One failed acceptance gate: measured value vs its threshold. */
+export interface BallGateFailure {
+  gate: BallGateName;
+  value: number;
+  threshold: number;
+}
+
+/**
+ * Best rejected flight candidate, for data-driven tuning: when no
+ * flight passes, the panel shows which gate(s) the closest
+ * candidate failed and by how much (maintainer retest 2026-12-21:
+ * 552 candidates, 0 flights, no way to tell why).
+ */
+export interface BallNearMiss {
+  points: number;
+  durationSeconds: number;
+  residualPx: number;
+  failures: BallGateFailure[];
+}
+
 export interface BallMotionResult {
   segments: BallSegment[];
   diagnostics: {
     frames: number;
+    /** Candidates after the per-frame top-K prefilter. */
     candidates: number;
+    /** Ball-like blobs before the prefilter (clutter volume). */
+    candidatesBeforePrefilter: number;
     candidatesPerFrame: number;
     inliers: number;
     /** Analysis resolution actually used (frames are downscaled). */
     analysisWidth: number;
     analysisHeight: number;
+    /** Closest rejected flight; null when a flight passed. */
+    nearMiss: BallNearMiss | null;
   };
 }
 
@@ -100,7 +129,11 @@ export interface BallMotionResult {
 export const BALL_ANALYSIS_MAX_WIDTH = 768;
 /** Frame cap for the median background (evenly sampled subset). */
 const BACKGROUND_MAX_FRAMES = 31;
-const MAX_CANDIDATES_PER_FRAME = 12;
+// Top-K prefilter per frame, ranked by blob score (saturation +
+// compactness first): on the maintainer's loop every frame hit the
+// old cap of 12 (552 candidates / 46 frames), so RANSAC drowned in
+// limb clutter. 8 keeps the saturated ball and cuts a third.
+const MAX_CANDIDATES_PER_FRAME = 8;
 
 /** Nearest-neighbour downscale of an RGBA frame (no-op if smaller). */
 export function downscaleRgba(
@@ -210,7 +243,7 @@ function frameCandidates(
   minDiamAnalysis: number,
   maxDiamAnalysis: number,
   excluded: Uint8Array | null,
-): { x: number; y: number; diameter: number; score: number }[] {
+): { candidates: { x: number; y: number; diameter: number; score: number }[]; rawCount: number } {
   const pixels = width * height;
   const foreground = new Uint8Array(pixels);
   for (let i = 0; i < pixels; i++) {
@@ -296,9 +329,11 @@ function frameCandidates(
       score,
     });
   }
-  return results
-    .sort((a, b) => b.score - a.score)
-    .slice(0, MAX_CANDIDATES_PER_FRAME);
+  const ranked = results.sort((a, b) => b.score - a.score);
+  return {
+    candidates: ranked.slice(0, MAX_CANDIDATES_PER_FRAME),
+    rawCount: ranked.length,
+  };
 }
 
 /** Exclusion mask from normalized person boxes, slightly expanded. */
@@ -476,24 +511,19 @@ function findSegment(
   analysisWidth: number,
   tolerancePx: number,
   minSamples: number,
-): SegmentFit | null {
+): { fit: SegmentFit | null; nearMiss: BallNearMiss | null } {
   const all = byFrame.flat();
-  if (all.length < minSamples) return null;
-  // Plausible gravity in analysis px/s^2: court-scale scenes put
-  // a = g/2 around 50-600; allow a wide, declared band and require
-  // downward acceleration — limbs and heads rarely sustain it.
+  if (all.length < minSamples) return { fit: null, nearMiss: null };
   const widthScale = analysisWidth / 854;
-  // Court-scale band: at 854px a full-court view puts a=g/2 near
-  // 230 px/s^2, a tight view near 500, a wide view near 120.
-  // The old 15..1800 band let slow limb arcs and noise fits pass.
+  // Court-scale gravity band (a = g/2 in analysis px/s^2): wide
+  // view ~120, full court ~230, tight view ~500 at 854px.
   const minGravity = 45 * widthScale;
   const maxGravity = 950 * widthScale;
   const maxHorizontalSpeed = 3.2 * analysisWidth;
   const random = seededRandom(0x9e3779b9);
-  // Dense clutter (~10 candidates/frame on real video) makes an
-  // all-ball triple rare: scale iterations with candidate count.
   const iterations = Math.min(24000, Math.max(600, all.length * 80));
   let best: SegmentFit | null = null;
+  let nearMiss: (BallNearMiss & { rank: number }) | null = null;
 
   const consider = (parabola: Parabola | null): void => {
     if (!parabola) return;
@@ -501,51 +531,50 @@ function findSegment(
     if (Math.abs(parabola.vx) > maxHorizontalSpeed) return;
     const { inliers, residualPx, score } = collectInliers(parabola, byFrame, tolerancePx);
     if (inliers.length < minSamples) return;
-    const span = (inliers[inliers.length - 1] as PxCandidate).time - (inliers[0] as PxCandidate).time;
-    if (span < 0.25) return;
-    // Density + blob quality gates: a real flight is seen on most
-    // sampled frames with ball-like blobs; sparse chance alignments
-    // of limb fragments are not.
     const firstTime = (inliers[0] as PxCandidate).time;
     const lastTime = (inliers[inliers.length - 1] as PxCandidate).time;
+    const span = lastTime - firstTime;
+    if (span < 0.25) return;
+    // Acceptance gates, recalibrated 2026-12-21 after the tightened
+    // set rejected everything on the real loop (552 candidates, 0
+    // flights): a real ball at 15 samples/s is occluded by players,
+    // blurred (diameter wobbles), and its centroid jitters a few
+    // pixels — density/residual/size/monotonicity each get slack,
+    // while zigzag (monotonicity ~0) and floor creep (speed ~0)
+    // still fail by a wide margin. Every gate is evaluated (no
+    // early exit) so a rejected candidate can report all failures.
+    const failures: BallGateFailure[] = [];
     const framesInSpan = byFrame.filter(
       (list) => list.length > 0 &&
         (list[0] as PxCandidate).time >= firstTime - 1e-9 &&
         (list[0] as PxCandidate).time <= lastTime + 1e-9,
     ).length;
-    if (framesInSpan > 0 && inliers.length / framesInSpan < 0.7) return;
+    const density = framesInSpan > 0 ? inliers.length / framesInSpan : 1;
+    if (density < 0.35) failures.push({ gate: 'density', value: density, threshold: 0.35 });
     const meanScore = inliers.reduce((sum, c) => sum + c.score, 0) / inliers.length;
-    if (meanScore < 0.42) return;
-    // A flight actually travels: reject near-stationary shallow
-    // arcs (a head/arm blob drifting) whose total displacement is
-    // a few ball diameters.
+    if (meanScore < 0.38) failures.push({ gate: 'blobScore', value: meanScore, threshold: 0.38 });
     const xs = inliers.map((c) => c.x);
     const ys = inliers.map((c) => c.y);
     const travel = Math.hypot(
       Math.max(...xs) - Math.min(...xs),
       Math.max(...ys) - Math.min(...ys),
     );
-    if (travel < Math.max(0.09 * analysisWidth, 4 * (inliers[0] as PxCandidate).diameter)) return;
-    // Mean speed gate: a flight crosses the frame; a drifting limb
-    // blob does not sustain 8% of frame width per second.
-    if (travel / span < 0.11 * analysisWidth) return;
-    // Fit residual gate: chance alignments in dense clutter
-    // (~10 candidates/frame on the maintainer's video) fit loosely;
-    // a real ball sits on its parabola within a few pixels.
-    const medianDiameter = [...inliers.map((c) => c.diameter)]
-      .sort((x, y) => x - y)[Math.floor(inliers.length / 2)] as number;
-    if (residualPx > Math.max(2.2, 0.25 * medianDiameter)) return;
-    // Size constancy: a ball keeps its diameter; a limb blob does not.
+    const travelThreshold = Math.max(0.09 * analysisWidth, 4 * (inliers[0] as PxCandidate).diameter);
+    if (travel < travelThreshold) {
+      failures.push({ gate: 'travel', value: travel / analysisWidth, threshold: travelThreshold / analysisWidth });
+    }
+    const meanSpeed = travel / span / analysisWidth;
+    if (meanSpeed < 0.08) failures.push({ gate: 'meanSpeed', value: meanSpeed, threshold: 0.08 });
     const diameters = inliers.map((c) => c.diameter).sort((x, y) => x - y);
-    const median = diameters[Math.floor(diameters.length / 2)] as number;
+    const medianDiameter = diameters[Math.floor(diameters.length / 2)] as number;
+    const residualThreshold = Math.max(3.5, 0.35 * medianDiameter);
+    if (residualPx > residualThreshold) {
+      failures.push({ gate: 'residual', value: residualPx, threshold: residualThreshold });
+    }
     const spread = diameters.filter(
-      (d) => d > median * 0.6 && d < median * 1.65,
+      (d) => d > medianDiameter * 0.55 && d < medianDiameter * 1.8,
     ).length / diameters.length;
-    // Hard size-constancy gate (was only a score adjustment):
-    // most inliers must keep a ball-like constant diameter.
-    if (spread < 0.8) return;
-    // Sustained airborne speed: median step speed, not just total
-    // travel — a slow floor-level blob and an arm arc both fail.
+    if (spread < 0.65) failures.push({ gate: 'sizeConstancy', value: spread, threshold: 0.65 });
     const stepSpeeds: number[] = [];
     let sameDirection = 0;
     let directionSteps = 0;
@@ -561,28 +590,64 @@ function findSegment(
       }
     }
     stepSpeeds.sort((x, y) => x - y);
-    const medianSpeed = stepSpeeds[Math.floor(stepSpeeds.length / 2)] ?? 0;
-    if (medianSpeed < 0.1 * analysisWidth) return;
-    // Zigzag rejection: a flight's x is monotonic (gravity acts on
-    // y only); a blob bouncing around a player reverses constantly.
-    if (directionSteps >= 4 && sameDirection / directionSteps < 0.8) return;
+    const medianSpeed = (stepSpeeds[Math.floor(stepSpeeds.length / 2)] ?? 0) / analysisWidth;
+    if (medianSpeed < 0.07) failures.push({ gate: 'medianSpeed', value: medianSpeed, threshold: 0.07 });
+    const monotonicity = directionSteps >= 4 ? sameDirection / directionSteps : 1;
+    if (monotonicity < 0.7) {
+      failures.push({ gate: 'monotonicity', value: monotonicity, threshold: 0.7 });
+    }
+    if (failures.length > 0) {
+      // Near miss: fewest failed gates, then most inliers. Only
+      // candidates failing at most 3 gates are worth reporting —
+      // anything worse is clutter, not a tuning signal.
+      if (failures.length <= 3) {
+        const rank = failures.length * 1000 - inliers.length;
+        if (!nearMiss || rank < nearMiss.rank) {
+          nearMiss = {
+            points: inliers.length,
+            durationSeconds: span,
+            residualPx,
+            failures,
+            rank,
+          };
+        }
+      }
+      return;
+    }
     const adjusted = score * (0.6 + 0.4 * spread);
     if (!best || adjusted > best.score) {
       best = { parabola, inliers, residualPx, score: adjusted };
     }
   };
 
+  // Score-weighted triple sampling: pick 3 distinct frames, then a
+  // candidate in each weighted by blob score^2, so saturated
+  // compact blobs (the ball) seed far more triples than limb
+  // fragments in dense clutter.
+  const nonEmpty = byFrame.filter((list) => list.length > 0);
+  const pickWeighted = (list: readonly PxCandidate[]): PxCandidate => {
+    let total = 0;
+    for (const c of list) total += c.score * c.score + 0.01;
+    let roll = random() * total;
+    for (const c of list) {
+      roll -= c.score * c.score + 0.01;
+      if (roll <= 0) return c;
+    }
+    return list[list.length - 1] as PxCandidate;
+  };
   for (let i = 0; i < iterations; i++) {
-    const picks = new Set<number>();
-    while (picks.size < 3) picks.add(Math.floor(random() * all.length));
-    const triple = [...picks].map((index) => all[index] as PxCandidate)
+    if (nonEmpty.length < 3) break;
+    const framePicks = new Set<number>();
+    while (framePicks.size < 3) framePicks.add(Math.floor(random() * nonEmpty.length));
+    const triple = [...framePicks]
+      .map((index) => pickWeighted(nonEmpty[index] as readonly PxCandidate[]))
       .sort((a, b) => a.time - b.time);
-    const times = new Set(triple.map((p) => p.time));
-    if (times.size < 3) continue;
     if ((triple[2] as PxCandidate).time - (triple[0] as PxCandidate).time < 0.12) continue;
     consider(fitParabola(triple));
   }
-  if (!best) return null;
+  const stripRank = (miss: (BallNearMiss & { rank: number }) | null): BallNearMiss | null =>
+    miss ? { points: miss.points, durationSeconds: miss.durationSeconds, residualPx: miss.residualPx, failures: miss.failures } : null;
+  if (!best) return { fit: null, nearMiss: stripRank(nearMiss) };
   // Refit on inliers and recollect, twice: tightens the parabola
   // onto the measured points instead of the seed triple.
   let current: SegmentFit = best;
@@ -593,7 +658,7 @@ function findSegment(
     if (inliers.length < minSamples) break;
     current = { parabola: refit, inliers, residualPx, score };
   }
-  return current;
+  return { fit: current, nearMiss: null };
 }
 
 /**
@@ -621,8 +686,9 @@ export function detectBallMotion(
     return {
       segments: [],
       diagnostics: {
-        frames: sorted.length, candidates: 0, candidatesPerFrame: 0,
-        inliers: 0, analysisWidth: 0, analysisHeight: 0,
+        frames: sorted.length, candidates: 0, candidatesBeforePrefilter: 0,
+        candidatesPerFrame: 0, inliers: 0, analysisWidth: 0,
+        analysisHeight: 0, nearMiss: null,
       },
     };
   }
@@ -641,9 +707,10 @@ export function detectBallMotion(
   const minDiamAnalysis = Math.max(2.5, minBallPx * scale);
   const maxDiamAnalysis = Math.max(minDiamAnalysis + 1, maxBallPx * scale);
 
+  let candidatesBeforePrefilter = 0;
   let byFrame: PxCandidate[][] = scaled.map((frame, index) => {
     const excluded = exclusionMask(frame.personBoxes, analysisWidth, analysisHeight);
-    return frameCandidates(
+    const found = frameCandidates(
       (channels[index] as { gray: Uint8Array }).gray,
       background,
       (channels[index] as { sat: Uint8Array }).sat,
@@ -654,7 +721,9 @@ export function detectBallMotion(
       minDiamAnalysis,
       maxDiamAnalysis,
       excluded,
-    ).map((candidate) => ({ time: frame.time, ...candidate }));
+    );
+    candidatesBeforePrefilter += found.rawCount;
+    return found.candidates.map((candidate) => ({ time: frame.time, ...candidate }));
   });
   const candidateCount = byFrame.reduce((sum, list) => sum + list.length, 0);
   const tolerancePx = Math.max(7, maxDiamAnalysis * 0.55);
@@ -664,9 +733,16 @@ export function detectBallMotion(
   // maintainer's loop three long false flights filled the cap
   // before the shorter true flight was even considered.
   const extracted: BallSegment[] = [];
+  let nearMiss: BallNearMiss | null = null;
   for (let s = 0; s < maxSegments + 3; s++) {
-    const fit = findSegment(byFrame, analysisWidth, tolerancePx, minSamples);
-    if (!fit) break;
+    const found = findSegment(byFrame, analysisWidth, tolerancePx, minSamples);
+    const fit = found.fit;
+    if (!fit) {
+      // Only the first failure matters: if no segment was extracted
+      // at all, its near miss is the tuning signal.
+      if (extracted.length === 0) nearMiss = found.nearMiss;
+      break;
+    }
     const fitQuality = Math.max(0, 1 - fit.residualPx / tolerancePx);
     const measured: TrackSample[] = fit.inliers.map((candidate) => ({
       time: candidate.time,
@@ -710,10 +786,22 @@ export function detectBallMotion(
     diagnostics: {
       frames: sorted.length,
       candidates: candidateCount,
+      candidatesBeforePrefilter,
       candidatesPerFrame: sorted.length > 0 ? candidateCount / sorted.length : 0,
       inliers: totalInliers,
       analysisWidth,
       analysisHeight,
+      nearMiss: nearMiss && segments.length === 0
+        ? {
+            ...nearMiss,
+            residualPx: nearMiss.residualPx / scale,
+            failures: nearMiss.failures.map((failure) =>
+              failure.gate === 'residual'
+                ? { ...failure, value: failure.value / scale, threshold: failure.threshold / scale }
+                : failure,
+            ),
+          }
+        : null,
     },
   };
 }
@@ -749,7 +837,7 @@ export function ballMotionCandidates(
       (channels[index] as { sat: Uint8Array }).sat, backgroundSat,
       analysisWidth, analysisHeight,
       threshold, minDiamAnalysis, maxDiamAnalysis, excluded,
-    )) {
+    ).candidates) {
       out.push({
         time: frame.time,
         x: candidate.x / analysisWidth,
