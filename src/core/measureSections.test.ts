@@ -8,6 +8,7 @@ import {
   defaultMeasureSections,
   measureSummary,
   parseMeasureSections,
+  revealResultsSection,
   toggleMeasureSection,
   trackSummary,
 } from './measureSections';
@@ -23,14 +24,14 @@ const base = {
 describe('defaultMeasureSections', () => {
   it('opens calibrate and track for a fresh video', () => {
     expect(defaultMeasureSections(base)).toEqual({
-      calibrate: true, track: true, detect: false, measure: false, charts: false,
+      calibrate: true, track: true, detect: false, results: false, measure: false, charts: false,
     });
   });
 
   it('opens only detection once calibrated but without tracks', () => {
     const state = defaultMeasureSections({ ...base, calibrated: true });
     expect(state).toEqual({
-      calibrate: false, track: false, detect: true, measure: false, charts: false,
+      calibrate: false, track: false, detect: true, results: false, measure: false, charts: false,
     });
   });
 
@@ -46,7 +47,7 @@ describe('defaultMeasureSections', () => {
       ...base, calibrated: true, trackCount: 3, angleCount: 1,
     });
     expect(state).toEqual({
-      calibrate: false, track: false, detect: false, measure: true, charts: true,
+      calibrate: false, track: false, detect: false, results: false, measure: true, charts: true,
     });
   });
 
@@ -66,7 +67,7 @@ describe('defaultMeasureSections', () => {
 describe('section state persistence', () => {
   it('parses a stored state and toggles one section', () => {
     const parsed = parseMeasureSections({
-      calibrate: false, track: true, detect: false, measure: false, charts: true,
+      calibrate: false, track: true, detect: false, results: false, measure: false, charts: true,
     });
     expect(parsed).not.toBeNull();
     expect(toggleMeasureSection(parsed!, 'track').track).toBe(false);
@@ -81,7 +82,7 @@ describe('section state persistence', () => {
 
   it('accordion: opening a third section closes the earliest other', () => {
     const state = {
-      calibrate: true, track: true, detect: false, measure: false, charts: false,
+      calibrate: true, track: true, detect: false, results: false, measure: false, charts: false,
     };
     const next = toggleMeasureSection(state, 'detect');
     expect(next.detect).toBe(true);
@@ -90,12 +91,22 @@ describe('section state persistence', () => {
     expect(next.track).toBe(true);
   });
 
+  it('reveals Results after a tracking run, keeping accordion discipline', () => {
+    const state = {
+      calibrate: false, track: true, detect: true, results: false, measure: false, charts: false,
+    };
+    const next = revealResultsSection(state);
+    expect(next.results).toBe(true);
+    expect(Object.values(next).filter(Boolean)).toHaveLength(2);
+    expect(revealResultsSection(next)).toBe(next);
+  });
+
   it('rejects malformed stored state', () => {
     expect(parseMeasureSections(null)).toBeNull();
     expect(parseMeasureSections('track')).toBeNull();
     expect(parseMeasureSections({ track: true })).toBeNull();
     expect(
-      parseMeasureSections({ calibrate: 'yes', track: true, detect: false, measure: false, charts: false }),
+      parseMeasureSections({ calibrate: 'yes', track: true, detect: false, results: false, measure: false, charts: false }),
     ).toBeNull();
   });
 });

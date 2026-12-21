@@ -12,7 +12,7 @@
  * (i18n keys + params) are decided here and tested without React.
  */
 
-export const MEASURE_SECTIONS = ['calibrate', 'track', 'detect', 'measure', 'charts'] as const;
+export const MEASURE_SECTIONS = ['calibrate', 'track', 'detect', 'results', 'measure', 'charts'] as const;
 export type MeasureSectionId = (typeof MEASURE_SECTIONS)[number];
 
 export type MeasureSectionState = Record<MeasureSectionId, boolean>;
@@ -35,17 +35,17 @@ export interface MeasureContext {
  */
 export function defaultMeasureSections(context: MeasureContext): MeasureSectionState {
   if (!context.calibrated && context.trackCount === 0) {
-    return { calibrate: true, track: true, detect: false, measure: false, charts: false };
+    return { calibrate: true, track: true, detect: false, results: false, measure: false, charts: false };
   }
   if (context.trackCount === 0) {
     // Calibrated, no tracks: automatic detection is the fastest
     // way to get tracks, manual tracking stays one tap away.
-    return { calibrate: false, track: false, detect: true, measure: false, charts: false };
+    return { calibrate: false, track: false, detect: true, results: false, measure: false, charts: false };
   }
   if (context.angleCount === 0 && context.segmentCount === 0) {
-    return { calibrate: false, track: true, detect: false, measure: true, charts: false };
+    return { calibrate: false, track: true, detect: false, results: false, measure: true, charts: false };
   }
-  return { calibrate: false, track: false, detect: false, measure: true, charts: true };
+  return { calibrate: false, track: false, detect: false, results: false, measure: true, charts: true };
 }
 
 /** Parse persisted section state defensively; null when unusable. */
@@ -54,9 +54,9 @@ export function parseMeasureSections(value: unknown): MeasureSectionState | null
   const record = value as Record<string, unknown>;
   const state = {} as MeasureSectionState;
   for (const id of MEASURE_SECTIONS) {
-    // Legacy persisted state predates the detect section: accept
-    // it with detect closed instead of discarding the whole choice.
-    if (id === 'detect' && record[id] === undefined) {
+    // Legacy persisted state predates the detect/results sections:
+    // accept it with those closed instead of discarding the choice.
+    if ((id === 'detect' || id === 'results') && record[id] === undefined) {
       state[id] = false;
       continue;
     }
@@ -81,6 +81,16 @@ export function toggleMeasureSection(
     }
   }
   return next;
+}
+
+/**
+ * Workflow sequence (maintainer 2026-12-21): tracking controls and
+ * results are distinct steps; when a manual or automatic tracking
+ * run finishes, Results opens next (accordion discipline kept).
+ */
+export function revealResultsSection(state: MeasureSectionState): MeasureSectionState {
+  if (state.results) return state;
+  return toggleMeasureSection(state, 'results');
 }
 
 export function detectSummary(detectedTrackCount: number): SectionSummary {

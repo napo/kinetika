@@ -791,3 +791,10 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .detect-panel, .panel-subsection, .panel-subsection-body { min-width: 0; }
 .detect-panel select, .detect-panel button { max-width: 100%; }
 .detect-panel .hint-text { overflow-wrap: break-word; }
+.detect-near-miss {
+  border: 1px solid var(--accent, #e3b341);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-weight: 600;
+  overflow-wrap: break-word;
+}

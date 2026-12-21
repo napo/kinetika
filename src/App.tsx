@@ -199,6 +199,7 @@ import {
   defaultMeasureSections,
   measureSummary,
   parseMeasureSections,
+  revealResultsSection,
   toggleMeasureSection,
   trackSummary,
   type MeasureSectionId,
@@ -836,7 +837,10 @@ export default function App() {
   const [detectThreshold, setDetectThreshold] = useState(0.25);
   const [detectSampleFps, setDetectSampleFps] = useState(8);
   const [detectInputSize, setDetectInputSize] = useState(960); // small ball default; 640 faster
-  const [detectPeople, setDetectPeople] = useState(true);
+  // Player tracks are opt-in (maintainer 2026-12-21: why forced
+  // player tracking?): person boxes still exclude bodies from
+  // the ball search internally, but create no tracks by default.
+  const [detectPeople, setDetectPeople] = useState(false);
   const [detectBall, setDetectBall] = useState(true);
   const [detectLoopOnly, setDetectLoopOnly] = useState(true);
   const [detectTiling, setDetectTiling] = useState(false);
@@ -969,8 +973,9 @@ export default function App() {
         return null;
       }
     });
-  /** Detection subsections (Method/Parameters/Results), persisted. */
-  const [detectGroups, setDetectGroups] = useState<{ method: boolean; params: boolean; results: boolean }>(() => {
+  /** Detection control subsections (Method/Parameters), persisted.
+   * Results live in their own workflow section after Detect. */
+  const [detectGroups, setDetectGroups] = useState<{ method: boolean; params: boolean }>(() => {
     try {
       const raw = storageGet('kinetika-detect-groups-v1');
       if (raw) {
@@ -978,13 +983,12 @@ export default function App() {
         return {
           method: parsed.method !== false,
           params: parsed.params === true,
-          results: parsed.results !== false,
         };
       }
     } catch { /* fall through to defaults */ }
-    return { method: true, params: false, results: true };
+    return { method: true, params: false };
   });
-  const toggleDetectGroup = (id: 'method' | 'params' | 'results') => {
+  const toggleDetectGroup = (id: 'method' | 'params') => {
     const next = { ...detectGroups, [id]: !detectGroups[id] };
     setDetectGroups(next);
     try { storageSet('kinetika-detect-groups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
@@ -1247,6 +1251,17 @@ export default function App() {
       // Storage unavailable: the choice simply does not persist.
     }
   };
+  /** After any tracking run, Results is the next step: open it. */
+  const openResultsSection = useCallback(() => {
+    setMeasureSectionChoice((prev) => {
+      const next = revealResultsSection(prev ?? measureSections);
+      try {
+        storageSet('kinetika-measure-sections-v1', JSON.stringify(next));
+      } catch { /* choice simply does not persist */ }
+      return next;
+    });
+  }, [measureSections]);
+
   const durationB = Number.isFinite(metaB.duration) ? metaB.duration : 0;
   const aspectOverrideRatio =
     aspectOverride === '4:3' ? 4 / 3
@@ -3426,6 +3441,7 @@ export default function App() {
     } finally {
       autoRunRef.current = false;
       setAutoTracking(false);
+      openResultsSection();
       setNotice(
         t('tracks.autoDone', {
           time: formatTimecode(currentTime).slice(3),
@@ -3446,7 +3462,7 @@ export default function App() {
   }, [
     selectedTrack, source, sourceB, autoTracking, templateSize, trackStep, fps,
     fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight,
-    pushHistory, updateTrack, seekTo, seekB, t, activePane,
+    pushHistory, updateTrack, seekTo, seekB, t, activePane, openResultsSection,
   ]);
 
 
@@ -3583,6 +3599,7 @@ export default function App() {
     const method = overrides?.method ?? detectMethod;
     const useYolo = method !== 'motion';
     const useMotion = method !== 'yolo';
+    let producedResults = false;
     setDetectBusy(true);
     detectCancelRef.current = false;
     try {
@@ -3673,15 +3690,17 @@ export default function App() {
         setDetectProgress({ done: i + 1, total: times.length, ms: totalMs / (i + 1) });
         await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
+      producedResults = true;
       if (useYolo) {
         setDetectDiagnostics({
           classes: summarizeDetections(frames, [PERSON_CLASS, SPORTS_BALL_CLASS]),
           frames: frames.length,
         });
       }
-      const associated = useYolo
+      const associated = (useYolo
         ? associateDetections(frames, paneFps, { minSamples: detectMinSamples })
-        : [];
+        : []
+      ).filter((entry) => detectPeople || entry.classId !== PERSON_CLASS);
       const className = (classId: number) =>
         classId === PERSON_CLASS
           ? t('detect.classNamePerson')
@@ -3802,13 +3821,14 @@ export default function App() {
     } finally {
       setDetectBusy(false);
       setDetectProgress(null);
+      if (producedResults) openResultsSection();
     }
   }, [
     activePane, source, sourceB, detectBusy, detectMethod, ensureDetectSession, duration,
     durationB, fps, fpsB, detectLoopOnly, range, detectSampleFps,
     detectPeople, detectBall, detectThreshold, detectTiling, detectMinSamples, detectInputSize,
     detectSensitivity, detectMinBallPx, detectMaxBallPx, activeBundle.tracks.length,
-    pushHistory, updateBundle, detectErrorReason, t,
+    pushHistory, updateBundle, detectErrorReason, t, openResultsSection,
   ]);
 
   // --- Phase 9b: style presets, custom tools, KVA import ------------------
@@ -9189,9 +9209,6 @@ export default function App() {
                     onChange={(e) => {
                       const next = e.target.value as 'yolo' | 'motion' | 'both';
                       setDetectMethod(next);
-                      // YOLO + moving ball needs person boxes for
-                      // exclusion; never run it silently without.
-                      if (next === 'both') setDetectPeople(true);
                     }}
                   >
                     <option value="both">{t('detect.methodBoth')}</option>
@@ -9199,6 +9216,18 @@ export default function App() {
                     <option value="motion">{t('detect.methodMotion')}</option>
                   </select>
                 </label>
+                <label className="field">
+                  <input
+                    type="checkbox"
+                    checked={detectPeople}
+                    onChange={(e) => setDetectPeople(e.target.checked)}
+                  />
+                  {t('detect.classPerson')}
+                </label>
+                <p className="hint-text">{t('detect.createPeopleHint')}</p>
+                {detectMethod === 'both' && (
+                  <p className="hint-text" role="status">{t('detect.peopleForced')}</p>
+                )}
                 {detectMethod !== 'yolo' && (
                   <>
                     <p className="hint-text">{t('detect.motionHint')}</p>
@@ -9332,18 +9361,6 @@ export default function App() {
                   </button>
                 )}
                 <label className="field">
-                  <input
-                    type="checkbox"
-                    checked={detectMethod === 'both' ? true : detectPeople}
-                    disabled={detectMethod === 'both'}
-                    onChange={(e) => setDetectPeople(e.target.checked)}
-                  />
-                  {t('detect.classPerson')}
-                </label>
-                {detectMethod === 'both' && (
-                  <p className="hint-text" role="status">{t('detect.peopleForced')}</p>
-                )}
-                <label className="field">
                   <input type="checkbox" checked={detectBall} onChange={(e) => setDetectBall(e.target.checked)} />
                   {t('detect.classBall')}
                 </label>
@@ -9414,7 +9431,50 @@ export default function App() {
                     })}
                   </p>
                 )}
-                <PanelSubsection title={t('detect.groupResults')} open={detectGroups.results} onToggle={() => toggleDetectGroup('results')}>
+              </div>
+            </div>
+          </MeasureSection>
+          <MeasureSection
+            title={t('measure.stepResults')}
+            subtitle={t('measure.stepResultsSub')}
+            summary={(() => {
+              const summary = detectSummary(
+                activeBundle.tracks.filter((track) => track.kind === 'ball' || track.kind === 'person').length,
+              );
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.results}
+            onToggle={() => toggleMeasureStep('results')}
+          >
+            <div className="group">
+              <div className="detect-panel">
+                {!detectDiagnostics && !motionDiagnostics && activeBundle.tracks.length === 0 && (
+                  <p className="hint-text">{t('detect.resultsEmpty')}</p>
+                )}
+                {activeBundle.tracks.length > 0 && (
+                  <p className="hint-text" role="status">
+                    {t('detect.resultsTracks', { count: activeBundle.tracks.length })}
+                    {': '}
+                    {pinBallTracksFirst(activeBundle.tracks)
+                      .map((track) => `${track.name} (${track.samples.length})`)
+                      .join(' · ')}
+                  </p>
+                )}
+                {motionDiagnostics?.nearMiss && (
+                  <p className="detect-near-miss" role="alert">
+                    {t('detect.motionNearMiss', {
+                      points: motionDiagnostics.nearMiss.points,
+                      duration: motionDiagnostics.nearMiss.durationSeconds.toFixed(2),
+                      residual: motionDiagnostics.nearMiss.residualPx.toFixed(1),
+                      failures: motionDiagnostics.nearMiss.failures
+                        .map((failure) => t(`detect.gate.${failure.gate}`, {
+                          value: failure.value.toFixed(2),
+                          threshold: failure.threshold.toFixed(2),
+                        }))
+                        .join('; '),
+                    })}
+                  </p>
+                )}
                 {detectDiagnostics && (
                   <>
                     <p className="hint-text" role="status">
@@ -9448,7 +9508,6 @@ export default function App() {
                             disabled={detectBusy}
                             onClick={() => {
                               setDetectMethod('both');
-                              setDetectPeople(true);
                               void runDetection({ method: 'both' });
                             }}
                           >
@@ -9479,21 +9538,6 @@ export default function App() {
                             value: failure.value.toFixed(2),
                             threshold: failure.threshold.toFixed(2),
                           })))
-                        .join('; '),
-                    })}
-                  </p>
-                )}
-                {motionDiagnostics?.nearMiss && (
-                  <p className="hint-text" role="status">
-                    {t('detect.motionNearMiss', {
-                      points: motionDiagnostics.nearMiss.points,
-                      duration: motionDiagnostics.nearMiss.durationSeconds.toFixed(2),
-                      residual: motionDiagnostics.nearMiss.residualPx.toFixed(1),
-                      failures: motionDiagnostics.nearMiss.failures
-                        .map((failure) => t(`detect.gate.${failure.gate}`, {
-                          value: failure.value.toFixed(2),
-                          threshold: failure.threshold.toFixed(2),
-                        }))
                         .join('; '),
                     })}
                   </p>
@@ -9564,7 +9608,6 @@ export default function App() {
                       ))}
                   </div>
                 )}
-                </PanelSubsection>
               </div>
             </div>
           </MeasureSection>
