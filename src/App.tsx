@@ -954,6 +954,27 @@ export default function App() {
     setDetectGroups(next);
     try { storageSet('kinetika-detect-groups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
   };
+  /**
+   * Measure subsections that used to float as loose boxes above the
+   * workflow (maintainer 2026-12-21: incoherent, not button-like):
+   * data import now lives inside Track, lens/camera corrections
+   * inside Calibrate. Persisted, closed by default.
+   */
+  const [measureSubGroups, setMeasureSubGroups] = useState<{ importData: boolean; corrections: boolean }>(() => {
+    try {
+      const raw = storageGet('kinetika-measure-subgroups-v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        return { importData: parsed.importData === true, corrections: parsed.corrections === true };
+      }
+    } catch { /* fall through to defaults */ }
+    return { importData: false, corrections: false };
+  });
+  const toggleMeasureSubGroup = (id: 'importData' | 'corrections') => {
+    const next = { ...measureSubGroups, [id]: !measureSubGroups[id] };
+    setMeasureSubGroups(next);
+    try { storageSet('kinetika-measure-subgroups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
+  };
   const [recentVideos, setRecentVideos] = useState<RecentVideo[]>(() => loadRecentVideos());
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>(() =>
     loadRecentProjects(),
@@ -8153,167 +8174,6 @@ export default function App() {
             </span>
           </section>
 
-          <section className="group-box" aria-label={t('measure.importTitle')}>
-            <h3>{t('measure.importTitle')}</h3>
-            <p className="hint-text">{t('measure.importHint')}</p>
-            <span className="group">
-              <button type="button" disabled={!activeSource} onClick={() => csvInputRef.current?.click()}>
-                CSV
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => srtInputRef.current?.click()}>
-                SRT
-              </button>
-            </span>
-            {selectedTrack && selectedTrack.samples.length >= 16 && (() => {
-              const freq = dominantFrequency(
-                selectedTrack.samples.map((sample) => sample.time),
-                selectedTrack.samples.map((sample) => sample.point.y),
-              );
-              return freq ? (
-                <p className="hint-text">
-                  {t('measure.dominantFrequency', {
-                    hz: freq.hz.toFixed(2),
-                    period: freq.periodSec.toFixed(2),
-                  })}
-                </p>
-              ) : null;
-            })()}
-            <span className="group">
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.trc.current?.click()}>
-                {t('parity.importTrc')}
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.openPose.current?.click()}>
-                {t('parity.importOpenPose')}
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.image.current?.click()}>
-                {t('parity.importImage')}
-              </button>
-            </span>
-            <p className="hint-text">{t('parity.importHint')}</p>
-            <span className="group">
-              <button
-                type="button"
-                disabled={!activeSource || !selectedTrack || selectedTrack.samples.length === 0 || autoTracking}
-                onClick={() => void circleTrack()}
-              >
-                {t('parity.circleTrack')}
-              </button>
-              {autoTracking && (
-                <button type="button" onClick={() => { autoCancelRef.current = true; }}>
-                  {t('export.cancel')}
-                </button>
-              )}
-            </span>
-            <p className="hint-text">{t('parity.circleHint')}</p>
-            {selectedTrack && selectedTrack.samples.length >= 16 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const freq = dominantFrequency(
-                    selectedTrack.samples.map((sample) => sample.time),
-                    selectedTrack.samples.map((sample) => sample.point.y),
-                  );
-                  if (freq) {
-                    setMetronome((prev) => ({
-                      ...prev,
-                      enabled: true,
-                      bpm: Math.round(Math.max(20, Math.min(300, bpmFromHz(freq.hz)))),
-                    }));
-                  }
-                }}
-              >
-                {t('parity.metronomeFromTrack')}
-              </button>
-            )}
-          </section>
-
-          <section className="group-box" aria-label={t('parity.lens')}>
-            <h3>{t('parity.lens')}</h3>
-            <label className="field">
-              <input
-                type="checkbox"
-                checked={activeBundle.lens?.enabled ?? false}
-                onChange={(e) =>
-                  updateBundle(activePane, (bundle) => ({
-                    ...bundle,
-                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: e.target.checked },
-                  }))
-                }
-              />{' '}
-              {t('parity.lensEnable')}
-            </label>
-            <label className="field">
-              {t('parity.lensK1')} {(activeBundle.lens?.k1 ?? 0).toFixed(2)}
-              <input
-                type="range"
-                min="-0.6"
-                max="0.6"
-                step="0.01"
-                value={activeBundle.lens?.k1 ?? 0}
-                onChange={(e) =>
-                  updateBundle(activePane, (bundle) => ({
-                    ...bundle,
-                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k1: Number(e.target.value) },
-                  }))
-                }
-              />
-            </label>
-            <label className="field">
-              {t('parity.lensK2')} {(activeBundle.lens?.k2 ?? 0).toFixed(2)}
-              <input
-                type="range"
-                min="-0.4"
-                max="0.4"
-                step="0.01"
-                value={activeBundle.lens?.k2 ?? 0}
-                onChange={(e) =>
-                  updateBundle(activePane, (bundle) => ({
-                    ...bundle,
-                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k2: Number(e.target.value) },
-                  }))
-                }
-              />
-            </label>
-            <p className="hint-text">{t('parity.lensHint')}</p>
-            <h3>{t('parity.cameraMotion')}</h3>
-            <label className="field">
-              <input
-                type="checkbox"
-                checked={activeBundle.cameraMotion?.enabled ?? false}
-                onChange={(e) =>
-                  updateBundle(activePane, (bundle) => ({
-                    ...bundle,
-                    cameraMotion: {
-                      enabled: e.target.checked,
-                      trackId: bundle.cameraMotion?.trackId ?? bundle.selectedTrackId,
-                    },
-                  }))
-                }
-              />{' '}
-              {t('parity.cameraMotionEnable')}
-            </label>
-            <label className="field">
-              {t('parity.cameraMotionTrack')}
-              <select
-                value={activeBundle.cameraMotion?.trackId ?? ''}
-                onChange={(e) =>
-                  updateBundle(activePane, (bundle) => ({
-                    ...bundle,
-                    cameraMotion: { enabled: true, trackId: e.target.value || null },
-                  }))
-                }
-              >
-                <option value="">—</option>
-                {activeBundle.tracks.map((track) => (
-                  <option key={track.id} value={track.id}>
-                    {track.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <p className="hint-text">{t('parity.cameraMotionHint')}</p>
-          </section>
-
           <MeasureSection
             title={t('measure.stepCalibrate')}
             subtitle={t('measure.stepCalibrateSub')}
@@ -8669,6 +8529,94 @@ export default function App() {
             />
               </>
             )}
+                      <PanelSubsection title={t('measure.correctionsTitle')} open={measureSubGroups.corrections} onToggle={() => toggleMeasureSubGroup('corrections')}>
+
+            <h3>{t('parity.lens')}</h3>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={activeBundle.lens?.enabled ?? false}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: e.target.checked },
+                  }))
+                }
+              />{' '}
+              {t('parity.lensEnable')}
+            </label>
+            <label className="field">
+              {t('parity.lensK1')} {(activeBundle.lens?.k1 ?? 0).toFixed(2)}
+              <input
+                type="range"
+                min="-0.6"
+                max="0.6"
+                step="0.01"
+                value={activeBundle.lens?.k1 ?? 0}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k1: Number(e.target.value) },
+                  }))
+                }
+              />
+            </label>
+            <label className="field">
+              {t('parity.lensK2')} {(activeBundle.lens?.k2 ?? 0).toFixed(2)}
+              <input
+                type="range"
+                min="-0.4"
+                max="0.4"
+                step="0.01"
+                value={activeBundle.lens?.k2 ?? 0}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    lens: { ...(bundle.lens ?? DEFAULT_LENS_DISTORTION), enabled: true, k2: Number(e.target.value) },
+                  }))
+                }
+              />
+            </label>
+            <p className="hint-text">{t('parity.lensHint')}</p>
+            <h3>{t('parity.cameraMotion')}</h3>
+            <label className="field">
+              <input
+                type="checkbox"
+                checked={activeBundle.cameraMotion?.enabled ?? false}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    cameraMotion: {
+                      enabled: e.target.checked,
+                      trackId: bundle.cameraMotion?.trackId ?? bundle.selectedTrackId,
+                    },
+                  }))
+                }
+              />{' '}
+              {t('parity.cameraMotionEnable')}
+            </label>
+            <label className="field">
+              {t('parity.cameraMotionTrack')}
+              <select
+                value={activeBundle.cameraMotion?.trackId ?? ''}
+                onChange={(e) =>
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    cameraMotion: { enabled: true, trackId: e.target.value || null },
+                  }))
+                }
+              >
+                <option value="">—</option>
+                {activeBundle.tracks.map((track) => (
+                  <option key={track.id} value={track.id}>
+                    {track.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="hint-text">{t('parity.cameraMotionHint')}</p>
+          
+            </PanelSubsection>
           </MeasureSection>
           <MeasureSection
             title={t('measure.stepTrack')}
@@ -9000,6 +8948,81 @@ export default function App() {
                 />
               </div>
             )}
+                      <PanelSubsection title={t('measure.importTitle')} open={measureSubGroups.importData} onToggle={() => toggleMeasureSubGroup('importData')}>
+
+            
+            <p className="hint-text">{t('measure.importHint')}</p>
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => csvInputRef.current?.click()}>
+                CSV
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => srtInputRef.current?.click()}>
+                SRT
+              </button>
+            </span>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (() => {
+              const freq = dominantFrequency(
+                selectedTrack.samples.map((sample) => sample.time),
+                selectedTrack.samples.map((sample) => sample.point.y),
+              );
+              return freq ? (
+                <p className="hint-text">
+                  {t('measure.dominantFrequency', {
+                    hz: freq.hz.toFixed(2),
+                    period: freq.periodSec.toFixed(2),
+                  })}
+                </p>
+              ) : null;
+            })()}
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.trc.current?.click()}>
+                {t('parity.importTrc')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.openPose.current?.click()}>
+                {t('parity.importOpenPose')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.image.current?.click()}>
+                {t('parity.importImage')}
+              </button>
+            </span>
+            <p className="hint-text">{t('parity.importHint')}</p>
+            <span className="group">
+              <button
+                type="button"
+                disabled={!activeSource || !selectedTrack || selectedTrack.samples.length === 0 || autoTracking}
+                onClick={() => void circleTrack()}
+              >
+                {t('parity.circleTrack')}
+              </button>
+              {autoTracking && (
+                <button type="button" onClick={() => { autoCancelRef.current = true; }}>
+                  {t('export.cancel')}
+                </button>
+              )}
+            </span>
+            <p className="hint-text">{t('parity.circleHint')}</p>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const freq = dominantFrequency(
+                    selectedTrack.samples.map((sample) => sample.time),
+                    selectedTrack.samples.map((sample) => sample.point.y),
+                  );
+                  if (freq) {
+                    setMetronome((prev) => ({
+                      ...prev,
+                      enabled: true,
+                      bpm: Math.round(Math.max(20, Math.min(300, bpmFromHz(freq.hz)))),
+                    }));
+                  }
+                }}
+              >
+                {t('parity.metronomeFromTrack')}
+              </button>
+            )}
+          
+            </PanelSubsection>
           </MeasureSection>
           <MeasureSection
             title={t('measure.stepDetect')}
@@ -9992,6 +10015,10 @@ export default function App() {
                 )}
               </>
             )}
+                      <p className="hint-text">{t('measure.chartsExportHint')}</p>
+            <button type="button" onClick={() => switchMode('export')}>
+              {t('measure.openExport')}
+            </button>
           </MeasureSection>
           </>
           )}

@@ -672,20 +672,33 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
   text-align: left; padding: 10px 12px; background: transparent;
   border: 0; border-radius: 0; cursor: pointer; height: auto; min-height: 0;
 }
-.measure-step-head:hover, .measure-step-head:focus-visible { background: var(--panel-2); }
+.measure-step-head:hover { background: var(--panel-2); }
+.measure-step-head:focus-visible, .panel-subsection-head:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.measure-step.open { border-color: var(--accent); }
+.measure-step.open .measure-step-head { background: var(--panel-2); border-bottom: 1px solid var(--border); }
 .measure-step-text { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
 .measure-step-title { display: block; font-weight: 700; font-size: 14.5px; }
 .measure-step-sub { display: block; color: var(--muted); font-size: 12px; }
 .measure-step-summary { display: block; color: var(--accent); font-size: 12.5px; font-weight: 600; }
-.measure-step-chevron { font-size: 15px; line-height: 1.4; color: var(--muted); }
+.measure-step-chevron {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border: 1px solid var(--border); border-radius: 6px;
+  font-size: 14px; line-height: 1; color: var(--text); background: var(--panel-2);
+}
+.measure-step-head:hover .measure-step-chevron,
+.panel-subsection-head:hover .measure-step-chevron { border-color: var(--accent); color: var(--accent); }
 .measure-step-body { padding: 2px 12px 12px; }
 .measure-step-body > section { margin: 0; }
 .panel-subsection { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
 .panel-subsection-head {
-  display: flex; justify-content: space-between; width: 100%;
-  background: none; border: 0; padding: 8px 2px; cursor: pointer;
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%;
+  background: none; border: 0; border-radius: 6px; padding: 8px 6px; cursor: pointer;
   font-weight: 700; font-size: 13px; color: inherit; text-align: left;
 }
+.panel-subsection-head:hover { background: var(--panel-2); }
+.panel-subsection.open .panel-subsection-head { color: var(--accent); }
 .panel-subsection-body { padding: 0 2px 10px; }
 .measure-subhead { margin: 14px 0 6px; font-size: 13.5px; }
 .measure-empty { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
