@@ -584,6 +584,10 @@ export default function App() {
   const [fps, setFps] = useState<number>(DEFAULT_FPS);
   const [loop, setLoop] = useState<LoopSegment>(EMPTY_LOOP);
   const [loopOn, setLoopOn] = useState(false);
+  // Interval restored from project/session must survive the video
+  // (re)load that follows it: loadSource would otherwise reset it
+  // (maintainer 2026-12-21: chosen A-B lost on restart/rerun).
+  const pendingIntervalRef = useRef<{ loop: LoopSegment; loopOn: boolean } | null>(null);
   const [perfMode, setPerfMode] = useState<PerformanceMode>(DEFAULT_PERFORMANCE_MODE);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1030,17 +1034,17 @@ export default function App() {
    * data import now lives inside Track, lens/camera corrections
    * inside Calibrate. Persisted, closed by default.
    */
-  const [measureSubGroups, setMeasureSubGroups] = useState<{ importData: boolean; corrections: boolean; trackAdvanced: boolean }>(() => {
+  const [measureSubGroups, setMeasureSubGroups] = useState<{ importData: boolean; corrections: boolean; trackAdvanced: boolean; trackConfig: boolean }>(() => {
     try {
       const raw = storageGet('kinetika-measure-subgroups-v1');
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
-        return { importData: parsed.importData === true, corrections: parsed.corrections === true, trackAdvanced: parsed.trackAdvanced === true };
+        return { importData: parsed.importData === true, corrections: parsed.corrections === true, trackAdvanced: parsed.trackAdvanced === true, trackConfig: parsed.trackConfig === true };
       }
     } catch { /* fall through to defaults */ }
-    return { importData: false, corrections: false, trackAdvanced: false };
+    return { importData: false, corrections: false, trackAdvanced: false, trackConfig: false };
   });
-  const toggleMeasureSubGroup = (id: 'importData' | 'corrections' | 'trackAdvanced') => {
+  const toggleMeasureSubGroup = (id: 'importData' | 'corrections' | 'trackAdvanced' | 'trackConfig') => {
     const next = { ...measureSubGroups, [id]: !measureSubGroups[id] };
     setMeasureSubGroups(next);
     try { storageSet('kinetika-measure-subgroups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
@@ -1561,8 +1565,14 @@ export default function App() {
       setFrameOverlay(null);
       setDeinterlaceA(false);
       setProxyDeinterlaceA(false);
-      setLoop(EMPTY_LOOP);
-      setLoopOn(false);
+      if (pendingIntervalRef.current) {
+        setLoop(pendingIntervalRef.current.loop);
+        setLoopOn(pendingIntervalRef.current.loopOn);
+        pendingIntervalRef.current = null;
+      } else {
+        setLoop(EMPTY_LOOP);
+        setLoopOn(false);
+      }
       setViewA(DEFAULT_VIEW);
       setTime(0);
       setPlaying(false);
@@ -2211,6 +2221,7 @@ export default function App() {
         pendingSeekBRef.current = session.timeB;
       }
       // loadSource resets loop/views; re-apply the session's after it.
+      pendingIntervalRef.current = { loop: session.loop, loopOn: session.loopOn };
       setLoop(session.loop);
       setLoopOn(session.loopOn);
       setViewA(session.viewA);
@@ -2218,6 +2229,7 @@ export default function App() {
       if (ok) setNotice(t('library.sessionRestored'));
     } else {
       // Web: settings now, video re-picked by the user (seek pending).
+      pendingIntervalRef.current = { loop: session.loop, loopOn: session.loopOn };
       setLoop(session.loop);
       setLoopOn(session.loopOn);
       setViewA(session.viewA);
@@ -2420,6 +2432,16 @@ export default function App() {
 
   const applyProject = useCallback(
     (project: ProjectFile) => {
+      if (project.interval) {
+        const restored = {
+          loop: { a: project.interval.a, b: project.interval.b },
+          loopOn: project.interval.loopOn,
+        };
+        pendingIntervalRef.current = restored;
+        setLoop(restored.loop);
+        setLoopOn(restored.loopOn);
+        setDetectLoopOnly(project.interval.useForTracking);
+      }
       setDeinterlaceA(project.deinterlace);
       setKeyframes(project.keyframes);
       setSelectedKeyframeId(null);
@@ -2522,6 +2544,7 @@ export default function App() {
     project.lens = lensA;
     project.imageOverlays = imageOverlaysA;
     project.cameraMotion = cameraMotionA;
+    project.interval = { a: loop.a, b: loop.b, loopOn, useForTracking: detectLoopOnly };
     project.calibration = calibration;
     project.calibrationMode = calibrationMode;
     project.lineCalibration = lineCalibration;
@@ -2556,7 +2579,7 @@ export default function App() {
       };
     }
     return project;
-  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, sourceB, paneB, layout, sync, overlayOpacity, blend, lensA, imageOverlaysA, cameraMotionA]);
+  }, [source, annotations, deinterlaceA, deinterlaceB, keyframes, tracks, angles, segments, customTools, calibration, calibrationMode, lineCalibration, presetId, planeWidth, planeHeight, planeOrientation, sourceB, paneB, layout, sync, overlayOpacity, blend, lensA, imageOverlaysA, cameraMotionA, loop, loopOn, detectLoopOnly]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
@@ -8885,53 +8908,28 @@ export default function App() {
                 </label>
               )}
               {!range && <span className="hint-text">{t('measure.intervalHint')}</span>}
+              {range && <span className="hint-text">{t('measure.intervalSaved')}</span>}
             </div>
-            <button
-              type="button"
-              className={(trackMode === 'auto' ? detectBusy : autoTracking) ? 'active pipeline-start' : 'primary pipeline-start'}
-              disabled={!activeSource || (trackMode === 'select' && !selectedTrack && !autoTracking)}
-              onClick={() => {
-                if (trackMode === 'auto') void runDetection();
-                else if (autoTracking) autoCancelRef.current = true;
-                else void runAutoTrack(1);
-              }}
-            >
-              {(trackMode === 'auto' ? detectBusy : autoTracking)
-                ? t('measure.stopTracking')
-                : t('measure.startTracking')}
-            </button>
-            {trackMode === 'select' && !selectedTrack && (
-              <p className="hint-text">{t('measure.seedHint')}</p>
-            )}
-            {detectBusy && detectProgress && (
-              <>
-                <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={detectProgress.total} aria-valuenow={detectProgress.done}>
-                  <span style={{ width: `${detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0}%` }} />
-                </div>
-                <p className="hint-text" role="status">
-                  {t('measure.trackingProgress', { percent: detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0 })}
-                  {' · '}
-                  {t('detect.progress', {
-                    done: detectProgress.done,
-                    total: detectProgress.total,
-                    ms: detectProgress.ms.toFixed(0),
-                    provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+            <PanelSubsection
+              title={t('measure.config')}
+              summary={trackMode === 'auto'
+                ? t('measure.configSummaryAuto', {
+                    method: t(detectMethod === 'both' ? 'detect.methodBoth' : detectMethod === 'yolo' ? 'detect.methodYolo' : 'detect.methodMotion'),
+                    sensitivity: t(detectSensitivity <= 0.3 ? 'detect.sensitivityLow' : detectSensitivity <= 0.5 ? 'detect.sensitivityMedium' : detectSensitivity <= 0.7 ? 'detect.sensitivityHigh' : 'detect.sensitivityMax'),
+                    fps: detectSampleFps,
+                    min: detectMinBallPx,
+                    max: detectMaxBallPx,
+                    players: t(detectPeople ? 'measure.configPlayers' : 'measure.configNoPlayers'),
+                  })
+                : t('measure.configSummarySelect', {
+                    template: templateSize,
+                    radius: searchRadius,
+                    threshold: matchThreshold.toFixed(1),
                   })}
-                </p>
-              </>
-            )}
-            {autoTracking && trackDiagnostics && (
-              <p className="hint-text" role="status">
-                {t('measure.trackingProgress', {
-                  percent: (() => {
-                    const at = fps > 0 ? trackDiagnostics.frame / fps : 0;
-                    const span = range && detectLoopOnly ? range.end - range.start : duration;
-                    const from = range && detectLoopOnly ? range.start : 0;
-                    return span > 0 ? Math.max(0, Math.min(100, Math.round(((at - from) / span) * 100))) : 0;
-                  })(),
-                })}
-              </p>
-            )}
+              open={measureSubGroups.trackConfig}
+              onToggle={() => toggleMeasureSubGroup('trackConfig')}
+            >
+              <p className="hint-text">{t('measure.configHint')}</p>
             {trackMode === 'select' && (
             <>
             <div className="group">
@@ -9315,6 +9313,55 @@ export default function App() {
               </div>
             </div>
             )}
+            </PanelSubsection>
+            <div className="pipeline-start-bar">
+            <button
+              type="button"
+              className={(trackMode === 'auto' ? detectBusy : autoTracking) ? 'active pipeline-start' : 'primary pipeline-start'}
+              disabled={!activeSource || (trackMode === 'select' && !selectedTrack && !autoTracking)}
+              onClick={() => {
+                if (trackMode === 'auto') void runDetection();
+                else if (autoTracking) autoCancelRef.current = true;
+                else void runAutoTrack(1);
+              }}
+            >
+              {(trackMode === 'auto' ? detectBusy : autoTracking)
+                ? t('measure.stopTracking')
+                : t('measure.startTracking')}
+            </button>
+            {trackMode === 'select' && !selectedTrack && (
+              <p className="hint-text">{t('measure.seedHint')}</p>
+            )}
+            {detectBusy && detectProgress && (
+              <>
+                <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={detectProgress.total} aria-valuenow={detectProgress.done}>
+                  <span style={{ width: `${detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0}%` }} />
+                </div>
+                <p className="hint-text" role="status">
+                  {t('measure.trackingProgress', { percent: detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0 })}
+                  {' · '}
+                  {t('detect.progress', {
+                    done: detectProgress.done,
+                    total: detectProgress.total,
+                    ms: detectProgress.ms.toFixed(0),
+                    provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+                  })}
+                </p>
+              </>
+            )}
+            {autoTracking && trackDiagnostics && (
+              <p className="hint-text" role="status">
+                {t('measure.trackingProgress', {
+                  percent: (() => {
+                    const at = fps > 0 ? trackDiagnostics.frame / fps : 0;
+                    const span = range && detectLoopOnly ? range.end - range.start : duration;
+                    const from = range && detectLoopOnly ? range.start : 0;
+                    return span > 0 ? Math.max(0, Math.min(100, Math.round(((at - from) / span) * 100))) : 0;
+                  })(),
+                })}
+              </p>
+            )}
+            </div>
           </MeasureSection>
           <MeasureSection
             title={t('measure.stepResults')}

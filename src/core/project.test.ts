@@ -83,6 +83,19 @@ describe('project file', () => {
     expect(legacy?.deinterlace).toBe(false);
   });
 
+  it('round-trips the chosen A-B interval, absent in older files', () => {
+    const project = emptyProject('match.mp4', null);
+    project.interval = { a: 290.5, b: 293, loopOn: true, useForTracking: true };
+    expect(parseProject(serializeProject(project))?.interval).toEqual(project.interval);
+    const legacy = parseProject(JSON.stringify({ app: 'kinetika', annotations: [] }));
+    expect(legacy?.interval).toBeNull();
+    const broken = parseProject(JSON.stringify({
+      app: 'kinetika', annotations: [],
+      interval: { a: -1, b: 'soon', loopOn: 'yes' },
+    }));
+    expect(broken?.interval).toEqual({ a: null, b: null, loopOn: false, useForTracking: true });
+  });
+
   it('recomputes the homography from calibration points', () => {
     expect(calibrationHomography(CALIBRATION)).not.toBeNull();
     expect(calibrationHomography(CALIBRATION.slice(0, 3))).toBeNull();

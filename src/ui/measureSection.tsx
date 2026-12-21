@@ -47,6 +47,9 @@ export function MeasureSection(props: MeasureSectionProps) {
 
 export interface PanelSubsectionProps {
   title: string;
+  /** Current values, shown under the title so a collapsed group
+   * still tells the user which defaults will be used. */
+  summary?: string;
   open: boolean;
   onToggle: () => void;
   children: ReactNode;
@@ -68,7 +71,10 @@ export function PanelSubsection(props: PanelSubsectionProps) {
         aria-controls={bodyId}
         onClick={props.onToggle}
       >
-        <span>{props.title}</span>
+        <span className="measure-step-text">
+          <span>{props.title}</span>
+          {props.summary && <span className="panel-subsection-summary">{props.summary}</span>}
+        </span>
         <span className="measure-step-chevron" aria-hidden="true">{props.open ? '▾' : '▸'}</span>
       </button>
       {props.open && <div className="panel-subsection-body" id={bodyId}>{props.children}</div>}

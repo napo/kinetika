@@ -144,6 +144,9 @@ export interface ProjectFile {
   lens?: LensDistortion | null;
   imageOverlays?: ImageOverlay[];
   cameraMotion?: { enabled: boolean; trackId: string | null } | null;
+  /** Chosen A-B interval (maintainer 2026-12-21: lost on restart);
+   * absent in older files. Seconds, null = point not set. */
+  interval?: { a: number | null; b: number | null; loopOn: boolean; useForTracking: boolean } | null;
 }
 
 export function emptyPaneProject(
@@ -188,6 +191,7 @@ export function emptyProject(videoName = '', videoPath: string | null = null): P
     lens: null,
     imageOverlays: [],
     cameraMotion: null,
+    interval: null,
   };
 }
 
@@ -621,6 +625,17 @@ export function parseProject(json: string): ProjectFile | null {
     lens: parseLens(data.lens),
     imageOverlays: parseImageOverlays(data.imageOverlays),
     cameraMotion: parseCameraMotion(data.cameraMotion),
+    interval: (() => {
+      if (!isRecord(data.interval)) return null;
+      const point = (v: unknown) =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+      return {
+        a: point(data.interval.a),
+        b: point(data.interval.b),
+        loopOn: data.interval.loopOn === true,
+        useForTracking: data.interval.useForTracking !== false,
+      };
+    })(),
     keyframes: boundKeyframes(
       sortKeyframes(
         Array.isArray(data.keyframes)

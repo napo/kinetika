@@ -709,6 +709,16 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
   display: block; width: 100%; height: auto; min-height: 0;
   padding: 14px; margin: 10px 0; font-size: 16px; font-weight: 700;
 }
+/* Start stays reachable while scrolling many configurations:
+   sticky footer of the Track step (maintainer 2026-12-21). */
+.pipeline-start-bar {
+  position: sticky; bottom: 0; z-index: 5;
+  margin: 8px -12px -12px; padding: 2px 12px 10px;
+  background: var(--panel); border-top: 1px solid var(--border);
+  box-shadow: 0 -8px 16px rgb(0 0 0 / 25%);
+}
+.pipeline-start-bar .pipeline-start { margin: 8px 0 2px; }
+.panel-subsection-summary { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
 .measure-step-body > section { margin: 0; }
 .panel-subsection { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
 .panel-subsection-head {
