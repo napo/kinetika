@@ -192,6 +192,16 @@ import {
 } from './platform/libraryStore';
 import { LibraryView } from './ui/library';
 import { MeasureSection, PanelSubsection } from './ui/measureSection';
+import { ResultsTable } from './ui/resultsTable';
+import { resultsRow } from './core/resultsTable';
+import {
+  SIDE_PANEL_DEFAULT_WIDTH,
+  SIDE_PANEL_MAX_WIDTH,
+  SIDE_PANEL_MIN_WIDTH,
+  clampSidePanelWidth,
+  parseSidePanelWidth,
+  sidePanelOverlays,
+} from './core/sidePanel';
 import {
   calibrationSummary,
   chartsSummary,
@@ -892,6 +902,24 @@ export default function App() {
   // deliberately not part of the project file (backward compatible).
   const [mode, setMode] = useState<Mode>('observe');
   const [focusMode, setFocusMode] = useState(false);
+  // Resizable right column: wider than default overlays the video
+  // (stage keeps its size); width persists, double-click resets.
+  const [sidePanelWidth, setSidePanelWidth] = useState<number>(() => {
+    try {
+      return parseSidePanelWidth(
+        localStorage.getItem('kinetika-sidepanel-width-v1'),
+        window.innerWidth,
+      );
+    } catch {
+      return SIDE_PANEL_DEFAULT_WIDTH;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('kinetika-sidepanel-width-v1', String(sidePanelWidth));
+    } catch { /* best effort */ }
+  }, [sidePanelWidth]);
+  const sidePanelDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   // Phase 7a export state.
@@ -7502,6 +7530,18 @@ export default function App() {
         </main>
 
         {!focusMode && !libraryOpen && mode !== 'capture' && (
+        <>
+        {sidePanelOverlays(sidePanelWidth) && (
+          <div
+            className="sidepanel-spacer"
+            style={{ width: SIDE_PANEL_DEFAULT_WIDTH }}
+            aria-hidden="true"
+          />
+        )}
+        <div
+          className={sidePanelOverlays(sidePanelWidth) ? 'sidepanel-shell overlay' : 'sidepanel-shell'}
+          style={{ width: sidePanelWidth }}
+        >
         <aside className="sidepanel">
           {mode === 'observe' && (
             <>
@@ -9312,132 +9352,81 @@ export default function App() {
               </div>
               ) : null
             ) : (
-              <ul className="annotation-list track-list">
-                {pinBallTracksFirst(activeBundle.tracks)
+              <ResultsTable
+                rows={activeBundle.tracks
                   .filter((track) => !ballOnlyView || isBallTrack(track))
                   .map((track) => {
-                  const kinematics = trackKinematics(track, homography, {
-                    smoothingWindow,
-                    lineScale: activeLineScaleOptions,
-                    planeSize: plane,
-                  });
-                  const finiteSpeeds = kinematics
-                    .map((point) => point.speed)
-                    .filter(Number.isFinite);
-                  const maxSpeed = finiteSpeeds.length > 0 ? Math.max(...finiteSpeeds) : null;
-                  const invalidCount = kinematics.filter(
-                    (point) => point.planeValidity === 'invalid',
-                  ).length;
-                  const length = trackPathLength(
-                    track, homography, smoothingWindow, activeLineScaleOptions, plane,
-                  );
-                  return (
-                    <li
-                      key={track.id}
-                      className={[
-                        track.id === activeBundle.selectedTrackId ? 'selected' : '',
-                        isBallTrack(track) ? 'ball-track' : '',
-                      ].join(' ').trim()}
-                    >
-                      <button
-                        type="button"
-                        className="annotation-jump"
-                        onClick={() => {
-                          updateBundle(activePane, (bundle) => ({
-                            ...bundle,
-                            selectedTrackId: track.id,
-                          }));
-                          selectTool('track');
-                        }}
-                      >
-                        {isBallTrack(track) ? (
-                          <span
-                            className="ball-dot"
-                            style={{ background: track.color }}
-                            aria-label={t('detect.classNameBall')}
-                            role="img"
-                          />
-                        ) : (
-                          <span
-                            className="annotation-dot"
-                            style={{ background: track.color }}
-                          />
-                        )}
-                        <span className="track-meta">
-                          {track.name} - {t('tracks.samples', { count: track.samples.length })}
-                          {track.samples.length >= 2 &&
-                            ` - ${t('tracks.pathLength', {
-                              length: `${length.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitMeters' : 'tracks.unitNormalized')}`,
-                            })} - ${
-                              maxSpeed === null
-                                ? t('tracks.maxSpeedInvalid')
-                                : t('tracks.maxSpeed', {
-                                    speed: `${maxSpeed.toFixed(2)} ${t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}`,
-                                  })
-                            }`}
-                        </span>
-                      </button>
-                      <input
-                        type="checkbox"
-                        checked={track.visible}
-                        aria-label={t('tracks.visible')}
-                        title={t('tracks.visible')}
-                        onChange={(e) =>
-                          updateTrack(track.id, (current) => ({
-                            ...current,
-                            visible: e.target.checked,
-                          }))
-                        }
-                      />
-                      <input
-                        type="color"
-                        value={track.color}
-                        aria-label={t('tools.color')}
-                        onChange={(e) =>
-                          updateTrack(track.id, (current) => ({
-                            ...current,
-                            color: e.target.value,
-                          }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        aria-label={t('tracks.delete')}
-                        title={t('tracks.delete')}
-                        onClick={() => {
-                          pushHistory(activePane);
-                          updateBundle(activePane, (bundle) => ({
-                            ...bundle,
-                            tracks: bundle.tracks.filter((item) => item.id !== track.id),
-                            angles: bundle.angles.filter(
-                              (angle) =>
-                                angle.vertexTrackId !== track.id &&
-                                angle.armATrackId !== track.id &&
-                                angle.armBTrackId !== track.id,
-                            ),
-                            segments: bundle.segments.filter(
-                              (segment) =>
-                                segment.fromTrackId !== track.id &&
-                                segment.toTrackId !== track.id,
-                            ),
-                            selectedTrackId:
-                              bundle.selectedTrackId === track.id
-                                ? null
-                                : bundle.selectedTrackId,
-                          }));
-                        }}
-                      >
-                        ×
-                      </button>
-                      {invalidCount > 0 && (
-                        <p className="hint-text plane-invalid-warning" role="note">
-                          {t('tracks.planeInvalid', { count: invalidCount })}
-                        </p>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+                    const kinematics = trackKinematics(track, homography, {
+                      smoothingWindow,
+                      lineScale: activeLineScaleOptions,
+                      planeSize: plane,
+                    });
+                    const finiteSpeeds = kinematics
+                      .map((point) => point.speed)
+                      .filter(Number.isFinite);
+                    return {
+                      ...resultsRow(track, {
+                        path: trackPathLength(
+                          track, homography, smoothingWindow, activeLineScaleOptions, plane,
+                        ),
+                        maxSpeed: finiteSpeeds.length > 0 ? Math.max(...finiteSpeeds) : null,
+                        invalidCount: kinematics.filter(
+                          (point) => point.planeValidity === 'invalid',
+                        ).length,
+                      }),
+                      color: track.color,
+                      visible: track.visible,
+                    };
+                  })}
+                selectedTrackId={activeBundle.selectedTrackId}
+                pathUnit={t(homography || activeLineScale ? 'tracks.unitMeters' : 'tracks.unitNormalized')}
+                speedUnit={t(homography || activeLineScale ? 'tracks.unitSpeed' : 'tracks.unitSpeedNormalized')}
+                t={t}
+                onRowClick={(id) => {
+                  const track = activeBundle.tracks.find((item) => item.id === id);
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    selectedTrackId: id,
+                    tracks: bundle.tracks.map((item) =>
+                      item.id === id ? { ...item, visible: true } : item,
+                    ),
+                  }));
+                  setFlashTrackId(id);
+                  const first = track?.samples.find((sample) => sample.source === 'auto')
+                    ?? track?.samples[0];
+                  if (first) seekActive(first.time);
+                  selectTool('track');
+                }}
+                onToggleVisible={(id, visible) =>
+                  updateTrack(id, (current) => ({ ...current, visible }))
+                }
+                onColor={(id, color) =>
+                  updateTrack(id, (current) => ({ ...current, color }))
+                }
+                onDeleteMany={(ids) => {
+                  const doomed = new Set(ids);
+                  pushHistory(activePane);
+                  updateBundle(activePane, (bundle) => ({
+                    ...bundle,
+                    tracks: bundle.tracks.filter((item) => !doomed.has(item.id)),
+                    angles: bundle.angles.filter(
+                      (angle) =>
+                        !doomed.has(angle.vertexTrackId) &&
+                        !doomed.has(angle.armATrackId) &&
+                        !doomed.has(angle.armBTrackId),
+                    ),
+                    segments: bundle.segments.filter(
+                      (segment) =>
+                        !doomed.has(segment.fromTrackId) &&
+                        !doomed.has(segment.toTrackId),
+                    ),
+                    selectedTrackId:
+                      bundle.selectedTrackId && doomed.has(bundle.selectedTrackId)
+                        ? null
+                        : bundle.selectedTrackId,
+                  }));
+                }}
+              />
             )}
             {selectedTrack && (
               <div className="tool-options">
@@ -10727,6 +10716,52 @@ export default function App() {
           </>
           )}
         </aside>
+          <div
+            className="sidepanel-resize-handle"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('panel.resize')}
+            title={t('panel.resize')}
+            aria-valuemin={SIDE_PANEL_MIN_WIDTH}
+            aria-valuemax={SIDE_PANEL_MAX_WIDTH}
+            aria-valuenow={sidePanelWidth}
+            tabIndex={0}
+            onDoubleClick={() => setSidePanelWidth(SIDE_PANEL_DEFAULT_WIDTH)}
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 40 : 10;
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setSidePanelWidth((w) => clampSidePanelWidth(w + step, window.innerWidth));
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setSidePanelWidth((w) => clampSidePanelWidth(w - step, window.innerWidth));
+              } else if (e.key === 'Home') {
+                e.preventDefault();
+                setSidePanelWidth(SIDE_PANEL_DEFAULT_WIDTH);
+              } else if (e.key === 'End') {
+                e.preventDefault();
+                setSidePanelWidth(clampSidePanelWidth(SIDE_PANEL_MAX_WIDTH, window.innerWidth));
+              }
+            }}
+            onPointerDown={(e) => {
+              sidePanelDragRef.current = { startX: e.clientX, startWidth: sidePanelWidth };
+              (e.target as HTMLElement).setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const drag = sidePanelDragRef.current;
+              if (!drag) return;
+              setSidePanelWidth(
+                clampSidePanelWidth(
+                  drag.startWidth + (drag.startX - e.clientX),
+                  window.innerWidth,
+                ),
+              );
+            }}
+            onPointerUp={() => { sidePanelDragRef.current = null; }}
+            onPointerCancel={() => { sidePanelDragRef.current = null; }}
+          />
+        </div>
+        </>
         )}
       </div>
 
