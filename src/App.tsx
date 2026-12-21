@@ -851,6 +851,9 @@ export default function App() {
   // Dedicated motion ball detector: classic CV + parabolic flight,
   // for balls the COCO model cannot see at all. No model needed.
   const [detectMethod, setDetectMethod] = useState<'yolo' | 'motion' | 'both'>('both');
+  // Pipeline step 3 has exactly two modes (maintainer 2026-12-21):
+  // select an object by clicking it, or automatic ball/players.
+  const [trackMode, setTrackMode] = useState<'select' | 'auto'>('auto');
   const [detectSensitivity, setDetectSensitivity] = useState(0.5);
   const [detectMinBallPx, setDetectMinBallPx] = useState(6);
   const [detectMaxBallPx, setDetectMaxBallPx] = useState(42);
@@ -999,17 +1002,17 @@ export default function App() {
    * data import now lives inside Track, lens/camera corrections
    * inside Calibrate. Persisted, closed by default.
    */
-  const [measureSubGroups, setMeasureSubGroups] = useState<{ importData: boolean; corrections: boolean }>(() => {
+  const [measureSubGroups, setMeasureSubGroups] = useState<{ importData: boolean; corrections: boolean; trackAdvanced: boolean }>(() => {
     try {
       const raw = storageGet('kinetika-measure-subgroups-v1');
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
-        return { importData: parsed.importData === true, corrections: parsed.corrections === true };
+        return { importData: parsed.importData === true, corrections: parsed.corrections === true, trackAdvanced: parsed.trackAdvanced === true };
       }
     } catch { /* fall through to defaults */ }
-    return { importData: false, corrections: false };
+    return { importData: false, corrections: false, trackAdvanced: false };
   });
-  const toggleMeasureSubGroup = (id: 'importData' | 'corrections') => {
+  const toggleMeasureSubGroup = (id: 'importData' | 'corrections' | 'trackAdvanced') => {
     const next = { ...measureSubGroups, [id]: !measureSubGroups[id] };
     setMeasureSubGroups(next);
     try { storageSet('kinetika-measure-subgroups-v1', JSON.stringify(next)); } catch { /* not persisted */ }
@@ -1232,6 +1235,7 @@ export default function App() {
   const measureSections =
     measureSectionChoice ??
     defaultMeasureSections({
+      hasVideo: Boolean(activePane === 'A' ? source : sourceB),
       calibrated:
         activeBundle.calibrationMode === 'plane'
           ? activeBundle.calibration.length >= 4
@@ -3348,7 +3352,14 @@ export default function App() {
           break;
         }
         const nextTime = currentTime + (direction * frameStep) / paneFps;
-        if (nextTime < 0 || (paneDuration > 0 && nextTime > paneDuration)) {
+        // Pipeline: tracking runs inside the chosen A-B interval.
+        const interval = detectLoopOnly && pane === 'A' ? range : null;
+        if (
+          nextTime < 0 ||
+          (paneDuration > 0 && nextTime > paneDuration) ||
+          (interval && direction === 1 && nextTime > interval.end) ||
+          (interval && direction === -1 && nextTime < interval.start)
+        ) {
           reason = 'end';
           break;
         }
@@ -3461,7 +3472,7 @@ export default function App() {
     }
   }, [
     selectedTrack, source, sourceB, autoTracking, templateSize, trackStep, fps,
-    fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight,
+    fpsB, duration, durationB, matchThreshold, searchRadius, gravityFlight, detectLoopOnly, range,
     pushHistory, updateTrack, seekTo, seekB, t, activePane, openResultsSection,
   ]);
 
@@ -8302,20 +8313,28 @@ export default function App() {
 
           {mode === 'measure' && (
           <>
-          <section aria-label={t('tools.label')}>
-            <h2>{t('tools.label')}</h2>
-            <Toolbar
-              mode="measure"
-              modeTools={MODE_TOOLS.measure}
-              activeTool={tool}
-              disabled={!activeSource}
-              onSelect={selectTool}
-            />
-            <p className="hint-text">
-              {calibrationHint ??
-                t(TOOLS.find((item) => item.id === tool)?.hintKey ?? 'tools.hintSelect')}
-            </p>
-            {calibrating && <p className="hint-text">{t('calibration.offFrameHint')}</p>}
+          <MeasureSection
+            title={t('measure.stepVideo')}
+            subtitle={t('measure.stepVideoSub')}
+            summary={activeSource ? t('measure.videoLoaded', { name: activeSource.name }) : t('measure.videoNone')}
+            open={measureSections.video}
+            onToggle={() => toggleMeasureStep('video')}
+          >
+            {activeSource ? (
+              <>
+                <p className="hint-text" role="status">{activeSource.name}</p>
+                <button type="button" onClick={() => void openPicker()}>
+                  {t('measure.videoChange')}
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="hint-text">{t('measure.videoHint')}</p>
+                <button type="button" className="primary pipeline-start" onClick={() => void openPicker()}>
+                  {t('openVideo')}
+                </button>
+              </>
+            )}
             <span className="group">
               <button type="button" disabled={undoStack.length === 0} onClick={undo}>
                 {t('tools.undo')}
@@ -8324,8 +8343,7 @@ export default function App() {
                 {t('tools.redo')}
               </button>
             </span>
-          </section>
-
+          </MeasureSection>
           <MeasureSection
             title={t('measure.stepCalibrate')}
             subtitle={t('measure.stepCalibrateSub')}
@@ -8785,6 +8803,97 @@ export default function App() {
             open={measureSections.track}
             onToggle={() => toggleMeasureStep('track')}
           >
+            <div className="track-mode-toggle" role="group" aria-label={t('measure.stepTrack')}>
+              <button
+                type="button"
+                className={trackMode === 'select' ? 'active' : ''}
+                aria-pressed={trackMode === 'select'}
+                onClick={() => { setTrackMode('select'); selectTool('track'); }}
+              >
+                <strong>{t('measure.trackModeSelect')}</strong>
+                <span>{t('measure.trackModeSelectSub')}</span>
+              </button>
+              <button
+                type="button"
+                className={trackMode === 'auto' ? 'active' : ''}
+                aria-pressed={trackMode === 'auto'}
+                onClick={() => setTrackMode('auto')}
+              >
+                <strong>{t('measure.trackModeAuto')}</strong>
+                <span>{t('measure.trackModeAutoSub')}</span>
+              </button>
+            </div>
+            <div className="pipeline-interval">
+              <strong>{t('measure.interval')}</strong>
+              <span role="status">
+                {range
+                  ? t('measure.intervalRange', {
+                      start: formatTimecode(range.start).slice(3),
+                      end: formatTimecode(range.end).slice(3),
+                      seconds: (range.end - range.start).toFixed(1),
+                    })
+                  : t('measure.intervalWhole')}
+              </span>
+              {range && (
+                <label className="field">
+                  <input
+                    type="checkbox"
+                    checked={detectLoopOnly}
+                    onChange={(e) => setDetectLoopOnly(e.target.checked)}
+                  />
+                  {t('measure.intervalUse')}
+                </label>
+              )}
+              {!range && <span className="hint-text">{t('measure.intervalHint')}</span>}
+            </div>
+            <button
+              type="button"
+              className={(trackMode === 'auto' ? detectBusy : autoTracking) ? 'active pipeline-start' : 'primary pipeline-start'}
+              disabled={!activeSource || (trackMode === 'select' && !selectedTrack && !autoTracking)}
+              onClick={() => {
+                if (trackMode === 'auto') void runDetection();
+                else if (autoTracking) autoCancelRef.current = true;
+                else void runAutoTrack(1);
+              }}
+            >
+              {(trackMode === 'auto' ? detectBusy : autoTracking)
+                ? t('measure.stopTracking')
+                : t('measure.startTracking')}
+            </button>
+            {trackMode === 'select' && !selectedTrack && (
+              <p className="hint-text">{t('measure.seedHint')}</p>
+            )}
+            {detectBusy && detectProgress && (
+              <>
+                <div className="proxy-progress" role="progressbar" aria-valuemin={0} aria-valuemax={detectProgress.total} aria-valuenow={detectProgress.done}>
+                  <span style={{ width: `${detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0}%` }} />
+                </div>
+                <p className="hint-text" role="status">
+                  {t('measure.trackingProgress', { percent: detectProgress.total > 0 ? Math.round((detectProgress.done / detectProgress.total) * 100) : 0 })}
+                  {' · '}
+                  {t('detect.progress', {
+                    done: detectProgress.done,
+                    total: detectProgress.total,
+                    ms: detectProgress.ms.toFixed(0),
+                    provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+                  })}
+                </p>
+              </>
+            )}
+            {autoTracking && trackDiagnostics && (
+              <p className="hint-text" role="status">
+                {t('measure.trackingProgress', {
+                  percent: (() => {
+                    const at = fps > 0 ? trackDiagnostics.frame / fps : 0;
+                    const span = range && detectLoopOnly ? range.end - range.start : duration;
+                    const from = range && detectLoopOnly ? range.start : 0;
+                    return span > 0 ? Math.max(0, Math.min(100, Math.round(((at - from) / span) * 100))) : 0;
+                  })(),
+                })}
+              </p>
+            )}
+            {trackMode === 'select' && (
+            <>
             <div className="group">
               <button type="button" disabled={!activeSource} onClick={createTrack}>
                 {t('tracks.new')}
@@ -8811,6 +8920,7 @@ export default function App() {
                 {t('tracks.jumpLast')}
               </button>
             </div>
+            <PanelSubsection title={t('measure.advanced')} open={measureSubGroups.trackAdvanced} onToggle={() => toggleMeasureSubGroup('trackAdvanced')}>
             <div className="tool-options">
               <label className="field">
                 {t('tracks.step')}
@@ -8920,17 +9030,6 @@ export default function App() {
               </label>
               <button
                 type="button"
-                className={autoTracking ? 'active' : ''}
-                disabled={!activeSource || !selectedTrack}
-                onClick={() => {
-                  if (autoTracking) autoCancelRef.current = true;
-                  else void runAutoTrack(1);
-                }}
-              >
-                {autoTracking ? t('tracks.autoStop') : t('tracks.auto')}
-              </button>
-              <button
-                type="button"
                 disabled={!activeSource || !selectedTrack || autoTracking}
                 onClick={() => void runAutoTrack(-1)}
               >
@@ -8959,13 +9058,259 @@ export default function App() {
               )}
               <p className="hint-text">{t('tracks.keysHint')}</p>
             </div>
+            </PanelSubsection>
+            </>
+            )}
+            {trackMode === 'auto' && (
+            <div className="group">
+<div className="detect-panel">
+                
+                <p className="hint-text">{t('detect.hint')}</p>
+                <label className="field">
+                  {t('detect.method')}
+                  <select
+                    value={detectMethod}
+                    onChange={(e) => {
+                      const next = e.target.value as 'yolo' | 'motion' | 'both';
+                      setDetectMethod(next);
+                    }}
+                  >
+                    <option value="both">{t('detect.methodBoth')}</option>
+                    <option value="yolo">{t('detect.methodYolo')}</option>
+                    <option value="motion">{t('detect.methodMotion')}</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <input
+                    type="checkbox"
+                    checked={detectPeople}
+                    onChange={(e) => setDetectPeople(e.target.checked)}
+                  />
+                  {t('detect.classPerson')}
+                </label>
+                <p className="hint-text">{t('detect.createPeopleHint')}</p>
+                {detectMethod === 'both' && (
+                  <p className="hint-text" role="status">{t('detect.peopleForced')}</p>
+                )}
+                {detectMethod !== 'yolo' && (
+                  <>
+                    <p className="hint-text">{t('detect.motionHint')}</p>
+                    {detectMethod === 'motion' && (
+                      <p className="hint-text" role="status">{t('detect.motionNoExclusion')}</p>
+                    )}
+                    <label className="field">
+                      {t('detect.motionSensitivity')}
+                      <select value={detectSensitivity} onChange={(e) => setDetectSensitivity(Number(e.target.value))}>
+                        <option value={0.3}>{t('detect.sensitivityLow')}</option>
+                        <option value={0.5}>{t('detect.sensitivityMedium')}</option>
+                        <option value={0.7}>{t('detect.sensitivityHigh')}</option>
+                        <option value={0.9}>{t('detect.sensitivityMax')}</option>
+                      </select>
+                    </label>
+                    <label className="field">
+                      {t('detect.motionMinPx')}
+                      <select value={detectMinBallPx} onChange={(e) => setDetectMinBallPx(Number(e.target.value))}>
+                        {[4, 6, 8, 12].map((v) => (
+                          <option key={v} value={v}>{v}px</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      {t('detect.motionMaxPx')}
+                      <select value={detectMaxBallPx} onChange={(e) => setDetectMaxBallPx(Number(e.target.value))}>
+                        {[24, 32, 42, 60, 90].map((v) => (
+                          <option key={v} value={v}>{v}px</option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
+                <PanelSubsection title={t('measure.advanced')} open={detectGroups.params} onToggle={() => toggleDetectGroup('params')}>
+                {detectModelChecking ? (
+                  <p className="hint-text" role="status">{t('detect.modelChecking')}</p>
+                ) : detectModelName ? (
+                  <p className="hint-text" role="status">
+                    {detectProvider
+                      ? t('detect.modelReady', {
+                          name: detectModelName,
+                          size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                          provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
+                        })
+                      : t('detect.modelCached', { name: detectModelName })}
+                  </p>
+                ) : (
+                  <>
+                    <p className="hint-text">{t('detect.modelNone')}</p>
+                    <p className="hint-text">{t('detect.cacheOriginNote', { origin: window.location.origin })}</p>
+                    <p className="hint-text">
+                      {t('detect.license', {
+                        name: CURATED_MODELS[0]?.name ?? '',
+                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                        license: CURATED_MODELS[0]?.license ?? '',
+                      })}
+                    </p>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={detectBusy}
+                      onClick={() => void downloadRecommendedModel()}
+                    >
+                      {detectDownloadPct !== null
+                        ? t('detect.downloading', { percent: detectDownloadPct })
+                        : t('detect.downloadRecommended')}
+                    </button>
+                  </>
+                )}
+                {detectDownloadFallback && !detectModelName && (
+                  <div className="detect-fallback" role="status">
+                    <h5>{t('detect.fallbackTitle')}</h5>
+                    <p className="hint-text">
+                      {t('detect.fallbackStep1', {
+                        name: CURATED_MODELS[0]?.name ?? '',
+                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
+                        license: CURATED_MODELS[0]?.license ?? '',
+                      })}
+                    </p>
+                    <a
+                      className="button-link"
+                      href={CURATED_MODELS[0]?.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t('detect.fallbackOpen')}
+                    </a>
+                    <p className="hint-text">{t('detect.fallbackStep2')}</p>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={detectBusy}
+                      onClick={() => detectModelInputRef.current?.click()}
+                    >
+                      {t('detect.fallbackLoad')}
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={detectBusy}
+                  onClick={() => detectModelInputRef.current?.click()}
+                >
+                  {t('detect.loadLocal')}
+                </button>
+                <input
+                  ref={detectModelInputRef}
+                  type="file"
+                  accept=".onnx"
+                  hidden
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void loadLocalModel(file);
+                    e.target.value = '';
+                  }}
+                />
+                {detectModelName && (
+                  <button
+                    type="button"
+                    disabled={detectBusy}
+                    onClick={() => {
+                      void clearCachedModel();
+                      void detectSessionRef.current?.dispose().catch(() => undefined);
+                      detectSessionRef.current = null;
+                      setDetectModelName(null);
+                      setDetectProvider(null);
+                    }}
+                  >
+                    {t('detect.removeModel')}
+                  </button>
+                )}
+                <label className="field">
+                  <input type="checkbox" checked={detectBall} onChange={(e) => setDetectBall(e.target.checked)} />
+                  {t('detect.classBall')}
+                </label>
+                <label className="field">
+                  {t('detect.threshold')}
+                  <select value={detectThreshold} onChange={(e) => setDetectThreshold(Number(e.target.value))}>
+                    {[0.15, 0.25, 0.35, 0.5].map((v) => (
+                      <option key={v} value={v}>{v.toFixed(2)}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  {t('detect.sampleFps')}
+                  <select value={detectSampleFps} onChange={(e) => setDetectSampleFps(Number(e.target.value))}>
+                    {[2, 5, 8, 15, 30].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  {t('detect.inputSize')}
+                  <select
+                    value={detectInputSize}
+                    onChange={(e) => {
+                      setDetectInputSize(Number(e.target.value));
+                      void detectSessionRef.current?.dispose().catch(() => undefined);
+                      detectSessionRef.current = null;
+                      setDetectProvider(null);
+                    }}
+                  >
+                    {DETECTION_INPUT_SIZES.map((v) => (
+                      <option key={v} value={v}>{v}px</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  {t('detect.minTrack')}
+                  <select value={detectMinSamples} onChange={(e) => setDetectMinSamples(Number(e.target.value))}>
+                    {[2, 3, 5, 8].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <input type="checkbox" checked={detectTiling} onChange={(e) => setDetectTiling(e.target.checked)} />
+                  {t('detect.tiling')}
+                </label>
+                </PanelSubsection>
+              </div>
+            </div>
+            )}
+          </MeasureSection>
+          <MeasureSection
+            title={t('measure.stepResults')}
+            subtitle={t('measure.stepResultsSub')}
+            summary={(() => {
+              const summary = detectSummary(
+                activeBundle.tracks.filter((track) => track.kind === 'ball' || track.kind === 'person').length,
+              );
+              return t(summary.key as TranslationKey, summary.params);
+            })()}
+            open={measureSections.results}
+            onToggle={() => toggleMeasureStep('results')}
+          >
+            <div className="group">
+              <div className="detect-panel">
+                {!detectDiagnostics && !motionDiagnostics && activeBundle.tracks.length === 0 && (
+                  <p className="hint-text">{t('detect.resultsEmpty')}</p>
+                )}
+                {activeBundle.tracks.length > 0 && (
+                  <p className="hint-text" role="status">
+                    {t('detect.resultsTracks', { count: activeBundle.tracks.length })}
+                    {': '}
+                    {pinBallTracksFirst(activeBundle.tracks)
+                      .map((track) => `${track.name} (${track.samples.length})`)
+                      .join(' · ')}
+                  </p>
+                )}
             {activeBundle.tracks.length === 0 ? (
+              !detectDiagnostics && !motionDiagnostics ? (
               <div className="measure-empty">
                 <p className="hint-text">{t('measure.emptyTrackNext')}</p>
                 <button type="button" className="primary" disabled={!activeSource} onClick={createTrack}>
                   {t('tracks.new')}
                 </button>
               </div>
+              ) : null
             ) : (
               <ul className="annotation-list track-list">
                 {pinBallTracksFirst(activeBundle.tracks)
@@ -9110,356 +9455,6 @@ export default function App() {
                 />
               </div>
             )}
-                      <PanelSubsection title={t('measure.importTitle')} open={measureSubGroups.importData} onToggle={() => toggleMeasureSubGroup('importData')}>
-
-            
-            <p className="hint-text">{t('measure.importHint')}</p>
-            <span className="group">
-              <button type="button" disabled={!activeSource} onClick={() => csvInputRef.current?.click()}>
-                CSV
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => srtInputRef.current?.click()}>
-                SRT
-              </button>
-            </span>
-            {selectedTrack && selectedTrack.samples.length >= 16 && (() => {
-              const freq = dominantFrequency(
-                selectedTrack.samples.map((sample) => sample.time),
-                selectedTrack.samples.map((sample) => sample.point.y),
-              );
-              return freq ? (
-                <p className="hint-text">
-                  {t('measure.dominantFrequency', {
-                    hz: freq.hz.toFixed(2),
-                    period: freq.periodSec.toFixed(2),
-                  })}
-                </p>
-              ) : null;
-            })()}
-            <span className="group">
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.trc.current?.click()}>
-                {t('parity.importTrc')}
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.openPose.current?.click()}>
-                {t('parity.importOpenPose')}
-              </button>
-              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.image.current?.click()}>
-                {t('parity.importImage')}
-              </button>
-            </span>
-            <p className="hint-text">{t('parity.importHint')}</p>
-            <span className="group">
-              <button
-                type="button"
-                disabled={!activeSource || !selectedTrack || selectedTrack.samples.length === 0 || autoTracking}
-                onClick={() => void circleTrack()}
-              >
-                {t('parity.circleTrack')}
-              </button>
-              {autoTracking && (
-                <button type="button" onClick={() => { autoCancelRef.current = true; }}>
-                  {t('export.cancel')}
-                </button>
-              )}
-            </span>
-            <p className="hint-text">{t('parity.circleHint')}</p>
-            {selectedTrack && selectedTrack.samples.length >= 16 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const freq = dominantFrequency(
-                    selectedTrack.samples.map((sample) => sample.time),
-                    selectedTrack.samples.map((sample) => sample.point.y),
-                  );
-                  if (freq) {
-                    setMetronome((prev) => ({
-                      ...prev,
-                      enabled: true,
-                      bpm: Math.round(Math.max(20, Math.min(300, bpmFromHz(freq.hz)))),
-                    }));
-                  }
-                }}
-              >
-                {t('parity.metronomeFromTrack')}
-              </button>
-            )}
-          
-            </PanelSubsection>
-          </MeasureSection>
-          <MeasureSection
-            title={t('measure.stepDetect')}
-            subtitle={t('measure.stepDetectSub')}
-            summary={(() => {
-              const summary = detectSummary(
-                activeBundle.tracks.filter((track) => track.kind === 'ball' || track.kind === 'person').length,
-              );
-              return t(summary.key as TranslationKey, summary.params);
-            })()}
-            open={measureSections.detect}
-            onToggle={() => toggleMeasureStep('detect')}
-          >
-            <div className="group">
-              <div className="detect-panel">
-                <PanelSubsection title={t('detect.groupMethod')} open={detectGroups.method} onToggle={() => toggleDetectGroup('method')}>
-                <p className="hint-text">{t('detect.hint')}</p>
-                <label className="field">
-                  {t('detect.method')}
-                  <select
-                    value={detectMethod}
-                    onChange={(e) => {
-                      const next = e.target.value as 'yolo' | 'motion' | 'both';
-                      setDetectMethod(next);
-                    }}
-                  >
-                    <option value="both">{t('detect.methodBoth')}</option>
-                    <option value="yolo">{t('detect.methodYolo')}</option>
-                    <option value="motion">{t('detect.methodMotion')}</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <input
-                    type="checkbox"
-                    checked={detectPeople}
-                    onChange={(e) => setDetectPeople(e.target.checked)}
-                  />
-                  {t('detect.classPerson')}
-                </label>
-                <p className="hint-text">{t('detect.createPeopleHint')}</p>
-                {detectMethod === 'both' && (
-                  <p className="hint-text" role="status">{t('detect.peopleForced')}</p>
-                )}
-                {detectMethod !== 'yolo' && (
-                  <>
-                    <p className="hint-text">{t('detect.motionHint')}</p>
-                    {detectMethod === 'motion' && (
-                      <p className="hint-text" role="status">{t('detect.motionNoExclusion')}</p>
-                    )}
-                    <label className="field">
-                      {t('detect.motionSensitivity')}
-                      <select value={detectSensitivity} onChange={(e) => setDetectSensitivity(Number(e.target.value))}>
-                        <option value={0.3}>{t('detect.sensitivityLow')}</option>
-                        <option value={0.5}>{t('detect.sensitivityMedium')}</option>
-                        <option value={0.7}>{t('detect.sensitivityHigh')}</option>
-                        <option value={0.9}>{t('detect.sensitivityMax')}</option>
-                      </select>
-                    </label>
-                    <label className="field">
-                      {t('detect.motionMinPx')}
-                      <select value={detectMinBallPx} onChange={(e) => setDetectMinBallPx(Number(e.target.value))}>
-                        {[4, 6, 8, 12].map((v) => (
-                          <option key={v} value={v}>{v}px</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="field">
-                      {t('detect.motionMaxPx')}
-                      <select value={detectMaxBallPx} onChange={(e) => setDetectMaxBallPx(Number(e.target.value))}>
-                        {[24, 32, 42, 60, 90].map((v) => (
-                          <option key={v} value={v}>{v}px</option>
-                        ))}
-                      </select>
-                    </label>
-                  </>
-                )}
-                </PanelSubsection>
-                <PanelSubsection title={t('detect.groupParams')} open={detectGroups.params} onToggle={() => toggleDetectGroup('params')}>
-                {detectModelChecking ? (
-                  <p className="hint-text" role="status">{t('detect.modelChecking')}</p>
-                ) : detectModelName ? (
-                  <p className="hint-text" role="status">
-                    {detectProvider
-                      ? t('detect.modelReady', {
-                          name: detectModelName,
-                          size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
-                          provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
-                        })
-                      : t('detect.modelCached', { name: detectModelName })}
-                  </p>
-                ) : (
-                  <>
-                    <p className="hint-text">{t('detect.modelNone')}</p>
-                    <p className="hint-text">{t('detect.cacheOriginNote', { origin: window.location.origin })}</p>
-                    <p className="hint-text">
-                      {t('detect.license', {
-                        name: CURATED_MODELS[0]?.name ?? '',
-                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
-                        license: CURATED_MODELS[0]?.license ?? '',
-                      })}
-                    </p>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={detectBusy}
-                      onClick={() => void downloadRecommendedModel()}
-                    >
-                      {detectDownloadPct !== null
-                        ? t('detect.downloading', { percent: detectDownloadPct })
-                        : t('detect.downloadRecommended')}
-                    </button>
-                  </>
-                )}
-                {detectDownloadFallback && !detectModelName && (
-                  <div className="detect-fallback" role="status">
-                    <h5>{t('detect.fallbackTitle')}</h5>
-                    <p className="hint-text">
-                      {t('detect.fallbackStep1', {
-                        name: CURATED_MODELS[0]?.name ?? '',
-                        size: ((CURATED_MODELS[0]?.sizeBytes ?? 0) / 1_000_000).toFixed(1),
-                        license: CURATED_MODELS[0]?.license ?? '',
-                      })}
-                    </p>
-                    <a
-                      className="button-link"
-                      href={CURATED_MODELS[0]?.url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {t('detect.fallbackOpen')}
-                    </a>
-                    <p className="hint-text">{t('detect.fallbackStep2')}</p>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={detectBusy}
-                      onClick={() => detectModelInputRef.current?.click()}
-                    >
-                      {t('detect.fallbackLoad')}
-                    </button>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  disabled={detectBusy}
-                  onClick={() => detectModelInputRef.current?.click()}
-                >
-                  {t('detect.loadLocal')}
-                </button>
-                <input
-                  ref={detectModelInputRef}
-                  type="file"
-                  accept=".onnx"
-                  hidden
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) void loadLocalModel(file);
-                    e.target.value = '';
-                  }}
-                />
-                {detectModelName && (
-                  <button
-                    type="button"
-                    disabled={detectBusy}
-                    onClick={() => {
-                      void clearCachedModel();
-                      void detectSessionRef.current?.dispose().catch(() => undefined);
-                      detectSessionRef.current = null;
-                      setDetectModelName(null);
-                      setDetectProvider(null);
-                    }}
-                  >
-                    {t('detect.removeModel')}
-                  </button>
-                )}
-                <label className="field">
-                  <input type="checkbox" checked={detectBall} onChange={(e) => setDetectBall(e.target.checked)} />
-                  {t('detect.classBall')}
-                </label>
-                <label className="field">
-                  {t('detect.threshold')}
-                  <select value={detectThreshold} onChange={(e) => setDetectThreshold(Number(e.target.value))}>
-                    {[0.15, 0.25, 0.35, 0.5].map((v) => (
-                      <option key={v} value={v}>{v.toFixed(2)}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  {t('detect.sampleFps')}
-                  <select value={detectSampleFps} onChange={(e) => setDetectSampleFps(Number(e.target.value))}>
-                    {[2, 5, 8, 15, 30].map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  {t('detect.inputSize')}
-                  <select
-                    value={detectInputSize}
-                    onChange={(e) => {
-                      setDetectInputSize(Number(e.target.value));
-                      void detectSessionRef.current?.dispose().catch(() => undefined);
-                      detectSessionRef.current = null;
-                      setDetectProvider(null);
-                    }}
-                  >
-                    {DETECTION_INPUT_SIZES.map((v) => (
-                      <option key={v} value={v}>{v}px</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  <input type="checkbox" checked={detectLoopOnly} onChange={(e) => setDetectLoopOnly(e.target.checked)} />
-                  {t('detect.rangeLoop')}
-                </label>
-                <label className="field">
-                  {t('detect.minTrack')}
-                  <select value={detectMinSamples} onChange={(e) => setDetectMinSamples(Number(e.target.value))}>
-                    {[2, 3, 5, 8].map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  <input type="checkbox" checked={detectTiling} onChange={(e) => setDetectTiling(e.target.checked)} />
-                  {t('detect.tiling')}
-                </label>
-                </PanelSubsection>
-                <button
-                  type="button"
-                  className={detectBusy ? 'active' : 'primary'}
-                  disabled={!activeSource && !detectBusy}
-                  onClick={() => void runDetection()}
-                >
-                  {detectBusy ? t('detect.cancel') : t('detect.run')}
-                </button>
-                {detectProgress && (
-                  <p className="hint-text" role="status">
-                    {t('detect.progress', {
-                      done: detectProgress.done,
-                      total: detectProgress.total,
-                      ms: detectProgress.ms.toFixed(0),
-                      provider: detectProvider === 'webgpu' ? t('detect.providerGpu') : t('detect.providerCpu'),
-                    })}
-                  </p>
-                )}
-              </div>
-            </div>
-          </MeasureSection>
-          <MeasureSection
-            title={t('measure.stepResults')}
-            subtitle={t('measure.stepResultsSub')}
-            summary={(() => {
-              const summary = detectSummary(
-                activeBundle.tracks.filter((track) => track.kind === 'ball' || track.kind === 'person').length,
-              );
-              return t(summary.key as TranslationKey, summary.params);
-            })()}
-            open={measureSections.results}
-            onToggle={() => toggleMeasureStep('results')}
-          >
-            <div className="group">
-              <div className="detect-panel">
-                {!detectDiagnostics && !motionDiagnostics && activeBundle.tracks.length === 0 && (
-                  <p className="hint-text">{t('detect.resultsEmpty')}</p>
-                )}
-                {activeBundle.tracks.length > 0 && (
-                  <p className="hint-text" role="status">
-                    {t('detect.resultsTracks', { count: activeBundle.tracks.length })}
-                    {': '}
-                    {pinBallTracksFirst(activeBundle.tracks)
-                      .map((track) => `${track.name} (${track.samples.length})`)
-                      .join(' · ')}
-                  </p>
-                )}
                 {motionDiagnostics?.nearMiss && (
                   <p className="detect-near-miss" role="alert">
                     {t('detect.motionNearMiss', {
@@ -9610,6 +9605,81 @@ export default function App() {
                 )}
               </div>
             </div>
+                      <PanelSubsection title={t('measure.importTitle')} open={measureSubGroups.importData} onToggle={() => toggleMeasureSubGroup('importData')}>
+
+            
+            <p className="hint-text">{t('measure.importHint')}</p>
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => csvInputRef.current?.click()}>
+                CSV
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => srtInputRef.current?.click()}>
+                SRT
+              </button>
+            </span>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (() => {
+              const freq = dominantFrequency(
+                selectedTrack.samples.map((sample) => sample.time),
+                selectedTrack.samples.map((sample) => sample.point.y),
+              );
+              return freq ? (
+                <p className="hint-text">
+                  {t('measure.dominantFrequency', {
+                    hz: freq.hz.toFixed(2),
+                    period: freq.periodSec.toFixed(2),
+                  })}
+                </p>
+              ) : null;
+            })()}
+            <span className="group">
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.trc.current?.click()}>
+                {t('parity.importTrc')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.openPose.current?.click()}>
+                {t('parity.importOpenPose')}
+              </button>
+              <button type="button" disabled={!activeSource} onClick={() => parityInputRefs.image.current?.click()}>
+                {t('parity.importImage')}
+              </button>
+            </span>
+            <p className="hint-text">{t('parity.importHint')}</p>
+            <span className="group">
+              <button
+                type="button"
+                disabled={!activeSource || !selectedTrack || selectedTrack.samples.length === 0 || autoTracking}
+                onClick={() => void circleTrack()}
+              >
+                {t('parity.circleTrack')}
+              </button>
+              {autoTracking && (
+                <button type="button" onClick={() => { autoCancelRef.current = true; }}>
+                  {t('export.cancel')}
+                </button>
+              )}
+            </span>
+            <p className="hint-text">{t('parity.circleHint')}</p>
+            {selectedTrack && selectedTrack.samples.length >= 16 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const freq = dominantFrequency(
+                    selectedTrack.samples.map((sample) => sample.time),
+                    selectedTrack.samples.map((sample) => sample.point.y),
+                  );
+                  if (freq) {
+                    setMetronome((prev) => ({
+                      ...prev,
+                      enabled: true,
+                      bpm: Math.round(Math.max(20, Math.min(300, bpmFromHz(freq.hz)))),
+                    }));
+                  }
+                }}
+              >
+                {t('parity.metronomeFromTrack')}
+              </button>
+            )}
+          
+            </PanelSubsection>
           </MeasureSection>
           <MeasureSection
             title={t('measure.stepMeasure')}

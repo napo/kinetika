@@ -690,6 +690,25 @@ button, select, input, textarea { font-size: calc(13.5px * var(--text-scale)); }
 .measure-step-head:hover .measure-step-chevron,
 .panel-subsection-head:hover .measure-step-chevron { border-color: var(--accent); color: var(--accent); }
 .measure-step-body { padding: 2px 12px 12px; }
+/* Pipeline step 3: two tracking modes, interval, one big start. */
+.track-mode-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.track-mode-toggle button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  height: auto; min-height: 0; padding: 10px; text-align: left; white-space: normal;
+}
+.track-mode-toggle button strong { font-size: 14px; }
+.track-mode-toggle button span { color: var(--muted); font-size: 12px; font-weight: 400; }
+.track-mode-toggle button.active { border-color: var(--accent); background: var(--panel-2); color: var(--text); }
+.track-mode-toggle button.active strong { color: var(--accent); }
+.pipeline-interval {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  border: 1px dashed var(--border); border-radius: 8px; padding: 8px 10px; margin: 8px 0;
+  font-size: 13px;
+}
+.pipeline-start {
+  display: block; width: 100%; height: auto; min-height: 0;
+  padding: 14px; margin: 10px 0; font-size: 16px; font-weight: 700;
+}
 .measure-step-body > section { margin: 0; }
 .panel-subsection { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
 .panel-subsection-head {

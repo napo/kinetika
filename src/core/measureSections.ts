@@ -4,20 +4,23 @@
 /**
  * Measure-mode workflow sections (UX simplification step).
  *
- * The Measure inspector is organised as four numbered steps —
- * calibrate, track, measure, charts — each collapsible with a
- * plain-language status summary, so a first-time user sees the
- * workflow instead of one long wall of controls. This module is
- * pure: section state, contextual defaults and summary descriptors
+ * The Measure inspector follows the maintainer pipeline verbatim
+ * (2026-12-21): load video -> measure/calibrate -> track (select
+ * object OR automatic) -> results. Measure/charts stay after
+ * results as advanced, collapsed steps. Each step is collapsible
+ * with a plain-language status summary. This module is pure:
+ * section state, contextual defaults and summary descriptors
  * (i18n keys + params) are decided here and tested without React.
  */
 
-export const MEASURE_SECTIONS = ['calibrate', 'track', 'detect', 'results', 'measure', 'charts'] as const;
+export const MEASURE_SECTIONS = ['video', 'calibrate', 'track', 'results', 'measure', 'charts'] as const;
 export type MeasureSectionId = (typeof MEASURE_SECTIONS)[number];
 
 export type MeasureSectionState = Record<MeasureSectionId, boolean>;
 
 export interface MeasureContext {
+  /** A video is loaded in the active pane. */
+  hasVideo?: boolean;
   /** A calibration (plane or line) is active and usable. */
   calibrated: boolean;
   trackCount: number;
@@ -34,18 +37,25 @@ export interface MeasureContext {
  * exist, measuring and charts are where the work happens.
  */
 export function defaultMeasureSections(context: MeasureContext): MeasureSectionState {
+  const closed: MeasureSectionState = {
+    video: false, calibrate: false, track: false, results: false, measure: false, charts: false,
+  };
+  // Pipeline step 1: no video yet, loading it is the only job.
+  if (context.hasVideo === false) return { ...closed, video: true };
   if (!context.calibrated && context.trackCount === 0) {
-    return { calibrate: true, track: true, detect: false, results: false, measure: false, charts: false };
+    // Calibration is optional in the pipeline: land on Track,
+    // step 2 stays one tap away above it.
+    return { ...closed, track: true };
   }
   if (context.trackCount === 0) {
-    // Calibrated, no tracks: automatic detection is the fastest
-    // way to get tracks, manual tracking stays one tap away.
-    return { calibrate: false, track: false, detect: true, results: false, measure: false, charts: false };
+    // Calibrated, no tracks: go straight to tracking (select
+    // object or automatic live in the same step).
+    return { ...closed, track: true };
   }
   if (context.angleCount === 0 && context.segmentCount === 0) {
-    return { calibrate: false, track: true, detect: false, results: false, measure: true, charts: false };
+    return { ...closed, results: true, measure: true };
   }
-  return { calibrate: false, track: false, detect: false, results: false, measure: true, charts: true };
+  return { ...closed, measure: true, charts: true };
 }
 
 /** Parse persisted section state defensively; null when unusable. */
@@ -54,10 +64,20 @@ export function parseMeasureSections(value: unknown): MeasureSectionState | null
   const record = value as Record<string, unknown>;
   const state = {} as MeasureSectionState;
   for (const id of MEASURE_SECTIONS) {
-    // Legacy persisted state predates the detect/results sections:
-    // accept it with those closed instead of discarding the choice.
-    if ((id === 'detect' || id === 'results') && record[id] === undefined) {
+    // Legacy persisted state predates the video/results sections,
+    // and automatic detection used to be its own 'detect' step:
+    // it now lives inside Track, so a legacy open detect migrates
+    // to an open track instead of discarding the choice.
+    if (id === 'video' && record[id] === undefined) {
       state[id] = false;
+      continue;
+    }
+    if (id === 'results' && record[id] === undefined) {
+      state[id] = false;
+      continue;
+    }
+    if (id === 'track' && record.detect === true) {
+      state[id] = true;
       continue;
     }
     if (typeof record[id] !== 'boolean') return null;
@@ -86,11 +106,14 @@ export function toggleMeasureSection(
 /**
  * Workflow sequence (maintainer 2026-12-21): tracking controls and
  * results are distinct steps; when a manual or automatic tracking
- * run finishes, Results opens next (accordion discipline kept).
+ * run finishes, Results opens next and Track closes.
  */
 export function revealResultsSection(state: MeasureSectionState): MeasureSectionState {
-  if (state.results) return state;
-  return toggleMeasureSection(state, 'results');
+  // Sequence is strict (maintainer 2026-12-21): when tracking
+  // finishes, Results opens AND Track closes, so results are
+  // never read under the tracking controls.
+  if (state.results && !state.track) return state;
+  return { ...state, track: false, results: true };
 }
 
 export function detectSummary(detectedTrackCount: number): SectionSummary {
