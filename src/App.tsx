@@ -3436,11 +3436,15 @@ export default function App() {
         // Pipeline: tracking runs inside the chosen A-B interval.
         const interval = detectLoopOnly && pane === 'A' ? range : null;
         if (
-          nextTime < 0 ||
-          (paneDuration > 0 && nextTime > paneDuration) ||
-          (interval && direction === 1 && nextTime > interval.end) ||
-          (interval && direction === -1 && nextTime < interval.start)
+          interval &&
+          ((direction === 1 && nextTime > interval.end) ||
+            (direction === -1 && nextTime < interval.start))
         ) {
+          reason = 'interval-end';
+          currentTime = direction === 1 ? interval.end : interval.start;
+          break;
+        }
+        if (nextTime < 0 || (paneDuration > 0 && nextTime > paneDuration)) {
           reason = 'end';
           break;
         }
@@ -3542,8 +3546,10 @@ export default function App() {
       }) + ' ' + t('tracks.autoDone', {
           time: formatTimecode(currentTime).slice(3),
           reason:
-            reason === 'end'
-              ? t('tracks.reasonEnd')
+            reason === 'interval-end'
+              ? t('tracks.reasonIntervalEnd')
+              : reason === 'end'
+                ? t('tracks.reasonEnd')
               : reason === 'lost'
                 ? t('tracks.reasonLostScore', {
                     similarity: lastScore.toFixed(2),
@@ -7391,7 +7397,11 @@ export default function App() {
                 }));
                 const overlayTracks = bundle.tracks.map((track) => ({
                   ...track,
-                  ...(ballOnlyView && !isBallTrack(track)
+                  // Ball-only view hides detected people only: a
+                  // manually seeded/selected track must never vanish.
+                  ...(ballOnlyView &&
+                  track.kind === 'person' &&
+                  track.id !== bundle.selectedTrackId
                     ? { visible: false }
                     : {}),
                   ...(tinted ? { color: PANE_TINT[pane] } : {}),
@@ -9384,17 +9394,21 @@ export default function App() {
             <button
               type="button"
               className={(trackMode === 'auto' ? detectBusy : autoTracking) ? 'active pipeline-start' : 'primary pipeline-start'}
-              disabled={!activeSource || (trackMode === 'select' && !selectedTrack && !autoTracking)}
+              disabled={!activeSource || (trackMode === 'auto' ? detectBusy : autoTracking) || (trackMode === 'select' && !selectedTrack)}
               onClick={() => {
                 if (trackMode === 'auto') void runDetection();
-                else if (autoTracking) autoCancelRef.current = true;
                 else void runAutoTrack(1);
               }}
             >
               {(trackMode === 'auto' ? detectBusy : autoTracking)
-                ? t('measure.stopTracking')
+                ? t('measure.trackingRunning')
                 : t('measure.startTracking')}
             </button>
+            {trackMode === 'select' && autoTracking && (
+              <button type="button" onClick={() => { autoCancelRef.current = true; }}>
+                {t('measure.stopTracking')}
+              </button>
+            )}
             {trackMode === 'select' && !selectedTrack && (
               <p className="hint-text">{t('measure.seedHint')}</p>
             )}

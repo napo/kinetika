@@ -38,6 +38,23 @@ export const LANGUAGES: readonly {
 ];
 
 const STORAGE_KEY = 'kinetika-lang';
+
+/**
+ * Language also lives in a cookie: localStorage is origin-scoped,
+ * so a dev-server port change (5173 -> 5174) silently reset the UI
+ * to English. Cookies ignore the port and survive that.
+ */
+function readLanguageCookie(): string | null {
+  if (typeof document === 'undefined') return null;
+  const match = document.cookie.match(/(?:^|; )kinetika-lang=([^;]*)/);
+  return match ? decodeURIComponent(match[1] as string) : null;
+}
+
+function writeLanguageCookie(language: Language): void {
+  if (typeof document === 'undefined') return;
+  document.cookie =
+    `kinetika-lang=${encodeURIComponent(language)}; max-age=31536000; path=/; SameSite=Lax`;
+}
 const DICTIONARIES: Record<Language, Record<TranslationKey, string>> = { en, it };
 
 export function isLanguage(value: unknown): value is Language {
@@ -94,7 +111,9 @@ const I18nContext = createContext<I18nContextValue>({
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<Language>(() =>
     detectLanguage(
-      typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null,
+      (typeof localStorage !== 'undefined'
+        ? localStorage.getItem(STORAGE_KEY)
+        : null) ?? readLanguageCookie(),
       typeof navigator !== 'undefined'
         ? (navigator.languages?.length ? navigator.languages : navigator.language)
         : null,
@@ -108,10 +127,17 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     } catch {
       // Storage unavailable (private mode): language still applies now.
     }
+    writeLanguageCookie(next);
   }, []);
 
   useEffect(() => {
     document.documentElement.lang = language;
+    writeLanguageCookie(language);
+    try {
+      localStorage.setItem(STORAGE_KEY, language);
+    } catch {
+      // Best effort persistence only.
+    }
   }, [language]);
 
   const value = useMemo<I18nContextValue>(

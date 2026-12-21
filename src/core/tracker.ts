@@ -443,7 +443,7 @@ export function seedSelfSimilarity(state: TrackerState, frame: ColorFrame): numb
   return match?.score ?? -1;
 }
 
-export type AutoTrackStopReason = 'end' | 'lost' | 'cancelled' | 'capture-failed';
+export type AutoTrackStopReason = 'end' | 'interval-end' | 'lost' | 'cancelled' | 'capture-failed';
 
 export function createTracker(
   frame: ColorFrame,

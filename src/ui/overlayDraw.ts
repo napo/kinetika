@@ -762,6 +762,14 @@ export function drawOverlayScene(
       } else {
         ctx.fillStyle = track.color;
         ctx.fill();
+        if (sample.source === 'manual') {
+          // Seed marker: the clicked point stays unmistakable.
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.8 * scale;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 6.5 * scale, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
     }
     ctx.globalAlpha = 1;
