@@ -7,6 +7,7 @@ import {
   detectBallMotion,
   downscaleRgba,
   motionSegmentsToTracks,
+  splitBallRuns,
   type BallSegment,
   type MotionFrame,
 } from './ballMotion';
@@ -565,5 +566,38 @@ describe('motion ball detector', () => {
     }
     const allPoints = tracks.flatMap((t) => t.samples);
     expect(allPoints.some((x) => Math.abs(x.point.x - 0.78) < 1e-9)).toBe(false);
+  });
+
+  it('exit-frame gap and touch redirect: no false dive interpolation', () => {
+    const sample = (time: number, x: number, y: number) => ({
+      time, point: { x, y }, source: 'auto' as const, confidence: 0.8,
+    });
+    // Rises to top edge, exits (0.6s gap), re-enters redirected.
+    const measured = [
+      sample(0, 0.40, 0.45), sample(1/15, 0.45, 0.32),
+      sample(2/15, 0.50, 0.20), sample(3/15, 0.55, 0.10),
+      sample(0.8, 0.62, 0.12), sample(0.8+1/15, 0.58, 0.22),
+      sample(0.8+2/15, 0.54, 0.34), sample(0.8+3/15, 0.50, 0.48),
+    ];
+    const runs = splitBallRuns(measured);
+    expect(runs.length).toBe(2);
+    expect(runs[0]).toHaveLength(4);
+    expect(runs[1]).toHaveLength(4);
+    // Touch direction change without gap also splits.
+    const touched = splitBallRuns([
+      sample(0, 0.2, 0.5), sample(1/15, 0.3, 0.35), sample(2/15, 0.4, 0.25),
+      sample(3/15, 0.32, 0.38), sample(4/15, 0.24, 0.52),
+    ]);
+    expect(touched.length).toBeGreaterThanOrEqual(2);
+    // Stitched tracks never fill across the exit gap.
+    const seg = (run: ReturnType<typeof splitBallRuns>[number]): BallSegment => ({
+      samples: run, residualPx: 3.7, gravityPx: 210,
+      meanConfidence: 0.78, measuredPoints: run.length,
+      durationSeconds: run[run.length-1]!.time - run[0]!.time,
+    });
+    const tracks = motionSegmentsToTracks(runs.map(seg), (i) => `Ball ${i}`);
+    for (const track of tracks) {
+      expect(track.samples.some((x) => x.time > 0.25 && x.time < 0.75)).toBe(false);
+    }
   });
 });

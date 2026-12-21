@@ -600,11 +600,16 @@ function findSegment(
         const gap = anchor.side === 'end'
           ? end.time - anchor.time
           : anchor.time - end.time;
-        if (gap < -0.08 || gap > 0.45) return false;
+        // Re-entry after leaving the frame (ball exits at the top,
+        // is touched, comes back redirected): an anchor near a
+        // frame edge may resume after a longer occlusion gap.
+        const nearEdge = anchor.x < 0.10 * analysisWidth ||
+          anchor.x > 0.90 * analysisWidth || anchor.y < 0.12 * analysisWidth;
+        if (gap < -0.08 || gap > (nearEdge ? 1.0 : 0.45)) return false;
         const predictedX = anchor.x + anchor.vx * gap * (anchor.side === 'end' ? 1 : -1);
         const predictedY = anchor.y + anchor.vy * gap * (anchor.side === 'end' ? 1 : -1);
-        if (Math.hypot(end.x - predictedX, end.y - predictedY) > 0.14 * analysisWidth) return false;
-        if (Math.hypot(end.x - anchor.x, end.y - anchor.y) > 0.22 * analysisWidth) return false;
+        if (Math.hypot(end.x - predictedX, end.y - predictedY) > (nearEdge ? 0.24 : 0.14) * analysisWidth) return false;
+        if (Math.hypot(end.x - anchor.x, end.y - anchor.y) > (nearEdge ? 0.38 : 0.22) * analysisWidth) return false;
         if (gap > 0.05) {
           const dispX = anchor.side === 'end' ? end.x - anchor.x : anchor.x - end.x;
           const dispY = anchor.side === 'end' ? end.y - anchor.y : anchor.y - end.y;
@@ -812,6 +817,41 @@ function findSegment(
   return { fit: current, nearMiss: null };
 }
 
+
+/**
+ * Split measured samples at occlusion/out-of-frame gaps and at
+ * touch direction changes. Interpolating across either draws a
+ * false dive line (maintainer 2026-12-21: ball exits at the top,
+ * is touched and redirected, detector drew a plunge). Runs are
+ * returned separately; no fill crosses a split.
+ */
+export function splitBallRuns(measured: readonly TrackSample[]): TrackSample[][] {
+  if (measured.length < 2) return measured.length ? [[...measured]] : [];
+  const dts = measured.slice(1).map((s, i) => s.time - (measured[i] as TrackSample).time)
+    .filter((d) => d > 0).sort((a, b) => a - b);
+  const medianDt = dts[Math.floor(dts.length / 2)] ?? 0.1;
+  const gapLimit = Math.max(0.22, 2.5 * medianDt);
+  const runs: TrackSample[][] = [];
+  let run: TrackSample[] = [measured[0] as TrackSample];
+  for (let i = 1; i < measured.length; i++) {
+    const prev = measured[i - 1] as TrackSample;
+    const cur = measured[i] as TrackSample;
+    let split = cur.time - prev.time > gapLimit;
+    if (!split && run.length >= 2) {
+      const before = run[run.length - 2] as TrackSample;
+      const v1 = { x: prev.point.x - before.point.x, y: prev.point.y - before.point.y };
+      const v2 = { x: cur.point.x - prev.point.x, y: cur.point.y - prev.point.y };
+      const l1 = Math.hypot(v1.x, v1.y), l2 = Math.hypot(v2.x, v2.y);
+      // Touch: sharp direction change between sizeable steps.
+      if (l1 > 0.02 && l2 > 0.02 &&
+          (v1.x * v2.x + v1.y * v2.y) / (l1 * l2) < 0.35) split = true;
+    }
+    if (split) { runs.push(run); run = [cur]; } else run.push(cur);
+  }
+  runs.push(run);
+  return runs;
+}
+
 /**
  * Run the motion ball detector over sampled frames. Frames may be
  * any size; analysis downscales to BALL_ANALYSIS_MAX_WIDTH. Returns
@@ -950,19 +990,22 @@ export function detectBallMotion(
       source: 'auto' as const,
       confidence: Math.min(0.97, Math.max(0.05, 0.55 * candidate.score + 0.45 * fitQuality)),
     }));
-    extracted.push({
-      samples: fillInterpolated(measured, videoFps),
+    for (const run of splitBallRuns(measured)) {
+      if (run.length < 3) continue;
+      extracted.push({
+      samples: fillInterpolated(run, videoFps),
       residualPx: fit.residualPx / scale,
       gravityPx: fit.parabola.a / scale,
       meanConfidence:
-        measured.reduce((sum, sample) => sum + sample.confidence, 0) / measured.length,
-      measuredPoints: measured.length,
+        run.reduce((sum, sample) => sum + sample.confidence, 0) / run.length,
+      measuredPoints: run.length,
       durationSeconds:
-        measured.length > 1
-          ? (measured[measured.length - 1] as TrackSample).time -
-            (measured[0] as TrackSample).time
+        run.length > 1
+          ? (run[run.length - 1] as TrackSample).time -
+            (run[0] as TrackSample).time
           : 0,
-    });
+      });
+    }
     const used = new Set(fit.inliers);
     byFrame = byFrame.map((list) => list.filter((candidate) => !used.has(candidate)));
   }
@@ -1099,7 +1142,7 @@ export function motionSegmentsToTracks(
         const gap = first.time - prevLast.time;
         const jump = jumpWidths(prevLast, first);
         const boundarySpeed = jump / Math.max(gap, 1 / 30);
-        if (gap < -0.08 || gap > 0.45 || jump > 0.22 ||
+        if (gap < -0.08 || gap > 0.30 || jump > 0.22 ||
             boundarySpeed > BALL_MAX_STEP_SPEED_WIDTHS) flush();
       }
       current.push({ segment, samples });
@@ -1113,7 +1156,7 @@ export function motionSegmentsToTracks(
       const first = piece.samples[0];
       if (previous && first && first.time > previous.time) {
         const gap = first.time - previous.time;
-        if (gap <= 0.45) {
+        if (gap <= 0.22) {
           const steps = Math.min(14, Math.max(1, Math.round(gap * 30)));
           for (let i = 1; i < steps; i++) {
             const ratio = i / steps;

@@ -849,7 +849,7 @@ export default function App() {
   const [detectDownloadFallback, setDetectDownloadFallback] = useState(false);
   const [detectProgress, setDetectProgress] = useState<{ done: number; total: number; ms: number } | null>(null);
   const [detectThreshold, setDetectThreshold] = useState(0.25);
-  const [detectSampleFps, setDetectSampleFps] = useState(8);
+  const [detectSampleFps, setDetectSampleFps] = useState(15);
   const [detectInputSize, setDetectInputSize] = useState(960); // small ball default; 640 faster
   // Player tracks are opt-in (maintainer 2026-12-21: why forced
   // player tracking?): person boxes still exclude bodies from
