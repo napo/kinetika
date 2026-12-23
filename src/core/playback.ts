@@ -76,6 +76,50 @@ export function formatTimecode(t: number): string {
   return `${pad2(hours)}:${pad2(min)}:${pad2(sec)}.${String(ms).padStart(3, '0')}`;
 }
 
+/**
+ * Parse a typed time value into seconds, or null when invalid.
+ * Accepted forms (fast typing over clicking step buttons):
+ *   "290" / "290.5" / "290,5"      plain seconds (comma decimal ok)
+ *   "4:50" / "04:50.000"           minutes:seconds[.mmm]
+ *   "1:04:50.250"                  hours:minutes:seconds[.mmm]
+ *   "90:00"                        first component may exceed 59
+ *   "4m50s" / "4m 50.5s" / "50s"   unit suffixes
+ * Components after the first must be < 60; negatives are rejected.
+ */
+export function parseTimeInput(text: string): number | null {
+  const raw = text.trim().toLowerCase();
+  if (!raw) return null;
+
+  const unit = raw.match(
+    /^(?:(\d+(?:[.,]\d+)?)\s*h)?\s*(?:(\d+(?:[.,]\d+)?)\s*m)?\s*(?:(\d+(?:[.,]\d+)?)\s*s)?$/,
+  );
+  if (unit && (unit[1] !== undefined || unit[2] !== undefined || unit[3] !== undefined) && /[hms]/.test(raw)) {
+    const hours = unit[1] ? Number(unit[1].replace(',', '.')) : 0;
+    const minutes = unit[2] ? Number(unit[2].replace(',', '.')) : 0;
+    const seconds = unit[3] ? Number(unit[3].replace(',', '.')) : 0;
+    const total = hours * 3600 + minutes * 60 + seconds;
+    return Number.isFinite(total) ? total : null;
+  }
+
+  if (!/^[\d:.,]+$/.test(raw)) return null;
+  const parts = raw.split(':');
+  if (parts.length > 3) return null;
+
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i] ?? '';
+    const isLast = i === parts.length - 1;
+    // Only the last component may carry a fractional part.
+    if (!isLast && /[.,]/.test(part)) return null;
+    if (!/^\d+(?:[.,]\d+)?$/.test(part)) return null;
+    const value = Number(part.replace(',', '.'));
+    if (!Number.isFinite(value)) return null;
+    if (i > 0 && value >= 60) return null;
+    total = total * 60 + value;
+  }
+  return total;
+}
+
 /** Short human duration: "1:23" or "1:02:03". */
 export function formatDuration(t: number): string {
   const safe = Number.isFinite(t) && t > 0 ? Math.round(t) : 0;

@@ -102,6 +102,11 @@ export const it: Record<TranslationKey, string> = {
   'fps.label': 'fps',
   'loop.pointA': 'A',
   'loop.pointB': 'B',
+  'time.current': 'Tempo corrente (scrivi un valore, Invio per andare)',
+  'time.pointA': 'Inizio loop A (scrivi un valore, Invio per impostare, vuoto per azzerare)',
+  'time.pointB': 'Fine loop B (scrivi un valore, Invio per impostare, vuoto per azzerare)',
+  'time.hint': 'Scrivi 4:50, 04:50.000 o secondi come 290,5, poi Invio. Esc annulla.',
+  'time.invalid': 'Tempo non valido: usa 4:50, 04:50.000 o secondi come 290,5. Esc annulla.',
   'keys.help':
     "Spazio: play/pausa - Frecce: frame - Maiusc+frecce: 10 frame - I/O: loop A/B - K: keyframe - [ ]: keyframe prec./succ. Modalità {mode}: l'accelerazione hardware è un bonus, mai un requisito.",
   'keys.modeCpu': 'solo CPU (software)',

@@ -104,6 +104,11 @@ export const en = {
   'fps.label': 'fps',
   'loop.pointA': 'A',
   'loop.pointB': 'B',
+  'time.current': 'Current time (type a value, Enter to go)',
+  'time.pointA': 'Loop start A (type a value, Enter to set, empty to clear)',
+  'time.pointB': 'Loop end B (type a value, Enter to set, empty to clear)',
+  'time.hint': 'Type 4:50, 04:50.000 or seconds like 290.5, then Enter. Escape cancels.',
+  'time.invalid': 'Invalid time: use 4:50, 04:50.000 or seconds like 290.5. Escape cancels.',
   'keys.help':
     'Space: play/pause - Arrows: frame - Shift+arrows: 10 frames - I/O: loop A/B - K: keyframe - [ ]: prev/next keyframe. {mode} mode: hardware acceleration is a bonus, never a requirement.',
   'keys.modeCpu': 'CPU only (software)',

@@ -193,6 +193,7 @@ import {
 import { LibraryView } from './ui/library';
 import { MeasureSection, PanelSubsection } from './ui/measureSection';
 import { ResultsTable } from './ui/resultsTable';
+import { TimeField } from './ui/timeField';
 import { resultsRow } from './core/resultsTable';
 import {
   SIDE_PANEL_DEFAULT_WIDTH,
@@ -11193,7 +11194,17 @@ export default function App() {
         </div>
 
         <div className="timeline-row">
-          <span className="timecode">{formatTimecode(time)}</span>
+          <TimeField
+            className="timecode"
+            value={time}
+            disabled={!source}
+            label={t('time.current')}
+            hint={t('time.hint')}
+            invalidHint={t('time.invalid')}
+            onCommit={(seconds) => {
+              if (seconds !== null) seekTo(duration > 0 ? Math.min(seconds, duration) : seconds);
+            }}
+          />
           <div className="timeline-wrap">
             <input
               type="range"
@@ -11447,16 +11458,44 @@ export default function App() {
               onClick={() => setLoop((p) => ({ ...p, a: playerRef.current?.getState().time ?? 0 }))}
               title={t('loop.setA')}
             >
-              {t('loop.pointA')}{loop.a !== null ? ` ${formatTimecode(loop.a).slice(3)}` : ''}
+              {t('loop.pointA')}
             </button>
+            <TimeField
+              value={loop.a}
+              clearable
+              disabled={!source}
+              label={t('time.pointA')}
+              hint={t('time.hint')}
+              invalidHint={t('time.invalid')}
+              onCommit={(seconds) =>
+                setLoop((p) => ({
+                  ...p,
+                  a: seconds === null ? null : duration > 0 ? Math.min(seconds, duration) : seconds,
+                }))
+              }
+            />
             <button
               type="button"
               disabled={!source}
               onClick={() => setLoop((p) => ({ ...p, b: playerRef.current?.getState().time ?? 0 }))}
               title={t('loop.setB')}
             >
-              {t('loop.pointB')}{loop.b !== null ? ` ${formatTimecode(loop.b).slice(3)}` : ''}
+              {t('loop.pointB')}
             </button>
+            <TimeField
+              value={loop.b}
+              clearable
+              disabled={!source}
+              label={t('time.pointB')}
+              hint={t('time.hint')}
+              invalidHint={t('time.invalid')}
+              onCommit={(seconds) =>
+                setLoop((p) => ({
+                  ...p,
+                  b: seconds === null ? null : duration > 0 ? Math.min(seconds, duration) : seconds,
+                }))
+              }
+            />
             <button
               type="button"
               className={loopOn ? 'active' : ''}

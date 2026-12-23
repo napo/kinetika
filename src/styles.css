@@ -169,6 +169,15 @@ select {
 
 .timeline-row { display: flex; align-items: center; gap: 12px; }
 .timecode { font-family: ui-monospace, 'SF Mono', Consolas, monospace; font-size: 14px; min-width: 104px; }
+.time-field {
+  font-family: ui-monospace, 'SF Mono', Consolas, monospace; font-size: 13px;
+  width: 120px; box-sizing: border-box; padding: 5px 7px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.time-field:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+.time-field.invalid { border-color: #e5534b; outline-color: #e5534b; }
+.time-field:disabled { opacity: 0.55; }
 .timecode.dim { color: var(--muted); text-align: right; }
 .framebox {
   font-family: ui-monospace, Consolas, monospace; font-size: 13px; color: var(--accent);

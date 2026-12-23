@@ -9,6 +9,7 @@ import {
   isFps,
   loopJumpTarget,
   loopRange,
+  parseTimeInput,
   stepFrameTime,
   timeToFrame,
   totalFrames,
@@ -103,5 +104,34 @@ describe('A-B loop', () => {
     expect(loopJumpTarget(8, loop, true)).toBe(2);
     expect(loopJumpTarget(9, loop, true)).toBe(2);
     expect(loopJumpTarget(9, loop, false)).toBeNull();
+  });
+});
+
+describe('parseTimeInput', () => {
+  it('parses plain seconds, comma decimal included', () => {
+    expect(parseTimeInput('290')).toBe(290);
+    expect(parseTimeInput('290.5')).toBe(290.5);
+    expect(parseTimeInput('290,5')).toBe(290.5);
+    expect(parseTimeInput(' 12 ')).toBe(12);
+  });
+  it('parses mm:ss.mmm and hh:mm:ss.mmm', () => {
+    expect(parseTimeInput('4:50')).toBe(290);
+    expect(parseTimeInput('04:50.000')).toBe(290);
+    expect(parseTimeInput('4:50,5')).toBe(290.5);
+    expect(parseTimeInput('1:04:50.250')).toBeCloseTo(3890.25);
+    expect(parseTimeInput('90:00')).toBe(5400);
+  });
+  it('parses unit suffixes', () => {
+    expect(parseTimeInput('4m50s')).toBe(290);
+    expect(parseTimeInput('50s')).toBe(50);
+    expect(parseTimeInput('1h2m3s')).toBe(3723);
+  });
+  it('rejects invalid values', () => {
+    for (const bad of ['', 'abc', '-5', '4:75', '1:2:3:4', '4:', ':50', '4.5:50', '1:99:00']) {
+      expect(parseTimeInput(bad)).toBeNull();
+    }
+  });
+  it('round-trips formatTimecode', () => {
+    expect(parseTimeInput(formatTimecode(3723.042))).toBeCloseTo(3723.042);
   });
 });
