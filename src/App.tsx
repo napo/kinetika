@@ -3016,6 +3016,13 @@ export default function App() {
     [pushHistory, activePane, updateBundle],
   );
 
+  const deleteAllAnnotations = useCallback(() => {
+    if (activeBundle.annotations.length === 0) return;
+    if (!window.confirm(t('annotations.deleteAllConfirm', { count: activeBundle.annotations.length }))) return;
+    pushHistory(activePane);
+    updateBundle(activePane, (bundle) => ({ ...bundle, annotations: [], selectedId: null }));
+  }, [activeBundle.annotations.length, activePane, pushHistory, t, updateBundle]);
+
   // --- Phase 6b: keyframes (key images on the pane A timeline) -------------
 
   const addKeyframe = useCallback(async () => {
@@ -10557,9 +10564,10 @@ export default function App() {
           </section>
           )}
 
-          {mode === 'annotate' && (
+          {(mode === 'annotate' || activeBundle.annotations.length > 0) && (
           <section aria-label={t('annotations.title')}>
-            <h2>{t('annotations.title')}</h2>
+            <h2>{t('annotations.title')} ({activeBundle.annotations.length})</h2>
+            <p className="hint-text">{t('annotations.deleteHint')}</p>
             {activeBundle.annotations.length === 0 ? (
               <p className="hint-text">{t('annotations.empty')}</p>
             ) : (
@@ -10598,11 +10606,16 @@ export default function App() {
                         title={t('annotations.delete')}
                         onClick={() => deleteAnnotation(annotation.id)}
                       >
-                        ×
+                        {t('annotations.delete')}
                       </button>
                     </li>
                   ))}
               </ul>
+            )}
+            {activeBundle.annotations.length > 0 && (
+              <button type="button" className="danger" onClick={deleteAllAnnotations}>
+                {t('annotations.deleteAll')}
+              </button>
             )}
           </section>
           )}
