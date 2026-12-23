@@ -3,7 +3,10 @@
 import { describe, expect, it } from 'vitest';
 import { computeHomography, type Homography } from './homography';
 import {
+  effectiveVisibilityMode,
   emptyTrack,
+  parseTrackVisibilityMode,
+  visibleSamplesForMode,
   interpolateAt,
   nudgeLastSample,
   removeLastSample,
@@ -215,5 +218,38 @@ describe('plane kinematics validity (airborne points)', () => {
       trackKinematics(far, PLANE_H, { smoothingWindow: 1, planeSize })[0]
         ?.planeValidity,
     ).toBe('invalid');
+  });
+});
+
+describe('track visibility modes', () => {
+  const samples = [0, 1, 2, 3, 4, 5].map((time) => sample(time, 0.5, 0.5));
+  const ctx = { time: 2, interval: { start: 1, end: 3 } };
+
+  it('always draws everything, hidden draws nothing', () => {
+    expect(visibleSamplesForMode(samples, 'always', ctx)).toHaveLength(6);
+    expect(visibleSamplesForMode(samples, 'hidden', ctx)).toHaveLength(0);
+  });
+
+  it('interval draws only samples inside A-B', () => {
+    expect(visibleSamplesForMode(samples, 'interval', ctx).map((s) => s.time))
+      .toEqual([1, 2, 3]);
+    // No interval chosen: full track, never apparent data loss.
+    expect(visibleSamplesForMode(samples, 'interval', { time: 2, interval: null }))
+      .toHaveLength(6);
+  });
+
+  it('near draws only around the playhead', () => {
+    expect(visibleSamplesForMode(samples, 'near', ctx).map((s) => s.time))
+      .toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('per-track override wins, legacy invisible stays hidden', () => {
+    expect(effectiveVisibilityMode({ visible: true }, 'interval')).toBe('interval');
+    expect(effectiveVisibilityMode(
+      { visible: true, visibilityMode: 'always' }, 'hidden',
+    )).toBe('always');
+    expect(effectiveVisibilityMode({ visible: false }, 'always')).toBe('hidden');
+    expect(parseTrackVisibilityMode('near')).toBe('near');
+    expect(parseTrackVisibilityMode('bogus')).toBeNull();
   });
 });

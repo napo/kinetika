@@ -26,12 +26,20 @@ import {
   type ResultsTypeFilter,
 } from '../core/resultsTable';
 import type { TranslationKey } from '../i18n';
-import type { TrackKind } from '../core/tracks';
+import type { TrackKind, TrackVisibilityMode } from '../core/tracks';
 
 export interface ResultsTableRow extends ResultsRow {
   color: string;
-  visible: boolean;
+  /** Per-track override; null = follow the global mode. */
+  visibilityMode: TrackVisibilityMode | null;
 }
+
+export const VISIBILITY_LABELS: Record<TrackVisibilityMode, TranslationKey> = {
+  always: 'tracks.visibilityAlways',
+  interval: 'tracks.visibilityInterval',
+  near: 'tracks.visibilityNear',
+  hidden: 'tracks.visibilityHidden',
+};
 
 export interface ResultsTableProps {
   rows: ResultsTableRow[];
@@ -41,7 +49,10 @@ export interface ResultsTableProps {
   speedUnit: string;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
   onRowClick: (id: string) => void;
-  onToggleVisible: (id: string, visible: boolean) => void;
+  /** Global visibility mode for tracks without an override. */
+  globalVisibility: TrackVisibilityMode;
+  onGlobalVisibility: (mode: TrackVisibilityMode) => void;
+  onVisibilityMode: (id: string, mode: TrackVisibilityMode | null) => void;
   onColor: (id: string, color: string) => void;
   onDeleteMany: (ids: string[]) => void;
 }
@@ -210,6 +221,35 @@ export function ResultsTable(props: ResultsTableProps) {
           {t('results.deleteSelected', { count: selected.size })}
         </button>
       </div>
+      <div className="results-table-actions">
+        <label className="field">
+          {t('tracks.visibilityGlobal')}
+          <select
+            value={props.globalVisibility}
+            aria-label={t('tracks.visibilityGlobal')}
+            onChange={(e) =>
+              props.onGlobalVisibility(e.target.value as TrackVisibilityMode)
+            }
+          >
+            {(Object.keys(VISIBILITY_LABELS) as TrackVisibilityMode[]).map((mode) => (
+              <option key={mode} value={mode}>{t(VISIBILITY_LABELS[mode])}</option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="danger"
+          disabled={props.rows.length === 0}
+          onClick={() => {
+            if (!window.confirm(t('results.deleteAllConfirm', { count: props.rows.length }))) return;
+            props.onDeleteMany(props.rows.map((row) => row.id));
+            setSelected(new Set());
+          }}
+        >
+          {t('results.deleteAll', { count: props.rows.length })}
+        </button>
+      </div>
+      <p className="hint-text">{t('tracks.visibilityGlobalHint')}</p>
       <p className="hint-text">{t('results.rowHint')}</p>
       <div className="results-table-scroll">
         <table className="results-table">
@@ -307,13 +347,24 @@ export function ResultsTable(props: ResultsTableProps) {
                   <td>{row.path.toFixed(2)}</td>
                   <td>{fmt(row.maxSpeed, 2)}</td>
                   <td onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={row.visible}
-                      aria-label={t('tracks.visible')}
-                      title={t('tracks.visible')}
-                      onChange={(e) => props.onToggleVisible(row.id, e.target.checked)}
-                    />
+                    <select
+                      value={row.visibilityMode ?? 'follow'}
+                      aria-label={t('tracks.visibilityFor', { name: row.name })}
+                      title={t('tracks.visibilityFor', { name: row.name })}
+                      onChange={(e) =>
+                        props.onVisibilityMode(
+                          row.id,
+                          e.target.value === 'follow'
+                            ? null
+                            : (e.target.value as TrackVisibilityMode),
+                        )
+                      }
+                    >
+                      <option value="follow">{t('tracks.visibilityFollow')}</option>
+                      {(Object.keys(VISIBILITY_LABELS) as TrackVisibilityMode[]).map((mode) => (
+                        <option key={mode} value={mode}>{t(VISIBILITY_LABELS[mode])}</option>
+                      ))}
+                    </select>
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
                     <input

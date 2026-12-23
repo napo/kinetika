@@ -33,6 +33,77 @@ export interface TrackSample {
 
 export type TrackKind = 'ball' | 'person' | 'generic';
 
+/**
+ * When a track is drawn on the video (maintainer, 2026-12-23):
+ * previous tracks are sometimes wanted in full, sometimes only
+ * inside the chosen A-B interval, sometimes only around the
+ * playhead. 'hidden' draws nothing. A track without an explicit
+ * mode follows the global mode; the legacy `visible` boolean is
+ * kept in sync (false only for 'hidden') for older project files
+ * and export paths.
+ */
+export type TrackVisibilityMode = 'always' | 'interval' | 'near' | 'hidden';
+
+export const TRACK_VISIBILITY_MODES: readonly TrackVisibilityMode[] = [
+  'always', 'interval', 'near', 'hidden',
+];
+
+/** Half-window (seconds) drawn around the playhead in 'near' mode. */
+export const NEAR_VISIBILITY_SECONDS = 2;
+
+export function parseTrackVisibilityMode(
+  value: unknown,
+): TrackVisibilityMode | null {
+  return TRACK_VISIBILITY_MODES.includes(value as TrackVisibilityMode)
+    ? (value as TrackVisibilityMode)
+    : null;
+}
+
+/** Explicit per-track mode wins; legacy invisible tracks stay hidden. */
+export function effectiveVisibilityMode(
+  track: Pick<Track, 'visible' | 'visibilityMode'>,
+  globalMode: TrackVisibilityMode,
+): TrackVisibilityMode {
+  if (track.visibilityMode) return track.visibilityMode;
+  return track.visible ? globalMode : 'hidden';
+}
+
+export interface VisibilityContext {
+  /** Current playhead time, seconds. */
+  time: number;
+  /** Chosen A-B interval, or null when none is set. */
+  interval: { start: number; end: number } | null;
+  nearSeconds?: number;
+}
+
+/**
+ * Samples actually drawn for a mode. 'interval' without a chosen
+ * interval falls back to the full track (hiding everything because
+ * no A-B is set would look like data loss); the UI declares this.
+ */
+export function visibleSamplesForMode(
+  samples: readonly TrackSample[],
+  mode: TrackVisibilityMode,
+  context: VisibilityContext,
+): TrackSample[] {
+  switch (mode) {
+    case 'hidden':
+      return [];
+    case 'interval': {
+      if (!context.interval) return [...samples];
+      const start = Math.min(context.interval.start, context.interval.end);
+      const end = Math.max(context.interval.start, context.interval.end);
+      return samples.filter((s) => s.time >= start && s.time <= end);
+    }
+    case 'near': {
+      const half = context.nearSeconds ?? NEAR_VISIBILITY_SECONDS;
+      return samples.filter((s) => Math.abs(s.time - context.time) <= half);
+    }
+    case 'always':
+      return [...samples];
+  }
+}
+
 /** Fit diagnostics of a motion-detector ball flight, shown in the UI. */
 export interface BallFlightInfo {
   /** Measured (source 'auto') points in the flight. */
@@ -56,6 +127,8 @@ export interface Track {
   name: string;
   color: string;
   visible: boolean;
+  /** Per-track visibility override; absent = follow the global mode. */
+  visibilityMode?: TrackVisibilityMode;
   /** Sorted by time, at most one sample per time (see upsertSample). */
   samples: TrackSample[];
   /**

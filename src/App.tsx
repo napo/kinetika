@@ -276,7 +276,10 @@ import {
 } from './core/charts';
 import {
   classifyPlanePoint,
+  effectiveVisibilityMode,
   emptyTrack,
+  parseTrackVisibilityMode,
+  visibleSamplesForMode,
   interpolateAt,
   isBallTrack,
   pinBallTracksFirst,
@@ -287,6 +290,7 @@ import {
   tracksToCsv,
   upsertSample,
   type Track,
+  type TrackVisibilityMode,
 } from './core/tracks';
 import {
   adaptiveAttempts,
@@ -914,6 +918,25 @@ export default function App() {
   // ball-only view hides every non-ball track on stage and in the
   // list; flash highlights one flight on demand from diagnostics.
   const [ballOnlyView, setBallOnlyView] = useState(false);
+  // Global track visibility (maintainer, 2026-12-23): previous tracks
+  // in full, only inside the A-B interval, only near the playhead, or
+  // hidden; per-track overrides live on the track itself.
+  const [globalTrackVisibility, setGlobalTrackVisibility] =
+    useState<TrackVisibilityMode>(() => {
+      try {
+        return parseTrackVisibilityMode(
+          localStorage.getItem('kinetika-track-visibility'),
+        ) ?? 'always';
+      } catch {
+        return 'always';
+      }
+    });
+  const changeGlobalTrackVisibility = (mode: TrackVisibilityMode) => {
+    setGlobalTrackVisibility(mode);
+    try {
+      localStorage.setItem('kinetika-track-visibility', mode);
+    } catch { /* best effort */ }
+  };
   const [flashTrackId, setFlashTrackId] = useState<string | null>(null);
   useEffect(() => {
     if (!flashTrackId) return;
@@ -4978,13 +5001,20 @@ export default function App() {
         preset: planePreset(bundle.presetId),
         planeToImage: paneHomography ? invertHomography(paneHomography) : null,
         cursor: null,
-        tracks: bundle.tracks.map((track) => ({
-          ...track,
-          samples: track.samples.map((sample) => ({
-            ...sample,
-            point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
-          })),
-        })),
+        tracks: bundle.tracks.map((track) => {
+          const mode = effectiveVisibilityMode(track, globalTrackVisibility);
+          return {
+            ...track,
+            visible: mode !== 'hidden',
+            samples: visibleSamplesForMode(track.samples, mode, {
+              time: atTime,
+              interval: range,
+            }).map((sample) => ({
+              ...sample,
+              point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
+            })),
+          };
+        }),
         trackedAngles: overlayAnglesFor(pane, atTime),
         segments: overlaySegmentsFor(pane, atTime),
         customTools: overlayCustomToolsFor(pane, atTime),
@@ -7423,21 +7453,27 @@ export default function App() {
                   ...(tinted ? { color: PANE_TINT[pane] } : {}),
                   displayLabel: measureLabelFor(a, pane) || undefined,
                 }));
-                const overlayTracks = bundle.tracks.map((track) => ({
-                  ...track,
-                  // Ball-only view hides detected people only: a
-                  // manually seeded/selected track must never vanish.
-                  ...(ballOnlyView &&
-                  track.kind === 'person' &&
-                  track.id !== bundle.selectedTrackId
-                    ? { visible: false }
-                    : {}),
-                  ...(tinted ? { color: PANE_TINT[pane] } : {}),
-                  samples: track.samples.map((sample) => ({
-                    ...sample,
-                    point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
-                  })),
-                }));
+                const overlayTracks = bundle.tracks.map((track) => {
+                  const mode = effectiveVisibilityMode(track, globalTrackVisibility);
+                  return {
+                    ...track,
+                    // Ball-only view hides detected people only: a
+                    // manually seeded/selected track must never vanish.
+                    visible:
+                      mode !== 'hidden' &&
+                      !(ballOnlyView &&
+                        track.kind === 'person' &&
+                        track.id !== bundle.selectedTrackId),
+                    ...(tinted ? { color: PANE_TINT[pane] } : {}),
+                    samples: visibleSamplesForMode(track.samples, mode, {
+                      time: paneTime,
+                      interval: range,
+                    }).map((sample) => ({
+                      ...sample,
+                      point: shiftPoint(sample.point, motionOffsetFor(bundle, sample.time)),
+                    })),
+                  };
+                });
                 const isOverlayB = layout === 'overlay' && pane === 'B' && sourceB;
                 const basePaneView = pane === 'A' ? viewA : viewB;
                 const paneCalibrating = calibrating && activePane === pane;
@@ -9540,7 +9576,6 @@ export default function App() {
             ) : (
               <ResultsTable
                 rows={activeBundle.tracks
-                  .filter((track) => !ballOnlyView || isBallTrack(track))
                   .map((track) => {
                     const kinematics = trackKinematics(track, homography, {
                       smoothingWindow,
@@ -9561,7 +9596,9 @@ export default function App() {
                         ).length,
                       }),
                       color: track.color,
-                      visible: track.visible,
+                      visibilityMode:
+                        track.visibilityMode ??
+                        (track.visible ? null : 'hidden'),
                     };
                   })}
                 selectedTrackId={activeBundle.selectedTrackId}
@@ -9574,7 +9611,9 @@ export default function App() {
                     ...bundle,
                     selectedTrackId: id,
                     tracks: bundle.tracks.map((item) =>
-                      item.id === id ? { ...item, visible: true } : item,
+                      item.id === id
+                        ? { ...item, visible: true, visibilityMode: 'always' as const }
+                        : item,
                     ),
                   }));
                   setFlashTrackId(id);
@@ -9583,8 +9622,16 @@ export default function App() {
                   if (first) seekActive(first.time);
                   selectTool('track');
                 }}
-                onToggleVisible={(id, visible) =>
-                  updateTrack(id, (current) => ({ ...current, visible }))
+                globalVisibility={globalTrackVisibility}
+                onGlobalVisibility={changeGlobalTrackVisibility}
+                onVisibilityMode={(id, mode) =>
+                  updateTrack(id, (current) => {
+                    const next = { ...current };
+                    if (mode === null) delete next.visibilityMode;
+                    else next.visibilityMode = mode;
+                    next.visible = mode !== 'hidden';
+                    return next;
+                  })
                 }
                 onColor={(id, color) =>
                   updateTrack(id, (current) => ({ ...current, color }))

@@ -12,7 +12,7 @@ import {
   type Annotation,
   type AnnotationType,
 } from './annotations';
-import type { Track, TrackSample } from './tracks';
+import { parseTrackVisibilityMode, type Track, type TrackSample } from './tracks';
 import type { TrackedAngle } from './angles';
 import type { TrackedSegment } from './segments';
 import {
@@ -382,7 +382,11 @@ function parseTrack(value: unknown): Track | null {
     id: value.id,
     name: typeof value.name === 'string' ? value.name : value.id,
     color: typeof value.color === 'string' ? value.color : '#f5a623',
-    visible: value.visible !== false,
+    visible: parseTrackVisibilityMode(value.visibilityMode) !== 'hidden'
+      && value.visible !== false,
+    ...(parseTrackVisibilityMode(value.visibilityMode)
+      ? { visibilityMode: parseTrackVisibilityMode(value.visibilityMode) as NonNullable<Track['visibilityMode']> }
+      : {}),
     samples,
     ...(value.kind === 'ball' || value.kind === 'person' || value.kind === 'generic'
       ? { kind: value.kind }
